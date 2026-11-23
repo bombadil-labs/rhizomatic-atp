@@ -102,7 +102,8 @@ export async function writeSeeds(
   for (const [i, { rkey, record }] of seeds.entries()) {
     const old = held.get(rkey);
     if (old !== undefined) {
-      if (old.value.subject !== record.subject || old.value.key !== record.key) {
+      const v = old.value;
+      if (v.$type !== CLAIM_NSID || v.subject !== record.subject || v.key !== record.key) {
         out.occupied.push(rkey);
         continue;
       }

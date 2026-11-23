@@ -118,6 +118,12 @@ A property test checks this with random records.
   and the count. The next read waits 1, 2, 4, ... cycles, at most 32. A new `rev` is read at once.
   The repository stays `stale` while it waits.
 - A repository listed with `active: false` is not read. It is `fresh` with no records.
+- A listing entry whose `did` is not a valid DID, or one DID listed twice with different entries,
+  makes the listing incomplete. So the cycle publishes and deletes nothing.
+- A repository entry with an empty `rev` is a failed read of that repository. A record whose URI or
+  CID is not valid is dropped before the snapshot.
+- The poller saves only what `loadState` accepts. Both use the same checks, `isRepoSnapshot` and
+  `isRepoFailure`.
 - `complete` is true when the listing was read to the end. Pass `complete`, `fresh` and `stale`
   to the reader.
 - After a failed listing, repositories that were not listed stay in `state`.
@@ -191,8 +197,10 @@ A property test checks this with random records.
 - The refresh goes only to the session origin, with the refresh token and `redirect: "manual"`.
 - The refresh response passes the same check as the login response. A token that occurs in the
   session's DID or handle is refused as `refresh_echo`.
-- The new pair replaces the old pair. The retired tokens are kept only to drop error names that
-  contain them.
+- The new pair replaces the old pair. The last four retired pairs are kept only to drop error
+  names that contain them.
+- Before each attempt, a request waits for a refresh of the current generation that is in flight.
+  So no request is sent with a pair whose refresh is pending.
 - When the refresh fails, or the retry is expired again, the session is expired for good. The
   failure is `session_expired`. Its `reason` holds the refresh code, such as `refresh_rejected HTTP 400 ExpiredToken`.
 - A refresh that completes after the session expired reports `session_expired`, not success.
@@ -201,6 +209,8 @@ A property test checks this with random records.
 - An HTTP 429 on a write stops the batch. The rest is `pending`.
 - `refreshSession(session, fetch)` refreshes on demand. `call(session, fetch, nsid, body)` sends one
   authenticated request with the same rules.
+- The injected `fetch` must not call back into the same session. A fetch that awaits a refresh of
+  its own session never settles.
 
 ### AT JSON
 
@@ -324,7 +334,8 @@ Arguments:
 - `--state <file>` keeps the poll state between runs.
 - `--interval <seconds>` sets the wait between cycles: 1 to 86,400. The default is 60.
 - `--max-rps <n>` caps all requests, reads and writes, at n per second: 0.1 to 50. The default is 5.
-- A flag with no value, a flag given twice, or any other argument stops the process with exit 2.
+- A flag with no value or an empty value, a flag given twice, or any other argument stops the
+  process with exit 2.
   The error does not repeat the argument.
 
 The credential file:
@@ -346,16 +357,19 @@ Each cycle:
   at most 10 minutes, but never shorter than the interval. A success resets it.
 - On HTTP 429 the loop waits at least the `Retry-After` time, bounded the same way. `Retry-After`
   counts only as whole seconds or as an IMF-fixdate. Any other value counts as absent.
-- A stop signal also ends a wait of the rate cap.
+- A stop signal also ends a wait of the rate cap. After a stop, the rate cap sends no new request.
 - When the session cannot refresh, the next cycle reads the credential file again and logs in.
+- A new login must reach the same PDS and the same account as the first one. Otherwise the process
+  stops with `login_changed` and exit 1. A changed credential file needs a restart.
 - A login refused with HTTP 401 stops the process with `login_rejected` and exit 1. It is not tried
   again, because a real PDS may lock the account. A network error or a 5xx backs off.
 - The state file is written to a temporary file with a unique name, synced, and renamed. A failed
   save removes the temporary file. The next cycle saves again.
 - SIGINT or SIGTERM stops the loop. Reads in flight finish and no new page is read. A cycle stopped
-  during its reads publishes nothing. A publish already under way finishes.
+  during its reads publishes nothing. In a publish under way, writes not yet sent are not sent.
+  They fail, and the next run repairs them.
 - Then the loop saves the state and the process exits 0. When that last save failed, it exits 1 with
-  `state_save_failed`. Send the signal to the node process. `npx` does not pass it on.
+  `state_save_failed`, unless a later cycle returned to the state on disk. Send the signal to the node process. `npx` does not pass it on.
 - Each cycle prints one line: time, code, requests by method (the login too), the puts and deletes
   that succeeded, stale repositories, errors, duration and the next wait. A quiet cycle writes zero
   records.
@@ -380,8 +394,9 @@ repository, as `pub.rhizomatic.claim` records.
   run before any write. `writeSeeds` validates its input itself and takes no rkey from the caller.
 - `--dry-run` validates and prints. It needs no credentials.
 - The rkey is `seed.` and 32 hex digits of a SHA-256 of the subject and key. It is stable.
-- A record at a seed rkey with another subject or key, or that is not a claim, is not touched. That
-  seed is refused as `seed_rkey_occupied`, and the run exits 1.
+- A record at a seed rkey is the seed's own only when its `$type` is `pub.rhizomatic.claim` and its
+  subject and key match. Any other record there is not touched. That seed is refused as
+  `seed_rkey_occupied`, and the run exits 1.
 - A valid claim with the same content is not written again. `createdAt` is not compared, so a later
   run does not rewrite it.
 - A record with the same subject and key that is not a valid claim, such as one with a bad
@@ -444,7 +459,8 @@ What the rehearsal does not prove:
 - The `npm run poll` command still only prints view records. It does not log in or publish.
 - The local PDS has no rate limits. The 429 handling is tested only with a fake server.
 - No signature bridging. A repository commit is not treated as a delta signature.
-- The bridge does not check that a CID matches the record bytes.
+- The bridge does not check that a CID matches the record bytes. A PDS can serve another body under
+  a CID the reader has seen, and a restarted reader may admit that body.
 - Without signatures, a PDS that lies in both the listing and the URI can attribute a claim to another DID.
 - No negation trust. Any author may negate any claim. There is no reader option to limit it.
 - The CLI does not keep the reader between runs. So it shows no `replaced` or `gone` history, and a

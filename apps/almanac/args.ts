@@ -13,7 +13,8 @@ export function parseArgs(argv: readonly string[], spec: ArgSpec): Parsed {
     if (!takes && !spec.switches.includes(a)) return { ok: false, reason: "unexpected argument" };
     if (Object.hasOwn(flags, a)) return { ok: false, reason: `${a} is given twice` };
     const v = takes ? argv[++i] : "";
-    if (v === undefined || v.startsWith("--")) return { ok: false, reason: `${a} needs a value` };
+    if (v === undefined || (takes && v === "") || v.startsWith("--"))
+      return { ok: false, reason: `${a} needs a value` };
     flags[a] = v;
   }
   return { ok: true, flags };

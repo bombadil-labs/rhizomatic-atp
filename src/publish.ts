@@ -275,6 +275,7 @@ function renew(session: Session, s: Secrets, fetch: HttpLike, gen: number) {
       return failure;
     }
     s.retired.push(s.access, s.refresh);
+    s.retired.splice(0, s.retired.length - 8);
     s.access = pair.access;
     s.refresh = pair.refresh;
     s.gen = gen + 1;
@@ -301,6 +302,7 @@ export async function call(
   if (!isNsid(nsid)) throw new Error("refused: the method is not an NSID");
   const s = SECRETS.get(session);
   for (let retry = false; ; retry = true) {
+    while (s !== undefined && !s.expired && s.renewing?.gen === s.gen) await s.renewing.done;
     if (s === undefined || s.expired) return { ok: false, failure: { code: "session_expired" } };
     const gen = s.gen;
     const r = await post(

@@ -705,6 +705,7 @@ describe("pollRepos", () => {
       first.state,
     );
     expect(failed.complete).toBe(false);
+    expect(failed.stale).toEqual([ALICE]);
     expect(Object.keys(failed.state.repos).sort()).toEqual([ALICE, BOB].sort());
     const gone = await poll(
       fakeFetch({ [repos()]: { status: 200, body: { repos: [repo(BOB, "1")] } } }).fetch,

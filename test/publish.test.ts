@@ -815,7 +815,13 @@ describe("session refresh", () => {
     ],
     [
       "a response for another DID",
-      () => json(200, { did: "did:plc:other", accessJwt: ACCESS2, refreshJwt: REFRESH2 }),
+      () =>
+        json(200, {
+          did: "did:plc:other",
+          handle: HANDLE,
+          accessJwt: ACCESS2,
+          refreshJwt: REFRESH2,
+        }),
       "refresh_bad_response",
     ],
     [
@@ -1124,5 +1130,76 @@ describe("session refresh, stale callers and refresh outcomes", () => {
     open();
     expect(await refresh).toEqual({ code: "session_expired" });
     expect(s.expired).toBe(true);
+  });
+});
+
+describe("session refresh, round 2", () => {
+  it("a stale retry waits for a refresh of the current generation that starts while it yields", async () => {
+    const s = await session();
+    const gates = [0, 1, 2].map(() => {
+      let open = () => {};
+      const p = new Promise<void>((ok) => (open = ok));
+      return { p, open };
+    });
+    const [gateA, gateB, gateR] = gates as [
+      (typeof gates)[0],
+      (typeof gates)[0],
+      (typeof gates)[0],
+    ];
+    const routes: Route = async (x) => {
+      const auth = x.headers.authorization;
+      if (is(x, PUT) && auth === `Bearer ${ACCESS}`) {
+        await gateA.p;
+        return json(401, {});
+      }
+      if (is(x, PUT) && auth === `Bearer ${ACCESS2}`) {
+        if (x.body.rkey === "b") await gateB.p;
+        return json(401, {});
+      }
+      if (is(x, REFRESH_METHOD) && auth === `Bearer ${REFRESH2}`) {
+        await gateR.p;
+        return json(200, { did: DID, handle: HANDLE, accessJwt: ACCESS3, refreshJwt: REFRESH3 });
+      }
+      return undefined;
+    };
+    const { fetch, sent } = fake(routes, renewing(CHAIN), acceptOnly(ACCESS3));
+    const a = call(s, fetch, PUT, putBody("a"));
+    await later(1);
+    expect(await refreshSession(s, fetch)).toBeUndefined();
+    const b = call(s, fetch, PUT, putBody("b"));
+    await later(1);
+    gateA.open();
+    gateB.open();
+    await later(5);
+    gateR.open();
+    const [ra, rb] = await Promise.all([a, b]);
+    expect([ra.ok, rb.ok, s.expired]).toEqual([true, true, false]);
+    const retriedA = sent
+      .filter((x) => is(x, PUT) && x.body.rkey === "a")
+      .map((x) => x.headers.authorization);
+    expect(retriedA.map((h) => h === `Bearer ${ACCESS3}`)).toEqual([false, true]);
+  });
+
+  it("keeps at most the last four retired pairs in the echo filter", async () => {
+    const s = await session();
+    const pairs: [string, string][] = Array.from({ length: 7 }, (_, i) => [
+      `access.ROUND${i}.sig`,
+      `refresh.ROUND${i}.sig`,
+    ]);
+    const { fetch } = fake(renewing([[ACCESS, REFRESH], ...pairs]));
+    for (let i = 0; i < 6; i++) expect(await refreshSession(s, fetch)).toBeUndefined();
+    expect([ACCESS, REFRESH].map((x) => s.echoes(x))).toEqual([false, false]);
+    expect(
+      pairs
+        .slice(0, 2)
+        .flat()
+        .map((x) => s.echoes(x)),
+    ).toEqual([false, false, true, true]);
+    expect(
+      pairs
+        .slice(2, 6)
+        .flat()
+        .every((x) => s.echoes(x)),
+    ).toBe(true);
   });
 });

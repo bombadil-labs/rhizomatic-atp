@@ -1,4 +1,4 @@
-import type { FetchedRecord } from "./lexicon.js";
+import { checkCid, isDid, parseAtUri, type FetchedRecord } from "./lexicon.js";
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -27,6 +27,28 @@ export interface PollState {
 }
 
 export const MAX_BACKOFF_CYCLES = 32;
+
+const isMap = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const isText = (v: unknown): v is string => typeof v === "string" && v !== "";
+const isCount = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
+
+export const isSnapshotRecord = (did: string, r: unknown): r is FetchedRecord =>
+  isMap(r) &&
+  typeof r.uri === "string" &&
+  parseAtUri(r.uri).ok &&
+  r.uri.startsWith(`at://${did}/`) &&
+  checkCid(r.cid).ok &&
+  r.value !== undefined;
+
+export const isRepoSnapshot = (did: string, v: unknown): v is RepoSnapshot =>
+  isMap(v) &&
+  isText(v.rev) &&
+  Array.isArray(v.records) &&
+  v.records.every((r) => isSnapshotRecord(did, r));
+
+export const isRepoFailure = (v: unknown): v is RepoFailure =>
+  isMap(v) && isText(v.rev) && isCount(v.failures) && isCount(v.wait);
 
 export interface PollResult {
   readonly records: readonly FetchedRecord[];
@@ -181,7 +203,7 @@ async function readRepo(
       return { error: "bad_record_entry" };
     }
     if (!uri.startsWith(`at://${did}/`)) return { error: "record_outside_repo" };
-    records.push({ uri, cid, value });
+    if (isSnapshotRecord(did, r)) records.push({ uri, cid, value });
   }
   return listed.error === undefined ? { records } : failed;
 }
@@ -216,7 +238,7 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
   const stale = new Set<string>();
   for (const repo of listed.items) {
     const { did, rev, active } = (repo ?? {}) as Record<string, unknown>;
-    if (typeof did !== "string") {
+    if (!isDid(did)) {
       errors.push({ stage: "listRepos", message: "bad_repo_entry" });
       enumerated = false;
       continue;
@@ -226,6 +248,7 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
     if (earlier !== undefined && (earlier.rev !== entry.rev || earlier.active !== entry.active)) {
       if (!stale.has(did)) errors.push({ stage: "listRepos", did, message: "listed_twice" });
       stale.add(did);
+      enumerated = false;
     }
     entries.set(did, entry);
   }
@@ -242,7 +265,11 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
     if (failed !== undefined) failures.set(did, failed);
   }
   for (const [did, { rev, active }] of entries) {
-    if (stale.has(did)) continue;
+    if (stale.has(did)) {
+      const failed = failedBefore.get(did);
+      if (failed !== undefined) failures.set(did, failed);
+      continue;
+    }
     const kept = previous.get(did);
     if (!active) {
       repos.delete(did);
@@ -279,7 +306,7 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
       if (read.status === 429 || read.error === "stopped") {
         halted = read.error === "stopped" ? "stopped" : "rate_limited";
         if (failed !== undefined) failures.set(did, failed);
-      } else if (typeof rev === "string") {
+      } else if (typeof rev === "string" && rev !== "") {
         const n = again ? failed.failures + 1 : 1;
         failures.set(did, { rev, failures: n, wait: Math.min(2 ** (n - 1), MAX_BACKOFF_CYCLES) });
       }
@@ -288,7 +315,7 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
       fresh.add(did);
     }
   }
-  if (halted === undefined && options.signal?.aborted === true) halted = "stopped";
+  if (options.signal?.aborted === true) halted = "stopped";
   const dids = [...repos.keys()].sort();
   return {
     records: [...fresh].sort().flatMap((did) => repos.get(did)?.records ?? []),

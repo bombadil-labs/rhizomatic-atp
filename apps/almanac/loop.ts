@@ -11,6 +11,8 @@ import {
 } from "node:fs";
 import {
   describeFailure,
+  isRepoFailure,
+  isRepoSnapshot,
   type HttpLike,
   type PollState,
   type Session,
@@ -50,60 +52,52 @@ export function rateLimit(
   return (url, init) => {
     const turn = queue.then(async () => {
       const wait = last + gap - clock();
-      if (wait > 0 && signal?.aborted !== true) await sleep(wait, signal);
+      if (wait > 0) await sleep(wait, signal);
       last = clock();
     });
     queue = turn.catch(() => undefined);
-    return turn.then(() => fetch(url, init));
+    return turn.then(() => {
+      if (signal?.aborted === true) throw new Error("stopped");
+      return fetch(url, init);
+    });
   };
-}
-
-const isMap = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
-const isCount = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
-const isText = (v: unknown) => typeof v === "string" && v !== "";
-
-function isRepo(did: string, v: unknown): boolean {
-  if (!isMap(v) || !isText(v.rev) || !Array.isArray(v.records)) return false;
-  return v.records.every(
-    (r: unknown) =>
-      isMap(r) &&
-      typeof r.uri === "string" &&
-      r.uri.startsWith(`at://${did}/`) &&
-      isText(r.cid) &&
-      r.value !== undefined,
-  );
 }
 
 export function loadState(path: string): PollState | undefined {
   if (!existsSync(path)) return undefined;
-  let s: unknown;
+  let s: Partial<Record<keyof PollState, unknown>> | null;
   try {
     s = JSON.parse(readFileSync(path, "utf8"));
   } catch {
     throw new Error("state_unreadable");
   }
   const ok =
-    isMap(s) &&
-    isText(s.pdsUrl) &&
-    isText(s.collection) &&
-    isMap(s.repos) &&
-    isMap(s.failures) &&
-    Object.entries(s.repos).every(([did, r]) => isRepo(did, r)) &&
-    Object.values(s.failures).every(
-      (f) => isMap(f) && isText(f.rev) && isCount(f.failures) && isCount(f.wait),
-    );
+    typeof s === "object" &&
+    s !== null &&
+    typeof s.pdsUrl === "string" &&
+    typeof s.collection === "string" &&
+    typeof s.repos === "object" &&
+    s.repos !== null &&
+    typeof s.failures === "object" &&
+    s.failures !== null &&
+    Object.entries(s.repos).every(([did, r]) => isRepoSnapshot(did, r)) &&
+    Object.values(s.failures).every(isRepoFailure);
   if (!ok) throw new Error("state_unreadable");
   return s as unknown as PollState;
 }
 
-export function saveState(path: string, state: PollState): void {
-  const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+export function saveState(
+  path: string,
+  state: PollState,
+  suffix = randomBytes(6).toString("hex"),
+  write: (fd: number, data: Uint8Array) => number = writeSync,
+): void {
+  const tmp = `${path}.${process.pid}.${suffix}.tmp`;
   const data = Buffer.from(JSON.stringify(state));
+  const fd = openSync(tmp, "wx", 0o600);
   try {
-    const fd = openSync(tmp, "wx", 0o600);
     try {
-      if (writeSync(fd, data) !== data.length) throw new Error("short write");
+      if (write(fd, data) !== data.length) throw new Error("short write");
       fsyncSync(fd);
     } finally {
       closeSync(fd);
@@ -162,6 +156,7 @@ export async function serveLoop(o: LoopOptions): Promise<string | undefined> {
   let saved = JSON.stringify(o.poll);
   let saveFailed = false;
   let session: Session | undefined;
+  let first: string | undefined;
   let failures = 0;
   while (!o.signal.aborted) {
     const started = o.clock();
@@ -183,6 +178,13 @@ export async function serveLoop(o: LoopOptions): Promise<string | undefined> {
     if (o.login !== undefined && (session === undefined || session.expired)) {
       const r = await o.login(fetch);
       session = r.ok ? r.session : undefined;
+      const who = r.ok ? `${r.session.origin} ${r.session.did}` : undefined;
+      first ??= who;
+      if (who !== undefined && who !== first) {
+        code = "login_changed";
+        fatal = code;
+        session = undefined;
+      }
       if (!r.ok) code = `login_failed ${describeFailure(r.failure)}`;
       if (!r.ok && r.failure.code === "login_rejected" && r.failure.status === 401) {
         fatal = "login_rejected";
@@ -205,7 +207,8 @@ export async function serveLoop(o: LoopOptions): Promise<string | undefined> {
     }
     if (limitMs !== undefined && fatal === undefined) code = "rate_limited";
     const json = JSON.stringify(state.poll);
-    if (state.poll !== undefined && json !== saved) {
+    if (json === saved) saveFailed = false;
+    else if (state.poll !== undefined) {
       try {
         o.save(state.poll);
         saved = json;
