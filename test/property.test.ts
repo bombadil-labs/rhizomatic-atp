@@ -208,12 +208,16 @@ function model(w: World): Answer[] {
     }
     status = next;
   });
-  const all = [...admitted.values()].map((a) => a.record);
   const statusOf = (r: ModelRecord) => {
     const s = status.get(r.uri);
     if (s === undefined || s.cid !== r.cid) return "other";
     return s.stale ? "stale" : "live";
   };
+  const admittedRecords = [...admitted.values()].map((a) => a.record);
+  const optedIn = new Set(admittedRecords.filter((r) => statusOf(r) === "live").map((r) => r.did));
+  const all = admittedRecords;
+  const published = (r: ModelRecord) =>
+    !r.subject.startsWith("did:") || r.subject === r.did || optedIn.has(r.subject);
   const negating = (r: ModelRecord) => statusOf(r) !== "other";
   const targetOf = (r: ModelRecord) =>
     r.negates === undefined
@@ -229,7 +233,7 @@ function model(w: World): Answer[] {
     return false;
   };
   const negator = (m: ModelRecord) =>
-    negating(m) && m.at <= NOW && targetOf(m) !== undefined && !blocked(m);
+    published(m) && negating(m) && m.at <= NOW && targetOf(m) !== undefined && !blocked(m);
   const memo = new Map<ModelRecord, boolean>();
   const alive = (m: ModelRecord): boolean => {
     const known = memo.get(m);
@@ -239,7 +243,9 @@ function model(w: World): Answer[] {
     return result;
   };
   const hidden = (t: ModelRecord) => all.some((m) => targetOf(m) === t && alive(m));
-  const shown = all.filter((r) => statusOf(r) === "live" && r.at <= NOW && !hidden(r));
+  const shown = all.filter(
+    (r) => published(r) && statusOf(r) === "live" && r.at <= NOW && !hidden(r),
+  );
   const groups = new Map<string, ModelRecord[]>();
   for (const r of shown) {
     const k = JSON.stringify([r.subject, r.key]);

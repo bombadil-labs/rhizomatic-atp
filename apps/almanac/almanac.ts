@@ -234,20 +234,43 @@ function keyView(read: Read, key: string, spellings: readonly string[]): KeyView
   };
 }
 
+function publishable(reader: AtReader): { visible: (d: Delta) => boolean; withheld: number } {
+  const optedIn = new Set<string>();
+  for (const d of reader.set) if (reader.isLive(d.id)) optedIn.add(d.claims.author);
+  const shown = (record: ReturnType<AtReader["recordOf"]>): boolean => {
+    if (record === undefined || reader.statusOf(record) === "gone") return false;
+    const subject = record.record.subject;
+    return !subject.startsWith("did:") || subject === record.author || optedIn.has(subject);
+  };
+  const withheld = new Set<string>();
+  for (const d of reader.set) {
+    const record = reader.recordOf(d.id);
+    if (record !== undefined && record.delta.id === d.id && reader.statusOf(record) !== "gone") {
+      if (!shown(record)) withheld.add(d.id);
+    }
+  }
+  return { visible: (d) => shown(reader.recordOf(d.id)), withheld: withheld.size };
+}
+
+export function withheldCount(reader: AtReader): number {
+  return publishable(reader).withheld;
+}
+
 export function almanac(reader: AtReader, options: AlmanacOptions): SubjectView[] {
   const trusted = options.aliasTrust ?? [];
   const json = { match: { field: "author", cmp: "inSet", const: [...trusted].sort(cmp) } };
   const trust = trusted.length === 0 ? undefined : { json, pred: parsePred(json) };
   const isClaim = (d: Delta) => subjectOf(d) !== undefined && negatedId(d) === undefined;
-  const live = reader.set.filtered((d) => reader.counts(d.id));
+  const { visible } = publishable(reader);
+  const live = reader.set.filtered((d) => reader.counts(d.id) && visible(d));
   const current = trust === undefined ? live : live.union(DeltaSet.from(aliasDeltas(live)));
   const validNow = evalTerm(parseTerm("input"), current, options.now);
   if (validNow.sort !== "dset") throw new Error("the input term did not give a delta set");
   const valid = validNow.set;
-  const historySet = reader.set.filtered((d) => isClaim(d) || reader.counts(d.id));
+  const historySet = reader.set.filtered((d) => (isClaim(d) || reader.counts(d.id)) && visible(d));
   const witnesses = negationWitnesses(deltaSource(historySet), options.now, () => true);
   const subjects = new Set<string>();
-  for (const d of reader.set) {
+  for (const d of historySet) {
     const s = isClaim(d) ? subjectOf(d) : undefined;
     if (s !== undefined) subjects.add(s.id);
   }
@@ -295,7 +318,15 @@ export function rkeyFor(subject: string): string {
 
 export const INDEX_RKEY = "index";
 
-export function viewRecords(views: readonly SubjectView[]): Map<string, string> {
+export interface IndexFacts {
+  readonly staleRepos: readonly string[];
+  readonly withheld: number;
+}
+
+export function viewRecords(
+  views: readonly SubjectView[],
+  facts?: IndexFacts,
+): Map<string, string> {
   const out = new Map<string, string>();
   const index: { subject: string; rkey: string }[] = [];
   for (const view of [...views].sort((a, b) => cmp(a.subject, b.subject))) {
@@ -311,6 +342,10 @@ export function viewRecords(views: readonly SubjectView[]): Map<string, string> 
     };
     out.set(rkey, encodeRecord(record as unknown as { [k: string]: AtValue }));
   }
-  out.set(INDEX_RKEY, encodeRecord({ $type: VIEW_NSID, kind: "index", subjects: index }));
+  const extra =
+    facts === undefined
+      ? {}
+      : { staleRepos: [...facts.staleRepos].sort(cmp), withheld: facts.withheld };
+  out.set(INDEX_RKEY, encodeRecord({ $type: VIEW_NSID, kind: "index", subjects: index, ...extra }));
   return new Map([...out].sort(([a], [b]) => cmp(a, b)));
 }

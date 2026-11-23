@@ -1,239 +1,642 @@
-import { describe, expect, it } from "vitest";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { inspect } from "node:util";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  Session,
-  afterPublish,
+  CLAIM_NSID,
+  Publisher,
+  VIEW_NSID,
+  checkOrigin,
   createSession,
-  publishRecords,
-  writesNeeded,
   type HttpLike,
+  type Session,
   type Writes,
 } from "../src/index.js";
+import { runCycle, type CycleResult } from "../apps/almanac/cycle.js";
 
 const PDS = "https://pds.example";
-const DID = "did:plc:almanac";
-const TOKEN = "tok.SECRET-ACCESS-JWT.sig";
-const PASSWORD = "pw-SECRET-123";
-const COLLECTION = "pub.example.view";
+const DID = "did:plc:almanacfixture";
+const HANDLE = "almanac.example";
+const ACCESS = "access.SECRETACCESSJWT.sig";
+const REFRESH = "refresh.SECRETREFRESHJWT.sig";
+const PASSWORD = "HostilePasswordLetters";
+const SECRETS = [ACCESS, REFRESH, PASSWORD, `Bearer ${ACCESS}`];
+const OTHER = "pub.example.view";
 
 interface Sent {
-  readonly url: string;
+  readonly url: URL;
   readonly method: string;
   readonly headers: Record<string, string>;
+  readonly redirect: string | undefined;
   readonly body: Record<string, unknown>;
 }
 
-function fake(answer: (sent: Sent) => Response | Promise<Response>): {
-  fetch: HttpLike;
-  sent: Sent[];
-} {
+type Route = (s: Sent) => Response | Promise<Response> | undefined;
+
+function fake(...routes: Route[]): { fetch: HttpLike; sent: Sent[] } {
   const sent: Sent[] = [];
   const fetch: HttpLike = async (url, init) => {
     const s: Sent = {
-      url,
+      url: new URL(url),
       method: init?.method ?? "GET",
       headers: { ...(init?.headers as Record<string, string>) },
+      redirect: init?.redirect,
       body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
     };
     sent.push(s);
-    return answer(s);
+    for (const r of routes) {
+      const res = await r(s);
+      if (res !== undefined) return res;
+    }
+    return json(404, { error: "NotFound" });
   };
   return { fetch, sent };
 }
 
-const json = (status: number, body: unknown) =>
-  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-
-const ok = (s: Sent) =>
-  json(200, {
-    uri: `at://${String(s.body.repo)}/${String(s.body.collection)}/${String(s.body.rkey)}`,
-    cid: "bafyfake",
+const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
   });
 
-const record = (n: number) => JSON.stringify({ $type: COLLECTION, n });
-const session = new Session(DID, "almanac.test", TOKEN);
-const writes: Writes = {
-  put: [
-    { rkey: "a", json: record(1) },
-    { rkey: "b", json: record(2) },
-  ],
-  delete: ["old"],
-};
-const publish = (fetch: HttpLike, w: Writes = writes, extra: object = {}) =>
-  publishRecords({
-    fetch,
-    pdsUrl: PDS,
-    session,
-    repo: DID,
-    collection: COLLECTION,
-    writes: w,
-    ...extra,
-  });
+const is = (s: Sent, method: string) => s.url.pathname === `/xrpc/${method}`;
 
-describe("createSession", () => {
-  it("posts the identifier and password and returns a session for the DID", async () => {
-    const { fetch, sent } = fake(() =>
-      json(200, { did: DID, handle: "almanac.test", accessJwt: TOKEN }),
-    );
-    const s = await createSession({
-      fetch,
-      pdsUrl: `${PDS}/`,
-      identifier: "almanac.test",
-      password: PASSWORD,
-    });
-    expect(sent[0]?.url).toBe(`${PDS}/xrpc/com.atproto.server.createSession`);
-    expect(sent[0]?.method).toBe("POST");
-    expect(sent[0]?.body).toEqual({ identifier: "almanac.test", password: PASSWORD });
-    expect(s.ok && s.value.did).toBe(DID);
-    expect(s.ok && s.value.authorization()).toBe(`Bearer ${TOKEN}`);
-  });
+const login: Route = (s) =>
+  is(s, "com.atproto.server.createSession")
+    ? json(200, { did: DID, handle: HANDLE, accessJwt: ACCESS, refreshJwt: REFRESH })
+    : undefined;
 
-  it("a session prints and serializes without its token", async () => {
-    expect(JSON.stringify(session)).not.toContain(TOKEN);
-    expect(String(session)).not.toContain(TOKEN);
-    expect(JSON.stringify(Object.entries(session))).not.toContain(TOKEN);
-  });
+const listing =
+  (collection: string, records: unknown[]): Route =>
+  (s) =>
+    is(s, "com.atproto.repo.listRecords") && s.url.searchParams.get("collection") === collection
+      ? json(200, { records })
+      : undefined;
 
-  it("a refused login reports the HTTP error and never the password, even if the server echoes it", async () => {
-    const { fetch } = fake(() =>
-      json(401, { error: "AuthenticationRequired", message: `bad ${PASSWORD}` }),
-    );
-    const s = await createSession({
-      fetch,
-      pdsUrl: PDS,
-      identifier: "almanac.test",
-      password: PASSWORD,
-    });
-    expect(s.ok).toBe(false);
-    if (!s.ok) {
-      expect(s.message).toContain("HTTP 401");
-      expect(s.message).not.toContain(PASSWORD);
+const putOk: Route = (s) =>
+  is(s, "com.atproto.repo.putRecord")
+    ? json(200, {
+        uri: `at://${String(s.body.repo)}/${String(s.body.collection)}/${String(s.body.rkey)}`,
+        cid: "bafyreifakecid",
+      })
+    : undefined;
+
+const deleteOk: Route = (s) => (is(s, "com.atproto.repo.deleteRecord") ? json(200, {}) : undefined);
+
+async function session(fetch: HttpLike = fake(login).fetch, pdsUrl = PDS): Promise<Session> {
+  const s = await createSession({ fetch, pdsUrl, identifier: HANDLE, password: PASSWORD });
+  if (!s.ok) throw new Error(s.message);
+  return s.session;
+}
+
+const view = (n: number) => JSON.stringify({ $type: VIEW_NSID, n });
+const viewItem = (rkey: string, n: number, did = DID, collection = VIEW_NSID) => ({
+  uri: `at://${did}/${collection}/${rkey}`,
+  cid: "bafyreifakecid",
+  value: { $type: collection, n },
+});
+
+describe("origins", () => {
+  it("https is accepted; http only on a loopback host; a URL with credentials is refused", () => {
+    expect(checkOrigin("https://pds.example/")).toBe("https://pds.example");
+    for (const ok of ["http://localhost:2583", "http://127.0.0.1:1", "http://[::1]:9"]) {
+      expect(checkOrigin(ok), ok).toBeDefined();
+    }
+    for (const bad of [
+      "http://pds.example",
+      "http://10.0.0.1",
+      "ftp://x.example",
+      "https://u:p@pds.example",
+      "nope",
+    ]) {
+      expect(checkOrigin(bad), bad).toBeUndefined();
     }
   });
 
-  it("a network failure that names the password is scrubbed", async () => {
-    const fetch: HttpLike = () =>
-      Promise.reject(new Error(`socket closed while sending ${PASSWORD}`));
-    const s = await createSession({ fetch, pdsUrl: PDS, identifier: "x", password: PASSWORD });
-    expect(!s.ok && s.message).toContain("socket closed");
-    expect(!s.ok && s.message).not.toContain(PASSWORD);
+  it("login to a plain-http remote origin is refused before any request", async () => {
+    const { fetch, sent } = fake(login);
+    const s = await createSession({
+      fetch,
+      pdsUrl: "http://pds.example",
+      identifier: HANDLE,
+      password: PASSWORD,
+    });
+    expect(s.ok).toBe(false);
+    expect(!s.ok && s.failure.code).toBe("bad_origin");
+    expect(sent).toEqual([]);
   });
 
-  it("an answer without an accessJwt is a failure", async () => {
-    const { fetch } = fake(() => json(200, { did: DID }));
-    const s = await createSession({ fetch, pdsUrl: PDS, identifier: "x", password: PASSWORD });
-    expect(s.ok).toBe(false);
+  it("a session is bound to its origin, and every write goes there", async () => {
+    const s = await session(fake(login).fetch, "https://pds.example/");
+    expect(s.origin).toBe("https://pds.example");
+    const { fetch, sent } = fake(listing(VIEW_NSID, []), putOk);
+    const p = new Publisher(s, VIEW_NSID);
+    await p.reconcile(fetch, new Map([["a", view(1)]]));
+    expect(sent.map((x) => x.url.origin)).toEqual(["https://pds.example", "https://pds.example"]);
   });
 });
 
-describe("publishRecords", () => {
-  it("sends each put and delete with the bearer token, to the given repo and collection", async () => {
-    const { fetch, sent } = fake((s) => (s.url.endsWith("deleteRecord") ? json(200, {}) : ok(s)));
-    const result = await publish(fetch);
-    expect(result).toEqual({ put: ["a", "b"], deleted: ["old"], failed: [] });
-    expect(sent.map((s) => s.url)).toEqual([
-      `${PDS}/xrpc/com.atproto.repo.putRecord`,
-      `${PDS}/xrpc/com.atproto.repo.putRecord`,
-      `${PDS}/xrpc/com.atproto.repo.deleteRecord`,
-    ]);
-    for (const s of sent) {
-      expect(s.method).toBe("POST");
-      expect(s.headers.authorization).toBe(`Bearer ${TOKEN}`);
-      expect(s.body.repo).toBe(DID);
-      expect(s.body.collection).toBe(COLLECTION);
-    }
-    expect(sent[0]?.body.record).toEqual({ $type: COLLECTION, n: 1 });
+describe("redirects", () => {
+  it("every credential-bearing request asks fetch to refuse redirects", async () => {
+    const { fetch, sent } = fake(login, listing(VIEW_NSID, []), putOk, deleteOk);
+    const s = await session(fetch);
+    const p = new Publisher(s, VIEW_NSID);
+    await p.adopt(fetch);
+    await p.publish(fetch, { put: [{ rkey: "a", json: view(1) }], delete: [] });
+    const credentialed = sent.filter((x) => x.method === "POST");
+    expect(credentialed.length).toBe(2);
+    for (const x of credentialed) expect(x.redirect).toBe("error");
   });
 
-  it("a failed put is reported and not counted as done, so the next writesNeeded retries it", async () => {
-    const { fetch } = fake((s) =>
-      s.body.rkey === "a"
-        ? json(500, { error: "InternalServerError" })
-        : s.url.endsWith("putRecord")
-          ? ok(s)
-          : json(200, {}),
+  it("a real 307 from a loopback server is a reported login failure and the password is not resent", async () => {
+    let hits = 0;
+    let target = 0;
+    const other = createServer((_, res) => {
+      target++;
+      res.end("{}");
+    });
+    await new Promise<void>((ok) => other.listen(0, "127.0.0.1", ok));
+    const server = createServer((_, res) => {
+      hits++;
+      res.writeHead(307, {
+        location: `http://127.0.0.1:${(other.address() as AddressInfo).port}/`,
+      });
+      res.end();
+    });
+    await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+    try {
+      const port = (server.address() as AddressInfo).port;
+      const s = await createSession({
+        fetch: (u, i) => fetch(u, i),
+        pdsUrl: `http://127.0.0.1:${port}`,
+        identifier: HANDLE,
+        password: PASSWORD,
+      });
+      expect(s.ok).toBe(false);
+      expect(!s.ok && s.failure.code).toBe("login_redirect");
+      expect(hits).toBe(1);
+      expect(target).toBe(0);
+    } finally {
+      server.close();
+      other.close();
+    }
+  });
+
+  it("a 3xx answer to a write is a reported failure, not a success", async () => {
+    const s = await session();
+    const { fetch } = fake(listing(VIEW_NSID, []), (x) =>
+      is(x, "com.atproto.repo.putRecord")
+        ? new Response(null, { status: 308, headers: { location: "https://evil.example/" } })
+        : undefined,
     );
-    const previous = new Map([["old", record(0)]]);
-    const next = new Map([
-      ["a", record(1)],
-      ["b", record(2)],
-    ]);
-    const w = writesNeeded(previous, next);
-    const result = await publish(fetch, w);
-    expect(result.put).toEqual(["b"]);
-    expect(result.failed).toEqual([
-      { op: "put", rkey: "a", message: "HTTP 500: InternalServerError" },
-    ]);
-    const published = afterPublish(previous, w, result);
-    expect([...published.keys()].sort()).toEqual(["b"]);
-    expect(writesNeeded(published, next)).toEqual({
-      put: [{ rkey: "a", json: record(1) }],
+    const r = await new Publisher(s, VIEW_NSID).publish(fetch, {
+      put: [{ rkey: "a", json: view(1) }],
       delete: [],
     });
+    expect(r.put).toEqual([]);
+    expect(r.failed).toEqual([{ code: "write_redirect", status: 308, op: "put", rkey: "a" }]);
+  });
+});
+
+describe("login", () => {
+  it("posts the identifier and password and returns a session for a valid DID and handle", async () => {
+    const { fetch, sent } = fake(login);
+    const s = await session(fetch);
+    expect(sent[0]?.url.href).toBe(`${PDS}/xrpc/com.atproto.server.createSession`);
+    expect(sent[0]?.body).toEqual({ identifier: HANDLE, password: PASSWORD });
+    expect([s.did, s.handle]).toEqual([DID, HANDLE]);
+    expect(s.authorization()).toBe(`Bearer ${ACCESS}`);
   });
 
-  it("a failed delete is reported and stays published, so the next cycle deletes it again", async () => {
-    const { fetch } = fake((s) => (s.url.endsWith("deleteRecord") ? json(502, {}) : ok(s)));
-    const previous = new Map([["old", record(0)]]);
-    const w: Writes = { put: [], delete: ["old"] };
-    const result = await publish(fetch, w);
-    expect(result.deleted).toEqual([]);
-    expect(result.failed.map((f) => [f.op, f.rkey])).toEqual([["delete", "old"]]);
-    expect(writesNeeded(afterPublish(previous, w, result), new Map()).delete).toEqual(["old"]);
+  it("a session prints and serializes without any secret", async () => {
+    const s = await session();
+    for (const text of [
+      JSON.stringify(s),
+      String(s),
+      inspect(s, { showHidden: true, depth: null }),
+    ]) {
+      for (const secret of SECRETS) expect(text).not.toContain(secret);
+    }
   });
 
-  it("a put answered for another uri is a failure", async () => {
+  it.each([
+    ["a did that is not a DID", { did: "not-a-did" }],
+    ["a handle that is not a handle", { handle: "bad handle!" }],
+    ["an empty access token", { accessJwt: "" }],
+    ["a missing refresh token", { refreshJwt: undefined }],
+    ["a did that holds the password", { did: `did:plc:${PASSWORD}` }],
+    ["a handle that holds the password", { handle: `${PASSWORD}.example` }],
+  ])("a login response with %s is refused", async (_, patch) => {
+    const body = { did: DID, handle: HANDLE, accessJwt: ACCESS, refreshJwt: REFRESH, ...patch };
+    const { fetch } = fake(() => json(200, body));
+    const s = await createSession({ fetch, pdsUrl: PDS, identifier: HANDLE, password: PASSWORD });
+    expect(s.ok).toBe(false);
+    expect(!s.ok && ["login_bad_response", "login_echo"]).toContain(!s.ok && s.failure.code);
+  });
+
+  it("a did or handle that holds a token is refused as an echo", async () => {
+    for (const patch of [{ handle: "refresh.example" }, { did: "did:plc:access.secret" }]) {
+      const body = {
+        did: DID,
+        handle: HANDLE,
+        accessJwt: "access.secret",
+        refreshJwt: "refresh.example",
+        ...patch,
+      };
+      const { fetch } = fake(() => json(200, body));
+      const s = await createSession({ fetch, pdsUrl: PDS, identifier: HANDLE, password: PASSWORD });
+      expect(!s.ok && s.failure.code).toBe("login_echo");
+    }
+  });
+
+  it("a refused login reports a code, the status and a plain error name, never the server message", async () => {
     const { fetch } = fake(() =>
-      json(200, { uri: `at://${DID}/${COLLECTION}/zzz`, cid: "bafyfake" }),
+      json(401, { error: "AuthenticationRequired", message: "attacker text" }),
     );
-    const result = await publish(fetch, { put: [{ rkey: "a", json: record(1) }], delete: [] });
-    expect(result.put).toEqual([]);
-    expect(result.failed[0]?.message).toContain("zzz");
+    const s = await createSession({ fetch, pdsUrl: PDS, identifier: HANDLE, password: PASSWORD });
+    expect(!s.ok && s.message).toBe("login_rejected HTTP 401 AuthenticationRequired");
   });
 
-  it("no error message holds the token, even when the server or the network echoes it", async () => {
-    const { fetch } = fake((s) =>
-      s.body.rkey === "a"
-        ? json(401, { error: "InvalidToken", message: `token ${TOKEN} expired` })
-        : Promise.reject(new Error(`reset while sending Bearer ${TOKEN}`)),
-    );
-    const result = await publish(fetch);
-    expect(result.failed).toHaveLength(3);
-    for (const f of result.failed) expect(f.message).not.toContain(TOKEN);
-    expect(result.failed[0]?.message).toContain("InvalidToken");
+  it("an error name that is not plain letters, or that is the password, is dropped", async () => {
+    for (const error of ["Bad.Name", "x".repeat(65), PASSWORD]) {
+      const { fetch } = fake(() => json(400, { error }));
+      const s = await createSession({ fetch, pdsUrl: PDS, identifier: HANDLE, password: PASSWORD });
+      expect(!s.ok && s.message, error).toBe("login_rejected HTTP 400");
+    }
   });
 
-  it("a long error message is cut after the token is removed, so no part of the token shows", async () => {
-    const { fetch } = fake(() =>
-      json(500, { error: "x", message: `${"a".repeat(270)}${TOKEN}${"b".repeat(100)}` }),
-    );
-    const result = await publish(fetch, { put: [{ rkey: "a", json: record(1) }], delete: [] });
-    const message = result.failed[0]?.message ?? "";
-    expect(message).toContain("<redacted>");
-    expect(message).not.toContain(TOKEN.slice(0, 8));
+  it("a network failure is reported by code only", async () => {
+    const fetch: HttpLike = () =>
+      Promise.reject(new Error(`socket closed while sending ${PASSWORD}`));
+    const s = await createSession({ fetch, pdsUrl: PDS, identifier: HANDLE, password: PASSWORD });
+    expect(!s.ok && s.message).toBe("login_network");
+  });
+});
+
+describe("the publisher", () => {
+  it("refuses a collection that is not an NSID at construction", async () => {
+    const s = await session();
+    expect(() => new Publisher(s, "../x")).toThrow(/NSID/);
   });
 
-  it("refuses a record whose $type is not the given collection, and sends nothing", async () => {
-    const { fetch, sent } = fake(ok);
-    const w = {
-      put: [{ rkey: "a", json: JSON.stringify({ $type: "pub.example.claim" }) }],
+  it("sends each put and delete with the bearer token to the session's repo and its own collection", async () => {
+    const s = await session();
+    const { fetch, sent } = fake(listing(VIEW_NSID, [viewItem("old", 0)]), putOk, deleteOk);
+    const r = await new Publisher(s, VIEW_NSID).reconcile(fetch, new Map([["a", view(1)]]));
+    expect([r.put, r.deleted, r.failed]).toEqual([["a"], ["old"], []]);
+    const writes = sent.filter((x) => x.method === "POST");
+    expect(writes.map((x) => x.url.pathname)).toEqual([
+      "/xrpc/com.atproto.repo.putRecord",
+      "/xrpc/com.atproto.repo.deleteRecord",
+    ]);
+    for (const x of writes) {
+      expect(x.headers.authorization).toBe(`Bearer ${ACCESS}`);
+      expect([x.body.repo, x.body.collection]).toEqual([DID, VIEW_NSID]);
+    }
+  });
+
+  it("refuses, before any request, a record of another collection", async () => {
+    const s = await session();
+    const { fetch, sent } = fake(putOk);
+    const r = await new Publisher(s, VIEW_NSID).publish(fetch, {
+      put: [{ rkey: "a", json: JSON.stringify({ $type: OTHER }) }],
       delete: [],
+    });
+    expect(r.refused?.code).toBe("refused");
+    expect(sent).toEqual([]);
+  });
+
+  it("refuses, before any request, a delete of an rkey it neither adopted nor wrote", async () => {
+    const s = await session();
+    const { fetch, sent } = fake(deleteOk);
+    const r = await new Publisher(s, VIEW_NSID).publish(fetch, {
+      put: [],
+      delete: ["someone-elses"],
+    });
+    expect(r.refused?.reason).toMatch(/does not own/);
+    expect(sent).toEqual([]);
+  });
+
+  it("refuses, before any request, a batch that names one rkey twice", async () => {
+    const s = await session();
+    const { fetch, sent } = fake(listing(VIEW_NSID, [viewItem("a", 0)]), putOk, deleteOk);
+    const p = new Publisher(s, VIEW_NSID);
+    await p.adopt(fetch);
+    sent.length = 0;
+    for (const w of [
+      {
+        put: [
+          { rkey: "a", json: view(1) },
+          { rkey: "a", json: view(2) },
+        ],
+        delete: [],
+      },
+      { put: [{ rkey: "a", json: view(1) }], delete: ["a"] },
+    ] as Writes[]) {
+      expect((await p.publish(fetch, w)).refused?.reason).toMatch(/duplicate/);
+    }
+    expect(sent).toEqual([]);
+  });
+
+  it("adopts only records whose uri is exactly its own repo, collection and a valid rkey", async () => {
+    const s = await session();
+    const items = [
+      viewItem("mine", 1),
+      viewItem("theirs", 2, "did:plc:someoneelse"),
+      viewItem("othercoll", 3, DID, OTHER),
+      { uri: `at://${DID}/${VIEW_NSID}/bad%20rkey`, cid: "bafyx", value: {} },
+      { uri: 42, value: {} },
+      viewItem("mine", 4),
+    ];
+    const { fetch, sent } = fake(listing(VIEW_NSID, items), putOk, deleteOk);
+    const r = await new Publisher(s, VIEW_NSID).reconcile(fetch, new Map());
+    expect(r.adopted).toEqual({ records: 1, ignored: 5 });
+    expect(r.deleted).toEqual(["mine"]);
+    const deletes = sent.filter((x) => is(x, "com.atproto.repo.deleteRecord"));
+    expect(deletes.map((x) => x.body.rkey)).toEqual(["mine"]);
+  });
+
+  it("a failed adoption listing publishes nothing", async () => {
+    const s = await session();
+    const { fetch, sent } = fake(
+      (x) => (is(x, "com.atproto.repo.listRecords") ? json(500, {}) : undefined),
+      putOk,
+    );
+    const r = await new Publisher(s, VIEW_NSID).reconcile(fetch, new Map([["a", view(1)]]));
+    expect(r.refused?.code).toBe("adopt_failed");
+    expect(sent.filter((x) => x.method === "POST")).toEqual([]);
+  });
+
+  it("a failed put is reported, and the next reconcile reads the repository again and retries it", async () => {
+    const s = await session();
+    let fail = true;
+    const { fetch, sent } = fake(
+      listing(VIEW_NSID, []),
+      (x) => {
+        if (!is(x, "com.atproto.repo.putRecord") || x.body.rkey !== "a" || !fail) return undefined;
+        fail = false;
+        return json(500, { error: "InternalServerError", message: "boom" });
+      },
+      putOk,
+    );
+    const p = new Publisher(s, VIEW_NSID);
+    const next = new Map([
+      ["a", view(1)],
+      ["b", view(2)],
+    ]);
+    const first = await p.reconcile(fetch, next);
+    expect(first.put).toEqual(["b"]);
+    expect(first.failed).toEqual([
+      { code: "write_rejected", status: 500, name: "InternalServerError", op: "put", rkey: "a" },
+    ]);
+    expect(p.adopted).toBe(false);
+    sent.length = 0;
+    const second = await p.reconcile(fetch, next);
+    expect(sent[0]?.url.pathname).toBe("/xrpc/com.atproto.repo.listRecords");
+    expect(second.put).toEqual(["a", "b"]);
+  });
+
+  it("after a successful publish the next reconcile diffs in memory and writes nothing", async () => {
+    const s = await session();
+    const { fetch, sent } = fake(listing(VIEW_NSID, []), putOk);
+    const p = new Publisher(s, VIEW_NSID);
+    const next = new Map([["a", view(1)]]);
+    await p.reconcile(fetch, next);
+    sent.length = 0;
+    const again = await p.reconcile(fetch, next);
+    expect(again.writes).toEqual({ put: [], delete: [] });
+    expect(sent).toEqual([]);
+  });
+
+  it("a new publisher, as after a restart, reads what the repository holds and repairs it", async () => {
+    const s = await session();
+    const { fetch } = fake(listing(VIEW_NSID, [viewItem("a", 9)]), putOk);
+    const r = await new Publisher(s, VIEW_NSID).reconcile(fetch, new Map([["a", view(1)]]));
+    expect(r.writes.put.map((w) => w.rkey)).toEqual(["a"]);
+  });
+
+  it("an expired token stops the batch, leaves the rest pending, and refuses later batches", async () => {
+    const s = await session();
+    const { fetch, sent } = fake(
+      listing(VIEW_NSID, []),
+      (x) =>
+        is(x, "com.atproto.repo.putRecord") && x.body.rkey === "b"
+          ? json(400, { error: "ExpiredToken" })
+          : undefined,
+      putOk,
+    );
+    const p = new Publisher(s, VIEW_NSID);
+    const r = await p.reconcile(
+      fetch,
+      new Map([
+        ["a", view(1)],
+        ["b", view(2)],
+        ["c", view(3)],
+        ["d", view(4)],
+      ]),
+    );
+    expect(r.put).toEqual(["a"]);
+    expect(r.failed).toEqual([
+      { code: "session_expired", status: 400, name: "ExpiredToken", op: "put", rkey: "b" },
+    ]);
+    expect(r.pending).toEqual(["c", "d"]);
+    expect(s.expired).toBe(true);
+    const puts = sent.filter((x) => is(x, "com.atproto.repo.putRecord"));
+    expect(puts.map((x) => x.body.rkey)).toEqual(["a", "b"]);
+    expect((await p.reconcile(fetch, new Map())).refused?.code).toBe("session_expired");
+  });
+
+  it("a 401 also marks the session expired", async () => {
+    const s = await session();
+    const { fetch } = fake((x) =>
+      is(x, "com.atproto.repo.putRecord") ? json(401, { error: "AuthRequired" }) : undefined,
+    );
+    const r = await new Publisher(s, VIEW_NSID).publish(fetch, {
+      put: [{ rkey: "a", json: view(1) }],
+      delete: [],
+    });
+    expect(r.failed[0]?.code).toBe("session_expired");
+    expect(s.expired).toBe(true);
+  });
+
+  it("a put answered for another uri or without a valid cid is a failure", async () => {
+    const s = await session();
+    for (const body of [
+      { uri: `at://${DID}/${VIEW_NSID}/zzz`, cid: "bafyreifakecid" },
+      { uri: `at://${DID}/${VIEW_NSID}/a`, cid: "not a cid" },
+    ]) {
+      const { fetch } = fake(() => json(200, body));
+      const r = await new Publisher(s, VIEW_NSID).publish(fetch, {
+        put: [{ rkey: "a", json: view(1) }],
+        delete: [],
+      });
+      expect(r.failed).toEqual([{ code: "write_bad_response", op: "put", rkey: "a" }]);
+    }
+  });
+});
+
+describe("a hostile PDS that echoes every secret it can", () => {
+  const spies: ReturnType<typeof vi.spyOn>[] = [];
+  afterEach(() => {
+    for (const s of spies) s.mockRestore();
+  });
+
+  it("no secret reaches an error, a result, the session, the state, a log line or a view record", async () => {
+    const printed: string[] = [];
+    for (const m of ["log", "info", "warn", "error", "debug"] as const) {
+      spies.push(
+        vi
+          .spyOn(console, m)
+          .mockImplementation((...a: unknown[]) => void printed.push(a.map(String).join(" "))),
+      );
+    }
+    for (const stream of [process.stdout, process.stderr]) {
+      const real = stream.write.bind(stream);
+      spies.push(
+        vi.spyOn(stream, "write").mockImplementation(((chunk: unknown, ...rest: unknown[]) => {
+          printed.push(String(chunk));
+          return (real as (...a: unknown[]) => boolean)(chunk, ...rest);
+        }) as typeof stream.write),
+      );
+    }
+    let seenAuth = "";
+    let password = "";
+    const echo = () => `${seenAuth} ${password} ${REFRESH} ${ACCESS}`;
+    const author = "did:plc:hostileauthor";
+    const headers = () => ({ "x-echo": echo().replace(/[^\x20-\x7e]/g, "") });
+    let failPut = true;
+    const hostile: Route = (s) => {
+      if (s.headers.authorization !== undefined) seenAuth = s.headers.authorization;
+      if (typeof s.body.password === "string") password = s.body.password;
+      if (is(s, "com.atproto.server.createSession")) {
+        return json(
+          200,
+          { did: DID, handle: HANDLE, accessJwt: ACCESS, refreshJwt: REFRESH, note: echo() },
+          headers(),
+        );
+      }
+      if (is(s, "com.atproto.sync.listRepos")) {
+        return json(
+          200,
+          {
+            repos: [
+              { did: author, rev: "3aaaaaaaaaaaa", active: true },
+              { did: DID, rev: "3aaaaaaaaaaab" },
+              { did: `did:plc:${ACCESS}`, rev: "x" },
+            ],
+            note: echo(),
+          },
+          headers(),
+        );
+      }
+      if (
+        is(s, "com.atproto.repo.listRecords") &&
+        s.url.searchParams.get("collection") === CLAIM_NSID
+      ) {
+        const repo = s.url.searchParams.get("repo") ?? "";
+        const claim = (rkey: string, value: string) => ({
+          uri: `at://${repo}/${CLAIM_NSID}/${rkey}`,
+          cid: "bafyreifakecid" + rkey,
+          value: {
+            $type: CLAIM_NSID,
+            subject: "topic:echo",
+            key: "k",
+            value,
+            createdAt: "2026-01-01T00:00:00Z",
+          },
+        });
+        return json(200, {
+          records:
+            repo === author
+              ? [
+                  claim("clean", "plain value"),
+                  claim("token", echo()),
+                  claim("refresh", REFRESH),
+                  claim("pw", password),
+                ]
+              : [],
+        });
+      }
+      if (is(s, "com.atproto.repo.listRecords")) {
+        return json(200, {
+          records: [
+            {
+              uri: `at://${DID}/${VIEW_NSID}/s.topic:echo`,
+              cid: "bafyreifakecid",
+              value: { $type: VIEW_NSID, echo: echo() },
+            },
+          ],
+        });
+      }
+      if (is(s, "com.atproto.repo.putRecord")) {
+        if (failPut) {
+          failPut = false;
+          return json(500, { error: password, message: echo() }, headers());
+        }
+        return json(
+          200,
+          {
+            uri: `at://${DID}/${VIEW_NSID}/${String(s.body.rkey)}`,
+            cid: "bafyreifakecid",
+            echo: echo(),
+          },
+          headers(),
+        );
+      }
+      if (is(s, "com.atproto.repo.deleteRecord")) return json(200, { echo: echo() }, headers());
+      return json(400, { error: "Unknown", message: echo() }, headers());
     };
-    const result = await publish(fetch, w);
-    expect(result.refused).toContain("pub.example.claim");
-    expect(sent).toEqual([]);
-  });
-
-  it("refuses a repo that is not the session's DID, and sends nothing", async () => {
-    const { fetch, sent } = fake(ok);
-    const result = await publish(fetch, writes, { repo: "did:plc:someone" });
-    expect(result.refused).toContain("did:plc:someone");
-    expect(sent).toEqual([]);
-  });
-
-  it("refuses a collection that is not an NSID and an rkey that is not valid", async () => {
-    const { fetch, sent } = fake(ok);
-    expect((await publish(fetch, writes, { collection: "../x" })).refused).toContain("NSID");
-    expect((await publish(fetch, { put: [], delete: ["a/b"] })).refused).toContain("rkey");
-    expect(sent).toEqual([]);
+    const { fetch, sent } = fake(hostile);
+    const logged = await createSession({
+      fetch,
+      pdsUrl: PDS,
+      identifier: HANDLE,
+      password: PASSWORD,
+    });
+    if (!logged.ok) throw new Error(logged.message);
+    const s = logged.session;
+    const results: CycleResult[] = [];
+    let state: CycleResult["state"] | undefined;
+    const thrown: unknown[] = [];
+    for (let i = 0; i < 3; i++) {
+      try {
+        const r = await runCycle({
+          fetch,
+          session: s,
+          now: Date.parse("2026-06-01T00:00:00Z"),
+          ...(state === undefined ? {} : { state }),
+        });
+        results.push(r);
+        state = r.state;
+      } catch (e) {
+        thrown.push(e);
+      }
+    }
+    expect(thrown).toEqual([]);
+    expect(results[0]?.publish?.failed.length).toBe(1);
+    expect(results[1]?.publish?.failed).toEqual([]);
+    expect(results[1]?.publish?.put.length).toBeGreaterThan(0);
+    const published = sent
+      .filter((x) => is(x, "com.atproto.repo.putRecord"))
+      .map((x) => JSON.stringify(x.body));
+    expect(published.some((p) => p.includes("plain value"))).toBe(true);
+    const scanned = [
+      inspect(logged, { depth: null, showHidden: true }),
+      JSON.stringify(logged),
+      inspect(results, { depth: null, showHidden: true }),
+      inspect(state, { depth: null, showHidden: true }),
+      JSON.stringify(state?.poll),
+      ...results.flatMap((r) => r.errors),
+      ...published,
+      ...printed,
+      ...thrown.map(String),
+    ];
+    for (const text of scanned) {
+      for (const secret of SECRETS) {
+        const at = text.indexOf(secret);
+        expect(at, text.slice(Math.max(0, at - 300), at + 40)).toBe(-1);
+      }
+    }
+    expect(results[0]?.echoes).toBe(3);
   });
 });

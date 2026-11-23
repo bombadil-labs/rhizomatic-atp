@@ -1,70 +1,162 @@
-import type { Writes } from "./atjson.js";
-import { normalizePdsUrl } from "./poll.js";
+import { encodeRecord, writesNeeded, type AtValue, type Writes } from "./atjson.js";
+import { checkCid, isDid, isHandle, isNsid, isRkey, parseAtUri } from "./lexicon.js";
+import { listCollection, normalizePdsUrl, readBounded } from "./poll.js";
 
 export type HttpLike = (url: string, init?: RequestInit) => Promise<Response>;
 
-const NSID = /^[a-zA-Z]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$/;
-const RKEY = /^[A-Za-z0-9._:~-]{1,512}$/;
-const MAX_ERROR_CHARS = 300;
+export type FailureCode =
+  | "bad_origin"
+  | "login_rejected"
+  | "login_redirect"
+  | "login_network"
+  | "login_bad_response"
+  | "login_echo"
+  | "write_rejected"
+  | "write_redirect"
+  | "write_network"
+  | "write_bad_response"
+  | "session_expired"
+  | "refused"
+  | "adopt_failed";
+
+export interface Failure {
+  readonly code: FailureCode;
+  readonly status?: number;
+  readonly name?: string;
+  readonly op?: "put" | "delete";
+  readonly rkey?: string;
+  readonly reason?: string;
+}
+
+export function describeFailure(f: Failure): string {
+  return [
+    f.code,
+    f.status === undefined ? "" : `HTTP ${f.status}`,
+    f.name ?? "",
+    f.op === undefined ? "" : `${f.op} ${f.rkey ?? ""}`,
+    f.reason ?? "",
+  ]
+    .filter((x) => x !== "")
+    .join(" ");
+}
+
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const ERROR_NAME = /^[A-Za-z]{1,64}$/;
+const MAX_RESPONSE_BYTES = 65_536;
+const MAX_TOKEN_CHARS = 16_384;
+const EXPIRED_NAMES = new Set(["ExpiredToken", "InvalidToken"]);
+
+export function checkOrigin(pdsUrl: string): string | undefined {
+  let u: URL;
+  try {
+    u = new URL(pdsUrl);
+  } catch {
+    return undefined;
+  }
+  if (u.username !== "" || u.password !== "") return undefined;
+  if (u.protocol === "https:") return normalizePdsUrl(pdsUrl);
+  if (u.protocol === "http:" && LOOPBACK.has(u.hostname)) return normalizePdsUrl(pdsUrl);
+  return undefined;
+}
+
+interface Secrets {
+  readonly access: string;
+  readonly all: readonly string[];
+  expired: boolean;
+}
+
+const SECRETS = new WeakMap<Session, Secrets>();
+const MINT = Symbol("mint");
 
 export class Session {
-  readonly #accessJwt: string;
   constructor(
+    mint: typeof MINT,
+    readonly origin: string,
     readonly did: string,
     readonly handle: string,
-    accessJwt: string,
   ) {
-    this.#accessJwt = accessJwt;
+    if (mint !== MINT) throw new Error("refused: a Session comes only from createSession");
   }
   authorization(): string {
-    return `Bearer ${this.#accessJwt}`;
+    const s = SECRETS.get(this);
+    if (s === undefined || s.expired) throw new Error("session_expired");
+    return `Bearer ${s.access}`;
   }
-  scrub(text: string): string {
-    return this.#accessJwt === "" ? text : text.split(this.#accessJwt).join("<redacted>");
+  get expired(): boolean {
+    return SECRETS.get(this)?.expired ?? true;
+  }
+  echoes(text: string): boolean {
+    return (SECRETS.get(this)?.all ?? []).some((x) => text.includes(x));
+  }
+  toJSON(): { origin: string; did: string; handle: string } {
+    return { origin: this.origin, did: this.did, handle: this.handle };
   }
 }
 
-type Outcome<T> = { ok: true; value: T } | { ok: false; message: string };
-
-function scrubAll(text: string, secrets: readonly string[]): string {
-  let out = text;
-  for (const s of secrets) if (s !== "") out = out.split(s).join("<redacted>");
-  return out.length > MAX_ERROR_CHARS ? `${out.slice(0, MAX_ERROR_CHARS)}...` : out;
+function expire(session: Session): void {
+  const s = SECRETS.get(session);
+  if (s !== undefined) s.expired = true;
 }
 
-async function xrpcPost(
+type Refused = {
+  ok: false;
+  status?: number;
+  name?: string;
+  kind: "rejected" | "redirect" | "network" | "bad";
+};
+type Posted = { ok: true; value: Record<string, unknown> } | Refused;
+
+async function post(
   fetch: HttpLike,
   url: string,
   body: unknown,
+  echoes: (s: string) => boolean,
   authorization?: string,
-): Promise<Outcome<Record<string, unknown>>> {
+): Promise<Posted> {
+  let res: Response;
   try {
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (authorization !== undefined) headers.authorization = authorization;
-    const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
-    const text = await res.text();
-    let json: unknown;
-    try {
-      json = text === "" ? {} : JSON.parse(text);
-    } catch {
-      json = undefined;
-    }
-    const obj =
-      typeof json === "object" && json !== null && !Array.isArray(json)
-        ? (json as Record<string, unknown>)
-        : undefined;
-    if (!res.ok) {
-      const detail =
-        obj === undefined
-          ? ""
-          : `: ${String(obj.error ?? "")} ${String(obj.message ?? "")}`.trimEnd();
-      return { ok: false, message: `HTTP ${res.status}${detail}` };
-    }
-    if (obj === undefined) return { ok: false, message: "the response is not a JSON object" };
-    return { ok: true, value: obj };
+    res = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      redirect: "error",
+    });
   } catch (e) {
-    return { ok: false, message: e instanceof Error ? e.message : String(e) };
+    const cause = (e as { cause?: { message?: unknown } } | null)?.cause?.message;
+    return { ok: false, kind: cause === "unexpected redirect" ? "redirect" : "network" };
   }
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel();
+    return { ok: false, kind: "redirect", status: res.status };
+  }
+  let obj: Record<string, unknown> | undefined;
+  try {
+    const text = await readBounded(res, MAX_RESPONSE_BYTES);
+    const json: unknown = text === undefined ? undefined : text === "" ? {} : JSON.parse(text);
+    if (typeof json === "object" && json !== null && !Array.isArray(json)) {
+      obj = json as Record<string, unknown>;
+    }
+  } catch {
+    obj = undefined;
+  }
+  if (!res.ok) {
+    const name = obj?.error;
+    const safe = typeof name === "string" && ERROR_NAME.test(name) && !echoes(name);
+    return { ok: false, kind: "rejected", status: res.status, ...(safe ? { name } : {}) };
+  }
+  if (obj === undefined) return { ok: false, kind: "bad", status: res.status };
+  return { ok: true, value: obj };
+}
+
+function failureOf(prefix: "login" | "write", p: Refused): Failure {
+  const code = `${prefix}_${p.kind === "bad" ? "bad_response" : p.kind}` as FailureCode;
+  return {
+    code,
+    ...(p.status === undefined ? {} : { status: p.status }),
+    ...(p.name === undefined ? {} : { name: p.name }),
+  };
 }
 
 export interface SessionOptions {
@@ -74,118 +166,206 @@ export interface SessionOptions {
   readonly password: string;
 }
 
-export async function createSession(options: SessionOptions): Promise<Outcome<Session>> {
-  const url = `${normalizePdsUrl(options.pdsUrl)}/xrpc/com.atproto.server.createSession`;
-  const r = await xrpcPost(options.fetch, url, {
-    identifier: options.identifier,
-    password: options.password,
-  });
-  if (!r.ok) {
-    return {
-      ok: false,
-      message: `createSession failed: ${scrubAll(r.message, [options.password])}`,
-    };
-  }
-  const { did, handle, accessJwt } = r.value;
-  if (typeof did !== "string" || typeof accessJwt !== "string" || accessJwt === "") {
-    return { ok: false, message: "createSession failed: the response lacks did or accessJwt" };
-  }
-  return { ok: true, value: new Session(did, typeof handle === "string" ? handle : "", accessJwt) };
-}
+export type SessionResult =
+  { ok: true; session: Session } | { ok: false; failure: Failure; message: string };
 
-export interface PublishOptions {
-  readonly fetch: HttpLike;
-  readonly pdsUrl: string;
-  readonly session: Session;
-  readonly repo: string;
-  readonly collection: string;
-  readonly writes: Writes;
-}
+const failed = (failure: Failure): SessionResult => ({
+  ok: false,
+  failure,
+  message: describeFailure(failure),
+});
 
-export interface PublishFailure {
-  readonly op: "put" | "delete";
-  readonly rkey: string;
-  readonly message: string;
+const isToken = (v: unknown): v is string =>
+  typeof v === "string" && v.length > 0 && v.length <= MAX_TOKEN_CHARS;
+
+export async function createSession(options: SessionOptions): Promise<SessionResult> {
+  const origin = checkOrigin(options.pdsUrl);
+  if (origin === undefined) {
+    return failed({ code: "bad_origin", reason: "use https, or http on a loopback host" });
+  }
+  if (options.password === "") return failed({ code: "refused", reason: "empty password" });
+  const password = options.password;
+  const r = await post(
+    options.fetch,
+    `${origin}/xrpc/com.atproto.server.createSession`,
+    { identifier: options.identifier, password },
+    (s) => s.includes(password),
+  );
+  if (!r.ok) return failed(failureOf("login", r));
+  const { did, handle, accessJwt, refreshJwt } = r.value;
+  if (!isToken(accessJwt) || !isToken(refreshJwt) || !isDid(did) || !isHandle(handle)) {
+    return failed({ code: "login_bad_response" });
+  }
+  const secrets = [accessJwt, refreshJwt, password];
+  if (secrets.some((x) => did.includes(x) || handle.includes(x))) {
+    return failed({ code: "login_echo" });
+  }
+  if (options.identifier.startsWith("did:") && did !== options.identifier) {
+    return failed({ code: "login_bad_response", reason: "the DID is not the identifier" });
+  }
+  const session = new Session(MINT, origin, did, handle);
+  SECRETS.set(session, { access: accessJwt, all: secrets, expired: false });
+  return { ok: true, session };
 }
 
 export interface PublishResult {
   readonly put: readonly string[];
   readonly deleted: readonly string[];
-  readonly failed: readonly PublishFailure[];
-  readonly refused?: string;
+  readonly failed: readonly Failure[];
+  readonly pending: readonly string[];
+  readonly refused?: Failure;
 }
 
-function refusal(options: PublishOptions): string | undefined {
-  if (!NSID.test(options.collection)) return `${options.collection} is not an NSID`;
-  if (options.repo !== options.session.did) {
-    return `the session is for ${options.session.did}, not ${options.repo}`;
-  }
-  const rkeys = [...options.writes.put.map((w) => w.rkey), ...options.writes.delete];
-  const bad = rkeys.find((k) => !RKEY.test(k) || k === "." || k === "..");
-  if (bad !== undefined) return `${JSON.stringify(bad)} is not a valid rkey`;
-  for (const w of options.writes.put) {
-    let value: unknown;
-    try {
-      value = JSON.parse(w.json);
-    } catch {
-      return `the record for ${w.rkey} is not JSON`;
-    }
-    const type = (value as { $type?: unknown } | null)?.$type;
-    if (type !== options.collection) {
-      return `the record for ${w.rkey} has $type ${String(type)}, not ${options.collection}`;
-    }
-  }
-  return undefined;
+export interface ReconcileResult extends PublishResult {
+  readonly writes: Writes;
+  readonly adopted?: { readonly records: number; readonly ignored: number };
 }
 
-export async function publishRecords(options: PublishOptions): Promise<PublishResult> {
-  const refused = refusal(options);
-  if (refused !== undefined) return { put: [], deleted: [], failed: [], refused };
-  const base = `${normalizePdsUrl(options.pdsUrl)}/xrpc/com.atproto.repo.`;
-  const auth = options.session.authorization();
-  const fail = (op: PublishFailure["op"], rkey: string, message: string): PublishFailure => ({
-    op,
-    rkey,
-    message: scrubAll(options.session.scrub(message), []),
-  });
-  const put: string[] = [];
-  const deleted: string[] = [];
-  const failed: PublishFailure[] = [];
-  const { repo, collection } = options;
-  for (const w of options.writes.put) {
-    const record = JSON.parse(w.json) as unknown;
-    const r = await xrpcPost(
-      options.fetch,
-      `${base}putRecord`,
-      { repo, collection, rkey: w.rkey, record },
-      auth,
+const EMPTY: Writes = { put: [], delete: [] };
+const NOTHING = { put: [], deleted: [], failed: [], pending: [] } as const;
+
+export class Publisher {
+  #known: Map<string, string> | undefined;
+  readonly #owned = new Set<string>();
+
+  constructor(
+    readonly session: Session,
+    readonly collection: string,
+  ) {
+    if (!isNsid(collection)) throw new Error("refused: the collection is not an NSID");
+  }
+
+  get adopted(): boolean {
+    return this.#known !== undefined;
+  }
+
+  async adopt(fetch: HttpLike): Promise<{ records: number; ignored: number } | Failure> {
+    const { did } = this.session;
+    const listed = await listCollection(
+      { fetch, pdsUrl: this.session.origin, collection: this.collection },
+      did,
     );
-    if (!r.ok) failed.push(fail("put", w.rkey, r.message));
-    else if (r.value.uri !== `at://${repo}/${collection}/${w.rkey}`) {
-      failed.push(fail("put", w.rkey, `putRecord answered for ${String(r.value.uri)}`));
-    } else put.push(w.rkey);
+    if (listed.error !== undefined) return { code: "adopt_failed" };
+    const known = new Map<string, string>();
+    let ignored = 0;
+    for (const item of listed.items) {
+      const { uri, value } = (item ?? {}) as Record<string, unknown>;
+      const parsed = typeof uri === "string" ? parseAtUri(uri) : undefined;
+      const rkey = parsed?.ok === true ? parsed.value.rkey : "";
+      const mine =
+        uri === `at://${did}/${this.collection}/${rkey}` && isRkey(rkey) && !known.has(rkey);
+      if (!mine) {
+        ignored++;
+        continue;
+      }
+      let json: string;
+      try {
+        json = encodeRecord(value as { [key: string]: AtValue });
+      } catch {
+        json = "\0unencodable";
+      }
+      known.set(rkey, this.session.echoes(json) ? "\0echo" : json);
+    }
+    this.#known = known;
+    for (const rkey of known.keys()) this.#owned.add(rkey);
+    return { records: known.size, ignored };
   }
-  for (const rkey of options.writes.delete) {
-    const r = await xrpcPost(
-      options.fetch,
-      `${base}deleteRecord`,
-      { repo, collection, rkey },
-      auth,
-    );
-    if (r.ok) deleted.push(rkey);
-    else failed.push(fail("delete", rkey, r.message));
-  }
-  return { put, deleted, failed };
-}
 
-export function afterPublish(
-  published: ReadonlyMap<string, string>,
-  writes: Writes,
-  result: PublishResult,
-): Map<string, string> {
-  const out = new Map(published);
-  const done = new Set(result.put);
-  for (const w of writes.put) if (done.has(w.rkey)) out.set(w.rkey, w.json);
-  for (const rkey of result.deleted) out.delete(rkey);
-  return out;
+  refusal(writes: Writes): string | undefined {
+    if (this.session.expired) return "session_expired";
+    const rkeys = [...writes.put.map((w) => w.rkey), ...writes.delete];
+    if (new Set(rkeys).size !== rkeys.length) return "duplicate rkey in one batch";
+    if (!rkeys.every(isRkey)) return "an rkey is not valid";
+    if (!writes.delete.every((k) => this.#owned.has(k))) {
+      return "a delete names an rkey this publisher does not own";
+    }
+    for (const w of writes.put) {
+      let value: unknown;
+      try {
+        value = JSON.parse(w.json);
+      } catch {
+        return "a record is not JSON";
+      }
+      if ((value as { $type?: unknown } | null)?.$type !== this.collection) {
+        return "a record's $type is not the publisher's collection";
+      }
+    }
+    return undefined;
+  }
+
+  async publish(fetch: HttpLike, writes: Writes): Promise<PublishResult> {
+    const reason = this.refusal(writes);
+    if (reason !== undefined) {
+      const code = reason === "session_expired" ? "session_expired" : "refused";
+      return { ...NOTHING, refused: { code, reason } };
+    }
+    const base = `${this.session.origin}/xrpc/com.atproto.repo.`;
+    const repo = this.session.did;
+    const collection = this.collection;
+    const echoes = (s: string) => this.session.echoes(s);
+    const put: string[] = [];
+    const deleted: string[] = [];
+    const failures: Failure[] = [];
+    const ops = [
+      ...writes.put.map((w) => ({ op: "put" as const, rkey: w.rkey, json: w.json })),
+      ...writes.delete.map((rkey) => ({ op: "delete" as const, rkey, json: "" })),
+    ];
+    for (let i = 0; i < ops.length; i++) {
+      const { op, rkey, json } = ops[i] as (typeof ops)[number];
+      if (this.session.expired) {
+        return { put, deleted, failed: failures, pending: ops.slice(i).map((o) => o.rkey) };
+      }
+      const body =
+        op === "put"
+          ? { repo, collection, rkey, record: JSON.parse(json) as unknown }
+          : { repo, collection, rkey };
+      const method = op === "put" ? "putRecord" : "deleteRecord";
+      const r = await post(fetch, `${base}${method}`, body, echoes, this.session.authorization());
+      if (!r.ok) {
+        const expired = r.status === 401 || (r.name !== undefined && EXPIRED_NAMES.has(r.name));
+        if (expired) expire(this.session);
+        const f = failureOf("write", r);
+        failures.push({ ...f, ...(expired ? { code: "session_expired" } : {}), op, rkey });
+        continue;
+      }
+      if (op === "put") {
+        if (r.value.uri !== `at://${repo}/${collection}/${rkey}` || !checkCid(r.value.cid).ok) {
+          failures.push({ code: "write_bad_response", op, rkey });
+          continue;
+        }
+        put.push(rkey);
+        this.#owned.add(rkey);
+      } else {
+        deleted.push(rkey);
+        this.#owned.delete(rkey);
+      }
+    }
+    return { put, deleted, failed: failures, pending: [] };
+  }
+
+  async reconcile(fetch: HttpLike, next: ReadonlyMap<string, string>): Promise<ReconcileResult> {
+    if (this.session.expired) {
+      return { writes: EMPTY, ...NOTHING, refused: { code: "session_expired" } };
+    }
+    let adopted: { records: number; ignored: number } | undefined;
+    if (this.#known === undefined) {
+      const a = await this.adopt(fetch);
+      if ("code" in a) return { writes: EMPTY, ...NOTHING, refused: a };
+      adopted = a;
+    }
+    const known = this.#known as Map<string, string>;
+    const writes = writesNeeded(known, next);
+    const extra = adopted === undefined ? {} : { adopted };
+    if (writes.put.length === 0 && writes.delete.length === 0) {
+      return { writes, ...NOTHING, ...extra };
+    }
+    const result = await this.publish(fetch, writes);
+    if (result.refused !== undefined || result.failed.length > 0 || result.pending.length > 0) {
+      this.#known = undefined;
+    } else {
+      for (const w of writes.put) known.set(w.rkey, w.json);
+      for (const rkey of writes.delete) known.delete(rkey);
+    }
+    return { writes, ...result, ...extra };
+  }
 }

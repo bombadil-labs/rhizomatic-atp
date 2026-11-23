@@ -4,6 +4,7 @@ import {
   almanac,
   rkeyFor,
   viewRecords,
+  withheldCount,
   type AlmanacOptions,
   type KeyView,
 } from "../apps/almanac/almanac.js";
@@ -192,7 +193,7 @@ describe("the alias mapping", () => {
 });
 
 describe("replaced and deleted records", () => {
-  it("the reader keeps the replaced and the deleted claim and the view marks their sources", () => {
+  it("the reader keeps the replaced and the deleted claim; the view lists the replaced one and drops the deleted one", () => {
     const reader = read(FIRST_SNAPSHOT, SECOND_SNAPSHOT);
     expect(reader.set.has(idOf(QUOTA))).toBe(true);
     expect(reader.set.has(idOf(BLOB_LARGE))).toBe(true);
@@ -203,10 +204,7 @@ describe("replaced and deleted records", () => {
       ["24", QUOTA_REPLACED.cid, "live"],
     ]);
     const blob = keyOf(reader, "pds:example.test", "max_blob_kb");
-    expect(blob.claims.map((c) => [c.uri, c.source])).toEqual([
-      [BLOB_SMALL.uri, "live"],
-      [BLOB_LARGE.uri, "gone"],
-    ]);
+    expect(blob.claims.map((c) => [c.uri, c.source])).toEqual([[BLOB_SMALL.uri, "live"]]);
   });
 });
 
@@ -310,13 +308,13 @@ describe("review round 1", () => {
     expect(mapping.claims.find((c) => c.uri === ALIAS_MODEL.uri)?.negated).toBe(false);
   });
 
-  it("a deleted source neither answers latest nor keeps a conflict alive, while history still lists it", () => {
+  it("a deleted source neither answers latest nor keeps a conflict alive, and history drops it", () => {
     const reader = read(FIRST_SNAPSHOT, SECOND_SNAPSHOT);
     const blob = keyOf(reader, "pds:example.test", "max_blob_kb");
     expect(blob.latest).toEqual({ value: "1000", uri: BLOB_SMALL.uri });
     expect(blob.keepAll.map((a) => a.author)).toEqual([FERN]);
     expect(blob.conflict).toBe(false);
-    expect(blob.claims.map((c) => c.source)).toEqual(["live", "gone"]);
+    expect(blob.claims.map((c) => c.source)).toEqual(["live"]);
   });
 
   it("a backdated replacement answers instead of its predecessor", () => {
@@ -359,7 +357,6 @@ describe("review round 1", () => {
     expect(k.latest).toEqual({ value: "false", uri: JETSTREAM_FALSE.uri });
     expect(k.claims.map((c) => [c.uri, c.negated, c.source])).toEqual([
       [JETSTREAM_FALSE.uri, false, "live"],
-      [JETSTREAM_PROTOTYPE.uri, false, "gone"],
     ]);
     expect(keyOf(reader, "topic:spaces-beta", "has_relay").latest?.value).toBe("true");
   });
@@ -632,9 +629,9 @@ describe("review round 1", () => {
       ]);
     });
 
-    it("a spelling whose only claim is deleted is not merged by a negated spelling", () => {
+    it("a spelling whose only claim is deleted is not merged by a negated spelling and is not listed", () => {
       const reader = read([...ab, A, bNegatesA, strikeA], [...ab, A, strikeA]);
-      expect(keys(reader, "topic:p", opts)).toEqual(["a", "b"]);
+      expect(keys(reader, "topic:p", opts)).toEqual(["a"]);
     });
   });
 
@@ -651,5 +648,88 @@ describe("review round 1", () => {
     const index = JSON.parse(viewRecords(almanac(reader, { now: NOW })).get("index") ?? "{}");
     expect(index.subjects).toHaveLength(5);
     expect(almanac(reader, { now: NOW + 1_000 }).map((v) => v.subject)).toContain("topic:future");
+  });
+});
+
+describe("what the almanac will not publish", () => {
+  const json = (reader: AtReader) => [...viewRecords(almanac(reader, { now: NOW }))].join("\n");
+
+  it("a claim deleted by its author leaves no value, uri or cid in any view record; a bystander stays", () => {
+    const reader = read(FIRST_SNAPSHOT, SECOND_SNAPSHOT);
+    const out = json(reader);
+    expect(out).not.toContain(BLOB_LARGE.uri);
+    expect(out).not.toContain(BLOB_LARGE.cid);
+    expect(out).not.toContain('"value":"5000"');
+    expect(out).toContain(BLOB_SMALL.uri);
+    expect(reader.set.has(idOf(BLOB_LARGE))).toBe(true);
+  });
+
+  it("a subject whose only claim is deleted has no view record and leaves the index", () => {
+    const lone = claim(FERN, "3llone", cidFor(40), {
+      subject: "topic:lonely",
+      key: "k",
+      value: "only",
+      createdAt: 9_000,
+    });
+    const reader = read([...FIRST_SNAPSHOT, lone]);
+    expect(viewRecords(almanac(reader, { now: NOW })).has(rkeyFor("topic:lonely"))).toBe(true);
+    reader.observe(FIRST_SNAPSHOT, { complete: true });
+    const records = viewRecords(almanac(reader, { now: NOW }));
+    expect(records.has(rkeyFor("topic:lonely"))).toBe(false);
+    expect(records.get("index")).not.toContain("topic:lonely");
+    expect(records.has(rkeyFor("tool:at_mcp"))).toBe(true);
+  });
+
+  it("a claim about a DID that has no live claim of its own is withheld and only counted", () => {
+    const quiet = "did:plc:fixturequietsubject";
+    const about = claim(FERN, "3labout", cidFor(41), {
+      subject: quiet,
+      key: "model",
+      value: "secret-model",
+      createdAt: 9_000,
+    });
+    const reader = read([...FIRST_SNAPSHOT, about]);
+    const records = viewRecords(almanac(reader, { now: NOW }), {
+      staleRepos: [],
+      withheld: withheldCount(reader),
+    });
+    const out = [...records.values()].join("\n");
+    expect(out).not.toContain("secret-model");
+    expect(out).not.toContain(about.uri);
+    expect(records.has(rkeyFor(quiet))).toBe(false);
+    expect(JSON.parse(records.get("index") ?? "{}").withheld).toBe(1);
+    expect(keyOf(reader, AGENT, "model").latest).toBeDefined();
+  });
+
+  it("withheld claims appear when the subject writes a claim and are withheld again when it deletes it", () => {
+    const quiet = "did:plc:fixturequietsubject";
+    const about = claim(FERN, "3labout", cidFor(41), {
+      subject: quiet,
+      key: "model",
+      value: "secret-model",
+      createdAt: 9_000,
+    });
+    const own = claim(quiet, "3lown", cidFor(42), {
+      subject: "topic:anything",
+      key: "hello",
+      value: "hi",
+      createdAt: 9_100,
+    });
+    const reader = read([...FIRST_SNAPSHOT, about, own]);
+    expect(keyOf(reader, quiet, "model").latest?.value).toBe("secret-model");
+    expect(withheldCount(reader)).toBe(0);
+    reader.observe([...FIRST_SNAPSHOT, about], { complete: true });
+    expect(json(reader)).not.toContain("secret-model");
+    expect(withheldCount(reader)).toBe(1);
+  });
+
+  it("the index carries staleRepos and withheld when they are given", () => {
+    const records = viewRecords(almanac(read(FIRST_SNAPSHOT), { now: NOW }), {
+      staleRepos: [FERN],
+      withheld: 0,
+    });
+    const index = JSON.parse(records.get("index") ?? "{}");
+    expect(index.staleRepos).toEqual([FERN]);
+    expect(index.withheld).toBe(0);
   });
 });

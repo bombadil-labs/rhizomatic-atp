@@ -1,70 +1,104 @@
 import {
   AtReader,
   CLAIM_NSID,
+  Publisher,
   VIEW_NSID,
-  afterPublish,
+  describeFailure,
   encodeRecord,
-  parseAtUri,
+  isDid,
   pollRepos,
-  publishRecords,
-  readCollection,
-  writesNeeded,
   type AtValue,
+  type Dangling,
+  type FetchedRecord,
   type HttpLike,
-  type ObserveReport,
+  type PollResult,
   type PollState,
-  type PublishResult,
+  type ReconcileResult,
+  type Rejection,
   type Session,
-  type Writes,
 } from "../../src/index.js";
-import { almanac, viewRecords } from "./almanac.js";
+import { almanac, viewRecords, withheldCount } from "./almanac.js";
 
 export interface CycleState {
   readonly reader: AtReader;
   readonly poll?: PollState;
-  readonly published?: ReadonlyMap<string, string>;
+  readonly publisher?: Publisher;
+  readonly rejections: ReadonlyMap<string, number>;
 }
 
 export interface CycleOptions {
   readonly fetch: HttpLike;
-  readonly pdsUrl: string;
   readonly session: Session;
   readonly now: number;
   readonly aliasTrust?: readonly string[];
   readonly state?: CycleState;
 }
 
+export type Skipped = "listing_incomplete" | "session_expired";
+
 export interface CycleResult {
   readonly state: CycleState;
   readonly requests: { readonly [method: string]: number };
   readonly reads: readonly string[];
-  readonly writes: Writes;
-  readonly publish: PublishResult;
-  readonly observe: ObserveReport;
+  readonly publish?: ReconcileResult;
+  readonly skipped?: Skipped;
+  readonly rejected: readonly Rejection[];
+  readonly dangling: readonly Dangling[];
+  readonly stale: readonly string[];
+  readonly echoes: number;
   readonly errors: readonly string[];
   readonly ms: { readonly poll: number; readonly compute: number; readonly publish: number };
 }
 
-const NOTHING: PublishResult = { put: [], deleted: [], failed: [] };
+const CONTROL = /[\u0000-\u001f\u007f]/g;
 
-async function readPublished(
-  fetch: HttpLike,
-  pdsUrl: string,
-  did: string,
-): Promise<{ published: Map<string, string> } | { error: string }> {
-  const read = await readCollection({ fetch, pdsUrl, collection: VIEW_NSID }, did);
-  if ("error" in read) return read;
-  const published = new Map<string, string>();
-  for (const r of read.records) {
-    const uri = parseAtUri(r.uri);
-    if (!uri.ok) return { error: `${r.uri}: ${uri.reason}` };
-    try {
-      published.set(uri.value.rkey, encodeRecord(r.value as { [key: string]: AtValue }));
-    } catch (e) {
-      published.set(uri.value.rkey, `\0${e instanceof Error ? e.message : String(e)}`);
-    }
+function textOf(r: FetchedRecord): string {
+  let value: string;
+  try {
+    value = encodeRecord(r.value as { [k: string]: AtValue });
+  } catch {
+    value = JSON.stringify(r.value) ?? "";
   }
-  return { published };
+  return `${String(r.uri)} ${String(r.cid)} ${value}`;
+}
+
+function clean(session: Session, polled: PollResult): { polled: PollResult; echoes: number } {
+  const dropped = new Set<string>();
+  const safeRecord = (r: FetchedRecord): boolean => {
+    const text = textOf(r);
+    if (!session.echoes(text)) return true;
+    dropped.add(text);
+    return false;
+  };
+  const safeDid = (did: string) => isDid(did) && !session.echoes(did);
+  const repos = Object.fromEntries(
+    Object.entries(polled.state.repos)
+      .filter(([did, snap]) => safeDid(did) && !session.echoes(snap.rev))
+      .map(([did, snap]) => [did, { rev: snap.rev, records: snap.records.filter(safeRecord) }]),
+  );
+  const failures = Object.fromEntries(
+    Object.entries(polled.state.failures).filter(
+      ([did, f]) => safeDid(did) && !session.echoes(f.rev),
+    ),
+  );
+  const records = polled.records.filter(safeRecord);
+  return {
+    echoes: dropped.size,
+    polled: {
+      ...polled,
+      records,
+      fresh: polled.fresh.filter(safeDid),
+      stale: polled.stale.filter(safeDid),
+      errors: polled.errors.map((e) => ({
+        stage: e.stage,
+        ...(e.did !== undefined && safeDid(e.did) ? { did: e.did } : {}),
+        message: session.echoes(e.message)
+          ? "the message is withheld: it holds a credential"
+          : e.message.replace(CONTROL, " ").slice(0, 300),
+      })),
+      state: { ...polled.state, repos, failures },
+    },
+  };
 }
 
 export async function runCycle(options: CycleOptions): Promise<CycleResult> {
@@ -80,63 +114,66 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
     }
     return options.fetch(url, init);
   };
-  const { pdsUrl, session } = options;
+  const { session } = options;
   const reader = options.state?.reader ?? new AtReader();
+  const kept = options.state?.publisher;
+  const publisher = kept?.session === session ? kept : new Publisher(session, VIEW_NSID);
+  const rejections = new Map(options.state?.rejections ?? []);
   const errors: string[] = [];
   const t0 = performance.now();
-  const polled = await pollRepos({
+  const raw = await pollRepos({
     fetch,
-    pdsUrl,
+    pdsUrl: session.origin,
     collection: CLAIM_NSID,
     ...(options.state?.poll === undefined ? {} : { state: options.state.poll }),
   });
-  for (const e of polled.errors) errors.push(`poll (${e.stage}): ${e.message}`);
-  let published = options.state?.published;
-  if (published === undefined) {
-    const read = await readPublished(fetch, pdsUrl, session.did);
-    if ("error" in read) errors.push(`reading the published views: ${read.error}`);
-    else published = read.published;
+  const { polled, echoes } = clean(session, raw);
+  for (const e of polled.errors) {
+    errors.push(`poll ${e.stage}${e.did === undefined ? "" : ` ${e.did}`}: ${e.message}`);
   }
+  if (echoes > 0) errors.push(`dropped ${echoes} records that hold a credential`);
   const t1 = performance.now();
   const observe = reader.observe(polled.records, {
     complete: polled.complete,
     fresh: polled.fresh,
     stale: polled.stale,
   });
+  const rejected = observe.rejected.filter((r) => {
+    const key = `${r.uri} ${r.cid}`;
+    const n = rejections.get(key) ?? 0;
+    rejections.set(key, n + 1);
+    return n === 0;
+  });
   const next = viewRecords(
     almanac(reader, {
       now: options.now,
       ...(options.aliasTrust === undefined ? {} : { aliasTrust: options.aliasTrust }),
     }),
+    { staleRepos: polled.stale, withheld: withheldCount(reader) },
   );
   const t2 = performance.now();
-  const writes = published === undefined ? { put: [], delete: [] } : writesNeeded(published, next);
-  let publish = NOTHING;
-  if (published !== undefined && (writes.put.length > 0 || writes.delete.length > 0)) {
-    publish = await publishRecords({
-      fetch,
-      pdsUrl,
-      session,
-      repo: session.did,
-      collection: VIEW_NSID,
-      writes,
-    });
-    if (publish.refused !== undefined) errors.push(`publish refused: ${publish.refused}`);
-    for (const f of publish.failed) errors.push(`${f.op} ${f.rkey} failed: ${f.message}`);
-    published = afterPublish(published, writes, publish);
+  let publish: ReconcileResult | undefined;
+  let skipped: Skipped | undefined;
+  if (!polled.complete) skipped = "listing_incomplete";
+  else if (session.expired) skipped = "session_expired";
+  else {
+    publish = await publisher.reconcile(fetch, next);
+    if (publish.refused !== undefined) errors.push(`publish ${describeFailure(publish.refused)}`);
+    for (const f of publish.failed) errors.push(`publish ${describeFailure(f)}`);
+    if (publish.pending.length > 0) errors.push(`publish pending: ${publish.pending.join(" ")}`);
   }
+  if (skipped !== undefined) errors.push(`publish skipped: ${skipped}`);
   const t3 = performance.now();
   return {
-    state: {
-      reader,
-      poll: polled.state,
-      ...(published === undefined ? {} : { published }),
-    },
+    state: { reader, poll: polled.state, publisher, rejections },
     requests,
-    reads,
-    writes,
-    publish,
-    observe,
+    reads: reads.filter((x) => !session.echoes(x)),
+    ...(publish === undefined ? {} : { publish }),
+    ...(skipped === undefined ? {} : { skipped }),
+    rejected,
+    dangling: observe.dangling,
+    stale: polled.stale,
+    echoes,
     errors,
     ms: { poll: t1 - t0, compute: t2 - t1, publish: t3 - t2 },
   };

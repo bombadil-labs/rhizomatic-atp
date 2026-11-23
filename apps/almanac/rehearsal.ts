@@ -6,15 +6,16 @@ import { TestNetworkNoAppView } from "@atproto/dev-env";
 import {
   CLAIM_NSID,
   VIEW_NSID,
+  checkCid,
   createSession,
   encodeRecord,
-  readCollection,
+  parseAtUri,
   type AtValue,
   type HttpLike,
   type Session,
   type StrongRef,
 } from "../../src/index.js";
-import { rkeyFor } from "./almanac.js";
+import { INDEX_RKEY, rkeyFor } from "./almanac.js";
 import { runCycle, type CycleResult, type CycleState } from "./cycle.js";
 
 export interface Agent {
@@ -26,16 +27,33 @@ export interface Agent {
 export interface Written extends StrongRef {
   readonly rkey: string;
   readonly at: number;
-  readonly response: Record<string, unknown>;
+  readonly validationStatus?: "valid" | "unknown";
+  readonly commitRev?: string;
 }
 
-export interface Xrpc {
+export interface Fetched {
   readonly status: number;
+  readonly error?: string;
+  readonly uri?: string;
+  readonly cid?: string;
+  readonly json?: string;
+}
+
+const ERROR_NAME = /^[A-Za-z]{1,64}$/;
+const TID = /^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/;
+
+type Fault = (url: URL) => Response | undefined;
+
+interface Raw {
+  readonly status: number;
+  readonly error?: string;
   readonly body: Record<string, unknown>;
 }
 
 export class LocalPds {
   private state: CycleState | undefined;
+  private faults: Fault[] = [];
+  private readonly sessions: Session[] = [];
   private constructor(
     private readonly net: TestNetworkNoAppView,
     private readonly dir: string,
@@ -66,11 +84,29 @@ export class LocalPds {
     }
   }
 
-  readonly fetch: HttpLike = (url, init) => fetch(url, init);
+  readonly fetch: HttpLike = (url, init) => {
+    const u = new URL(url);
+    for (const f of this.faults) {
+      const r = f(u);
+      if (r !== undefined) return Promise.resolve(r);
+    }
+    return fetch(url, init);
+  };
 
-  async xrpc(nsid: string, params: Record<string, string> | object, auth?: Session): Promise<Xrpc> {
+  withFault<T>(fault: Fault, run: () => Promise<T>): Promise<T> {
+    this.faults = [fault];
+    return run().finally(() => {
+      this.faults = [];
+    });
+  }
+
+  private echoes(text: string): boolean {
+    return this.sessions.some((s) => s.echoes(text));
+  }
+
+  private async raw(nsid: string, params: object, auth?: Session): Promise<Raw> {
     const post = auth !== undefined || nsid.startsWith("com.atproto.server.");
-    const url = new URL(`/xrpc/${nsid}`, this.url);
+    const url = new URL(`/xrpc/${nsid}`, auth?.origin ?? this.url);
     if (!post) url.search = new URLSearchParams(params as Record<string, string>).toString();
     const headers: Record<string, string> = {};
     if (post) headers["content-type"] = "application/json";
@@ -78,25 +114,33 @@ export class LocalPds {
     const res = await fetch(url, {
       method: post ? "POST" : "GET",
       headers,
+      redirect: "error",
       ...(post ? { body: JSON.stringify(params) } : {}),
     });
     const text = await res.text();
-    return {
-      status: res.status,
-      body: text === "" ? {} : (JSON.parse(text) as Record<string, unknown>),
-    };
+    let body: Record<string, unknown> = {};
+    try {
+      const parsed: unknown = text === "" ? {} : JSON.parse(text);
+      if (typeof parsed === "object" && parsed !== null) body = parsed as Record<string, unknown>;
+    } catch {
+      body = {};
+    }
+    const name = body.error;
+    const safe = typeof name === "string" && ERROR_NAME.test(name) && !this.echoes(name);
+    return { status: res.status, ...(safe ? { error: name } : {}), body };
   }
 
   async account(name: string): Promise<Agent> {
     const handle = `${name}.test`;
     const password = randomBytes(24).toString("base64url");
-    const made = await this.xrpc("com.atproto.server.createAccount", {
+    const made = await this.raw("com.atproto.server.createAccount", {
       handle,
       email: `${name}@example.invalid`,
       password,
     });
-    if (made.status !== 200)
-      throw new Error(`createAccount ${handle}: HTTP ${made.status} ${String(made.body.message)}`);
+    if (made.status !== 200) {
+      throw new Error(`createAccount ${handle}: HTTP ${made.status} ${made.error ?? ""}`);
+    }
     const s = await createSession({
       fetch: this.fetch,
       pdsUrl: this.url,
@@ -104,68 +148,133 @@ export class LocalPds {
       password,
     });
     if (!s.ok) throw new Error(s.message);
-    return { handle, did: s.value.did, session: s.value };
+    this.sessions.push(s.session);
+    return { handle, did: s.session.did, session: s.session };
   }
 
   async create(agent: Agent, record: Record<string, unknown>): Promise<Written> {
-    const r = await this.xrpc(
+    const r = await this.raw(
       "com.atproto.repo.createRecord",
       { repo: agent.did, collection: CLAIM_NSID, record: { $type: CLAIM_NSID, ...record } },
       agent.session,
     );
-    return this.written(r);
+    return this.written(r, agent, CLAIM_NSID);
   }
 
-  async replace(agent: Agent, rkey: string, record: Record<string, unknown>): Promise<Written> {
-    const r = await this.xrpc(
+  async put(
+    agent: Agent,
+    collection: string,
+    rkey: string,
+    record: Record<string, unknown>,
+  ): Promise<Written> {
+    const r = await this.raw(
       "com.atproto.repo.putRecord",
-      { repo: agent.did, collection: CLAIM_NSID, rkey, record: { $type: CLAIM_NSID, ...record } },
+      { repo: agent.did, collection, rkey, record: { $type: collection, ...record } },
       agent.session,
     );
-    return this.written(r);
+    return this.written(r, agent, collection);
   }
 
-  async remove(agent: Agent, rkey: string): Promise<Xrpc> {
-    const r = await this.xrpc(
+  async remove(agent: Agent, rkey: string): Promise<void> {
+    const r = await this.raw(
       "com.atproto.repo.deleteRecord",
       { repo: agent.did, collection: CLAIM_NSID, rkey },
       agent.session,
     );
-    if (r.status !== 200) throw new Error(`deleteRecord: HTTP ${r.status}`);
-    return r;
+    if (r.status !== 200) throw new Error(`deleteRecord: HTTP ${r.status} ${r.error ?? ""}`);
   }
 
-  private written(r: Xrpc): Written {
-    if (r.status !== 200)
-      throw new Error(`write failed: HTTP ${r.status} ${JSON.stringify(r.body)}`);
-    const uri = String(r.body.uri);
+  private written(r: Raw, agent: Agent, collection: string): Written {
+    if (r.status !== 200) throw new Error(`write failed: HTTP ${r.status} ${r.error ?? ""}`);
+    const uri = r.body.uri;
+    const parsed = typeof uri === "string" ? parseAtUri(uri) : undefined;
+    const cid = checkCid(r.body.cid);
+    if (parsed?.ok !== true || parsed.value.did !== agent.did) {
+      throw new Error("write failed: the response has no valid uri for this repository");
+    }
+    if (parsed.value.collection !== collection || !cid.ok) {
+      throw new Error("write failed: the response has no valid collection or cid");
+    }
+    const status = r.body.validationStatus;
+    const rev = (r.body.commit as { rev?: unknown } | undefined)?.rev;
     return {
-      uri,
-      cid: String(r.body.cid),
-      rkey: uri.split("/").pop() ?? "",
+      uri: uri as string,
+      cid: cid.value,
+      rkey: parsed.value.rkey,
       at: performance.now(),
-      response: r.body,
+      ...(status === "valid" || status === "unknown" ? { validationStatus: status } : {}),
+      ...(typeof rev === "string" && TID.test(rev) ? { commitRev: rev } : {}),
     };
   }
 
-  async getRecord(repo: string, collection: string, rkey: string, cid?: string): Promise<Xrpc> {
-    return this.xrpc("com.atproto.repo.getRecord", {
+  async listedRev(did: string): Promise<string | undefined> {
+    const r = await this.raw("com.atproto.sync.listRepos", { limit: "1000" });
+    const repos = Array.isArray(r.body.repos) ? (r.body.repos as unknown[]) : [];
+    const entry = repos.find((x) => (x as { did?: unknown } | null)?.did === did) as
+      { rev?: unknown } | undefined;
+    return typeof entry?.rev === "string" && TID.test(entry.rev) ? entry.rev : undefined;
+  }
+
+  async getRecord(repo: string, collection: string, rkey: string, cid?: string): Promise<Fetched> {
+    const r = await this.raw("com.atproto.repo.getRecord", {
       repo,
       collection,
       rkey,
       ...(cid === undefined ? {} : { cid }),
     });
+    return this.fetched(r);
+  }
+
+  async getBlocks(did: string, cid: string): Promise<Fetched> {
+    const url = new URL("/xrpc/com.atproto.sync.getBlocks", this.url);
+    url.search = new URLSearchParams({ did, cids: cid }).toString();
+    const res = await fetch(url, { redirect: "error" });
+    if (res.ok) {
+      await res.body?.cancel();
+      return { status: res.status };
+    }
+    let name: unknown;
+    try {
+      name = ((await res.json()) as { error?: unknown }).error;
+    } catch {
+      name = undefined;
+    }
+    return typeof name === "string" && ERROR_NAME.test(name) && !this.echoes(name)
+      ? { status: res.status, error: name }
+      : { status: res.status };
+  }
+
+  private fetched(r: Raw): Fetched {
+    if (r.status !== 200)
+      return { status: r.status, ...(r.error === undefined ? {} : { error: r.error }) };
+    const uri = r.body.uri;
+    const cid = checkCid(r.body.cid);
+    let json: string | undefined;
+    try {
+      json = encodeRecord(r.body.value as { [k: string]: AtValue });
+    } catch {
+      json = undefined;
+    }
+    if (typeof uri !== "string" || !parseAtUri(uri).ok || !cid.ok || json === undefined) {
+      return { status: r.status, error: "UnreadableRecord" };
+    }
+    if (this.echoes(json)) return { status: r.status, error: "CredentialEcho" };
+    return { status: r.status, uri, cid: cid.value, json };
   }
 
   async view(almanac: Agent, subject: string): Promise<ViewRecord | undefined> {
     const r = await this.getRecord(almanac.did, VIEW_NSID, rkeyFor(subject));
-    return r.status === 200 ? (r.body.value as ViewRecord) : undefined;
+    return r.json === undefined ? undefined : (JSON.parse(r.json) as ViewRecord);
+  }
+
+  async index(almanac: Agent): Promise<IndexRecord | undefined> {
+    const r = await this.getRecord(almanac.did, VIEW_NSID, INDEX_RKEY);
+    return r.json === undefined ? undefined : (JSON.parse(r.json) as IndexRecord);
   }
 
   async cycle(almanac: Agent): Promise<CycleResult> {
     const result = await runCycle({
       fetch: this.fetch,
-      pdsUrl: this.url,
       session: almanac.session,
       now: Date.now(),
       ...(this.state === undefined ? {} : { state: this.state }),
@@ -199,6 +308,12 @@ export interface ViewRecord {
   }[];
 }
 
+export interface IndexRecord {
+  readonly subjects: readonly { readonly subject: string; readonly rkey: string }[];
+  readonly staleRepos: readonly string[];
+  readonly withheld: number;
+}
+
 export const keyOf = (view: ViewRecord | undefined, key: string) => {
   const k = view?.keys.find((x) => x.key === key);
   if (k === undefined) throw new Error(`no key ${key} in the view of ${view?.subject}`);
@@ -209,27 +324,33 @@ export const SUBJECTS = {
   river: "topic:river",
   bridge: "topic:bridge",
   lake: "topic:lake",
+  pond: "topic:pond",
+  meadow: "topic:meadow",
+  ghost: "topic:ghost",
 } as const;
+
+export const FOREIGN_NSID = "pub.example.note";
 
 export interface Step {
   readonly name: string;
   readonly cycle: CycleResult;
   readonly visibleMs?: number;
+  readonly index?: IndexRecord;
 }
 
 export interface Rehearsal {
   readonly dids: { readonly [name: string]: string };
   readonly writes: { readonly [name: string]: Written };
-  readonly revOnWrite: { readonly commitRev: unknown; readonly listedRev: unknown };
+  readonly revOnWrite: { readonly commitRev?: string; readonly listedRev?: string };
   readonly steps: { readonly [name: string]: Step };
   readonly views: { readonly [name: string]: ViewRecord | undefined };
-  readonly fetched: { readonly [name: string]: Xrpc };
+  readonly fetched: { readonly [name: string]: Fetched };
+  readonly published: { readonly [name: string]: string };
   readonly deltas: {
     readonly afterFirst: number;
     readonly negations: readonly string[];
     readonly authors: readonly string[];
   };
-  readonly roundTrip: boolean;
 }
 
 export async function rehearse(log: (line: string) => void = () => {}): Promise<Rehearsal> {
@@ -241,17 +362,25 @@ export async function rehearse(log: (line: string) => void = () => {}): Promise<
   }
 }
 
+const fail = (status: number, error: string) =>
+  new Response(JSON.stringify({ error }), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+
 async function run(pds: LocalPds, log: (line: string) => void): Promise<Rehearsal> {
   const ada = await pds.account("ada");
   const bo = await pds.account("bram");
   const cy = await pds.account("cora");
+  const dana = await pds.account("dana");
   const almanac = await pds.account("almanac");
   const base = Date.now() - 3_600_000;
   const at = (minutes: number) => new Date(base + minutes * 60_000).toISOString();
   const writes: Record<string, Written> = {};
   const steps: Record<string, Step> = {};
   const views: Record<string, ViewRecord | undefined> = {};
-  const fetched: Record<string, Xrpc> = {};
+  const fetched: Record<string, Fetched> = {};
+  const published: Record<string, string> = {};
   const claim = (subject: string, key: string, value: string, minute: number) => ({
     subject,
     key,
@@ -268,28 +397,44 @@ async function run(pds: LocalPds, log: (line: string) => void): Promise<Rehearsa
         throw new Error(`${name}: ${subject} ${key} is ${answer}, not ${value}`);
       visibleMs = performance.now() - after.at;
     }
-    steps[name] = { name, cycle, ...(visibleMs === undefined ? {} : { visibleMs }) };
+    const index = await pds.index(almanac);
+    steps[name] = {
+      name,
+      cycle,
+      ...(visibleMs === undefined ? {} : { visibleMs }),
+      ...(index === undefined ? {} : { index }),
+    };
+    const p = cycle.publish;
     log(
-      `${name}: puts ${cycle.writes.put.length}, deletes ${cycle.writes.delete.length}, ` +
+      `${name}: puts ${p?.writes.put.length ?? 0}, deletes ${p?.writes.delete.length ?? 0}, ` +
         `requests ${JSON.stringify(cycle.requests)}, poll ${cycle.ms.poll.toFixed(0)} ms, ` +
         `compute ${cycle.ms.compute.toFixed(0)} ms, publish ${cycle.ms.publish.toFixed(0)} ms` +
         (visibleMs === undefined ? "" : `, write to visible ${visibleMs.toFixed(0)} ms`),
     );
-    for (const e of cycle.errors) log(`  error: ${e}`);
-    for (const r of cycle.observe.rejected) log(`  rejected ${r.uri}: ${r.reason}`);
+    for (const e of cycle.errors) log(`  ${e}`);
+    for (const r of cycle.rejected)
+      log(`  rejected ${JSON.stringify(r.uri)}: ${JSON.stringify(r.reason)}`);
   };
   const snapshot = async (name: string, subject: string) => {
     views[name] = await pds.view(almanac, subject);
+    const r = await pds.getRecord(almanac.did, VIEW_NSID, rkeyFor(subject));
+    if (r.json !== undefined) published[name] = r.json;
   };
 
+  writes.ghost = await pds.put(almanac, VIEW_NSID, rkeyFor(SUBJECTS.ghost), {
+    kind: "subject",
+    subject: SUBJECTS.ghost,
+    aliasing: false,
+    keys: [],
+  });
+  writes.foreign = await pds.put(almanac, FOREIGN_NSID, rkeyFor(SUBJECTS.ghost), {
+    text: "not the almanac's view",
+  });
   writes.river = await pds.create(ada, claim(SUBJECTS.river, "depth", "3 m", 0));
-  const listed = await pds.xrpc("com.atproto.sync.listRepos", { limit: "1000" });
-  const entry = (listed.body.repos as { did: string; rev: string }[]).find(
-    (r) => r.did === ada.did,
-  );
+  const listedRev = await pds.listedRev(ada.did);
   const revOnWrite = {
-    commitRev: (writes.river.response.commit as { rev?: unknown } | undefined)?.rev,
-    listedRev: entry?.rev,
+    ...(writes.river.commitRev === undefined ? {} : { commitRev: writes.river.commitRev }),
+    ...(listedRev === undefined ? {} : { listedRev }),
   };
   writes.bridgeAda = await pds.create(ada, claim(SUBJECTS.bridge, "color", "red", 1));
   writes.bridgeBo = await pds.create(bo, claim(SUBJECTS.bridge, "color", "blue", 2));
@@ -300,6 +445,16 @@ async function run(pds: LocalPds, log: (line: string) => void): Promise<Rehearsa
     ...claim(SUBJECTS.lake, "area", "12 km2", 6),
     negates: { uri: writes.lake.uri, cid: writes.lake.cid },
   });
+  writes.pond = await pds.create(cy, claim(SUBJECTS.pond, "depth", "1 m", 6));
+  writes.aboutDana = await pds.create(ada, claim(dana.did, "model", "withheld-value", 6));
+
+  await pds.withFault(
+    (u) =>
+      u.pathname.endsWith("com.atproto.sync.listRepos") ? fail(500, "Unavailable") : undefined,
+    () => step("cycle 0: cold start, listing fails"),
+  );
+  fetched.ghostAfter0 = await pds.getRecord(almanac.did, VIEW_NSID, rkeyFor(SUBJECTS.ghost));
+
   await step("cycle 1: first read", writes.correction, [SUBJECTS.lake, "area", "12 km2"]);
   const firstSet = [...(steps["cycle 1: first read"] as Step).cycle.state.reader.set];
   const deltas = {
@@ -314,33 +469,24 @@ async function run(pds: LocalPds, log: (line: string) => void): Promise<Rehearsa
     ["bridge 1", SUBJECTS.bridge],
     ["model 1", cy.did],
     ["lake 1", SUBJECTS.lake],
+    ["pond 1", SUBJECTS.pond],
+    ["dana 1", dana.did],
   ] as const) {
     await snapshot(name, subject);
   }
-  fetched.index = await pds.getRecord(almanac.did, VIEW_NSID, "index");
-  const readBack = await readCollection(
-    { fetch: pds.fetch, pdsUrl: pds.url, collection: VIEW_NSID },
-    almanac.did,
-  );
-  if ("error" in readBack) throw new Error(readBack.error);
-  const published = (steps["cycle 1: first read"] as Step).cycle.state.published;
-  const roundTrip =
-    published !== undefined &&
-    readBack.records.length === published.size &&
-    readBack.records.every(
-      (r) =>
-        published.get(r.uri.split("/").pop() ?? "") ===
-        encodeRecord(r.value as { [k: string]: AtValue }),
-    );
+  fetched.ghostAfter1 = await pds.getRecord(almanac.did, VIEW_NSID, rkeyFor(SUBJECTS.ghost));
+  fetched.foreignAfter1 = await pds.getRecord(almanac.did, FOREIGN_NSID, rkeyFor(SUBJECTS.ghost));
 
   await step("cycle 2: quiet");
   await step("cycle 2b: quiet");
 
   await pds.remove(cy, writes.correction.rkey);
+  await pds.remove(cy, writes.pond.rkey);
   const deleted = { ...writes.correction, at: performance.now() };
-  await step("cycle 3: correction deleted", deleted, [SUBJECTS.lake, "area", "10 km2"]);
+  await step("cycle 3: correction and pond deleted", deleted, [SUBJECTS.lake, "area", "10 km2"]);
   await snapshot("lake 3", SUBJECTS.lake);
   await snapshot("river 3", SUBJECTS.river);
+  await snapshot("pond 3", SUBJECTS.pond);
   fetched.deletedByCid = await pds.getRecord(
     cy.did,
     CLAIM_NSID,
@@ -348,8 +494,9 @@ async function run(pds: LocalPds, log: (line: string) => void): Promise<Rehearsa
     writes.correction.cid,
   );
 
-  writes.riverNew = await pds.replace(
+  writes.riverNew = await pds.put(
     ada,
+    CLAIM_NSID,
     writes.river.rkey,
     claim(SUBJECTS.river, "depth", "4 m", 7),
   );
@@ -362,9 +509,7 @@ async function run(pds: LocalPds, log: (line: string) => void): Promise<Rehearsa
     writes.river.rkey,
     writes.riverNew.cid,
   );
-  fetched.oldBlock = await pds
-    .xrpc("com.atproto.sync.getBlocks", { did: ada.did, cids: writes.river.cid })
-    .catch((e: unknown) => ({ status: -1, body: { error: String(e) } }));
+  fetched.oldBlock = await pds.getBlocks(ada.did, writes.river.cid);
 
   writes.extraField = await pds.create(bo, {
     ...claim(SUBJECTS.river, "depth", "9 m", 8),
@@ -377,16 +522,44 @@ async function run(pds: LocalPds, log: (line: string) => void): Promise<Rehearsa
   await step("cycle 5: two invalid records");
   await snapshot("river 5", SUBJECTS.river);
   await snapshot("bridge 5", SUBJECTS.bridge);
-  await step("cycle 6: quiet");
+
+  writes.meadow = await pds.create(bo, claim(SUBJECTS.meadow, "grass", "tall", 10));
+  const boRead = (u: URL) =>
+    u.pathname.endsWith("com.atproto.repo.listRecords") && u.searchParams.get("repo") === bo.did
+      ? fail(500, "Unavailable")
+      : undefined;
+  await pds.withFault(boRead, () => step("cycle 6: one repository read fails"));
+  await snapshot("bridge 6", SUBJECTS.bridge);
+  await snapshot("river 6", SUBJECTS.river);
+  await snapshot("meadow 6", SUBJECTS.meadow);
+  await step("cycle 7: the failed repository waits");
+  await step("cycle 8: the failed repository is read again", writes.meadow, [
+    SUBJECTS.meadow,
+    "grass",
+    "tall",
+  ]);
+  await snapshot("bridge 8", SUBJECTS.bridge);
+
+  writes.danaOwn = await pds.create(dana, claim("topic:hello", "greeting", "hi", 11));
+  await step("cycle 9: the subject writes a claim", writes.danaOwn, [
+    dana.did,
+    "model",
+    "withheld-value",
+  ]);
+  await pds.remove(dana, writes.danaOwn.rkey);
+  await step("cycle 10: the subject deletes its claim");
+  await snapshot("dana 10", dana.did);
+  await step("cycle 11: quiet after a publish");
+  await step("cycle 12: quiet");
 
   return {
-    dids: { ada: ada.did, bo: bo.did, cy: cy.did, almanac: almanac.did },
+    dids: { ada: ada.did, bo: bo.did, cy: cy.did, dana: dana.did, almanac: almanac.did },
     writes,
     revOnWrite,
     steps,
     views,
     fetched,
+    published,
     deltas,
-    roundTrip,
   };
 }

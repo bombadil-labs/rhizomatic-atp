@@ -129,21 +129,33 @@ A property test checks this with random records.
 ### Writing
 
 `createSession({fetch, pdsUrl, identifier, password})` logs in with
-`com.atproto.server.createSession`. It returns a `Session`.
+`com.atproto.server.createSession`. It returns a `Session` or a failure.
 
-- A `Session` keeps its access token in a private field. `JSON.stringify` and string output do
-  not show it.
-- No error message holds the password or the token. The bridge removes both from every message.
-- The bridge does not refresh a session. An expired token gives failed writes.
+- The origin must be `https:`. Plain `http:` is allowed only on `localhost`, `127.0.0.1` and
+  `[::1]`. A URL with a user name or password is refused.
+- The `Session` is bound to that origin. Every write goes to `session.origin`.
+- Every request that carries a credential uses `redirect: "error"`. A redirect is a failure.
+- The response must give a valid DID, a valid handle and two non-empty tokens.
+- A response whose DID or handle holds the password or a token is refused as `login_echo`.
+- The tokens and the password are kept outside the object, in a module `WeakMap`. They are kept
+  only to refuse echoes. `JSON.stringify`, `String` and `util.inspect` do not show them.
+- A failure is a fixed code, the HTTP status, and the server's `error` name. The name is kept
+  only when it matches `^[A-Za-z]{1,64}$` and is not a secret. A server message is never kept.
 
-`publishRecords({fetch, pdsUrl, session, repo, collection, writes})` applies a `writesNeeded`
-result. It sends one `com.atproto.repo.putRecord` per put and one `deleteRecord` per delete.
+`new Publisher(session, collection)` writes one collection of the session's own repository.
 
-- It refuses, and sends nothing, when `repo` is not the session's DID, `collection` is not an
-  NSID, an rkey is not valid, or a record's `$type` is not `collection`.
-- It reports each failed write with its rkey and reason. A failed write is not counted as done.
-- `afterPublish(published, writes, result)` gives the new published map. It records only the
-  writes that succeeded. So the next `writesNeeded` sends a failed write again.
+- `adopt()` lists that collection. It accepts a listed record only when its URI is exactly
+  `at://<session DID>/<collection>/<valid rkey>`. It counts the others as ignored.
+- It deletes only rkeys that it adopted or wrote itself.
+- It refuses a whole batch, and sends nothing, when a record's `$type` is not its collection,
+  an rkey is not valid or appears twice, or a delete names an rkey it does not own.
+- `reconcile(fetch, next)` adopts when it must, applies `writesNeeded`, and publishes. It sends
+  one `putRecord` per put and one `deleteRecord` per delete.
+- It keeps what the repository holds in memory only. After any failed write it forgets it. The
+  next `reconcile` lists the repository again, so a failed write is sent again.
+- A 401, `ExpiredToken` or `InvalidToken` marks the session expired. The rest of the batch is
+  `pending`, and later batches are refused. There is no refresh: a long-running process must log
+  in again.
 
 ### AT JSON
 
@@ -164,7 +176,7 @@ The answers use only claims from `live` records, and negations from `live` or `s
 that are valid at `now`. Alias mappings follow the same rule. A deleted negation stops
 suppressing its target. A `stale` claim gives no answer until its repository is read again.
 
-Each key also lists its claims: every record ever read with `createdAt <= now`. Each line has the
+Each key also lists its claims: every published record ever read with `createdAt <= now`. Each line has the
 author, value, URI, CID, `createdAt` (a datetime string), negation and source status. `negated`
 and `negatedBy` count the same negations as the answers. A subject with no claim at `now` has no
 view. `conflict` is true when the current values of two authors differ.
@@ -173,6 +185,20 @@ The rhizomatic library computes the answers. A term selects the current claims a
 A `pick` Policy, applied with `applyPolicy`, gives `latest` and `selfFirst`. The Schema grammar has no
 "one per author" Policy. So the almanac splits the claims by author and calls `applyPolicy` on
 each part.
+
+### What the almanac will not publish
+
+- A claim whose record its author deleted (`gone`). It leaves the answers and the claims list.
+  The reader still keeps it. A `replaced` version stays in the claims list.
+- A subject whose only claims are deleted has no view record. It leaves the index.
+- A claim about an account, when the account has not opted in. A claim whose `subject` is a DID
+  other than its author is published only while that DID has at least one live, valid claim
+  record of its own.
+- Such a claim is withheld from the answers and the claims list. Its negations do not count. The
+  index counts withheld claims in `withheld`, as a number only.
+- When the account writes a claim, the withheld claims appear. When it deletes all its claims,
+  they are withheld again.
+- Self-claims and `topic:`, `tool:` and `pds:` subjects are not affected.
 
 ### Aliases
 
@@ -192,25 +218,35 @@ It also copies each negation of an alias claim onto the mapping delta, with the 
 
 ### View records
 
-`viewRecords(views)` gives one `index` record and one record for each subject. The rkey of a
+`viewRecords(views, facts?)` gives one `index` record and one record for each subject. With
+`facts`, the index also has `staleRepos` (the DIDs whose last read failed) and `withheld`. The rkey of a
 subject is `s.` and the subject, with each byte outside `A-Za-z0-9._:-` written as `~XX`. Distinct
 subjects get distinct rkeys. The same snapshots give the same JSON bytes, however the reads were
 split or ordered.
 
 ### The cycle
 
-`runCycle({fetch, pdsUrl, session, now, state})` in `apps/almanac/cycle.ts` does one round:
-poll, `observe`, `almanac`, `viewRecords`, `writesNeeded` and publish. It writes the view
-records to the session's own repository, in the collection `VIEW_NSID`.
+`runCycle({fetch, session, now, state})` in `apps/almanac/cycle.ts` does one round: poll,
+`observe`, `almanac`, `viewRecords` and `Publisher.reconcile`. It writes the view records to the
+session's own repository, in the collection `VIEW_NSID`. It polls `session.origin`.
 
-- The first cycle reads the view records that the repository already holds. Later cycles
-  compare against what was published with success.
-- It returns the writes, the publish result, request counts by method, the repositories read,
-  errors, and timings.
+- When `listRepos` was not read to the end, it publishes nothing and deletes nothing. The result
+  says `skipped: "listing_incomplete"`. This covers a cold start too.
+- A stale repository does not stop publication. Its claims give no current answer, its
+  negations stay in force, and the index names it in `staleRepos`.
+- It keeps no "last published" map on disk. Only the poll state may be saved. At start, and after
+  any failed write, it reads the view collection again.
+- It drops any polled record, DID or error message that holds a session secret, and counts the
+  dropped records in `echoes`.
+- It reports a rejected record once per URI and CID per process. `state.rejections` counts the
+  rest.
+- It returns the publish result, request counts by method, the repositories read, errors and
+  timings.
 - The almanac's own repository is not excluded from the poll. The poll reads only `CLAIM_NSID`,
   so view records never become claims.
-- A publish changes the almanac repository's `rev`. So the next cycle reads that repository
-  once more, with one `listRecords` request.
+- A publish changes the almanac repository's `rev`. So the cycle after a publish costs one more
+  `listRecords` request, for the almanac's own repository. Only the cycle after that costs the
+  `listRepos` pages alone.
 
 ## Local rehearsal
 
@@ -218,15 +254,18 @@ records to the session's own repository, in the collection `VIEW_NSID`.
 server come from `@atproto/dev-env`, in process, on free localhost ports. Nothing remote is
 contacted. All data goes in a temporary directory that is removed at the end.
 
-- Three agent accounts write claim records with plain `createRecord` calls. A fourth account is
-  the almanac.
+- Four agent accounts write claim records with plain `createRecord` calls. A fifth account is
+  the almanac. Its repository starts with one old view record and one record of another
+  collection.
 - Each cycle reads the claims, computes the views and writes them to the almanac repository.
 - The check reads the answers back with an unauthenticated `getRecord`, as an agent would.
-- It covers a disagreement, a self-claim, a correction, a deleted correction, a record replaced
-  in place, two invalid records and quiet cycles.
+- It covers a disagreement, a self-claim, a correction, a deleted correction, a deleted only
+  claim, a record replaced in place, two invalid records, a withheld claim about an account,
+  and quiet cycles.
+- It injects two faults: a failed `listRepos` at cold start, and one failed repository read.
 - It prints request counts and times per cycle.
 
-`test/rehearsal.test.ts` runs the same scenario with assertions. It takes about 5 seconds, so
+`test/rehearsal.test.ts` runs the same scenario with assertions. It takes about 6 seconds, so
 `npm run check` includes it. `npm run test:rehearsal` runs it alone.
 
 What the rehearsal does not prove:
@@ -251,7 +290,7 @@ What the rehearsal does not prove:
 - Only one PDS. No relay, no Jetstream, no firehose, no accounts hosted elsewhere.
 - Writes exist, and are tested only against a local PDS. No real account publishes views yet.
 - The `npm run poll` command still only prints view records. It does not log in or publish.
-- No session refresh. A long run needs a new `createSession`.
+- No session refresh. A long-running process must log in again after its token expires.
 - No signature bridging. A repository commit is not treated as a delta signature.
 - The bridge does not check that a CID matches the record bytes.
 - Without signatures, a PDS that lies in both the listing and the URI can attribute a claim to another DID.

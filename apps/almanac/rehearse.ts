@@ -1,20 +1,17 @@
 import { rehearse } from "./rehearsal.js";
 
 const started = performance.now();
-const r = await rehearse((line) => process.stdout.write(`${line}\n`));
 const line = (s: string) => process.stdout.write(`${s}\n`);
+const r = await rehearse(line);
 line("");
-line(`createRecord validationStatus: ${String(r.writes.river?.response.validationStatus)}`);
-line(
-  `rev on write: commit ${String(r.revOnWrite.commitRev)}, listRepos ${String(r.revOnWrite.listedRev)}`,
-);
+line(`createRecord validationStatus: ${r.writes.river?.validationStatus ?? "absent"}`);
+line(`rev on write: commit ${r.revOnWrite.commitRev}, listRepos ${r.revOnWrite.listedRev}`);
 for (const [name, x] of Object.entries(r.fetched)) {
-  if (name === "index") continue;
-  line(
-    `${name === "oldBlock" ? "sync.getBlocks" : "getRecord"} ${name}: HTTP ${x.status} ${String(x.body.error ?? "found")}`,
-  );
+  line(`${name}: HTTP ${x.status} ${x.error ?? "found"}`);
 }
-const errors = Object.values(r.steps).flatMap((s) => s.cycle.errors);
-line(`cycle errors: ${errors.length}`);
+const errors = Object.values(r.steps).flatMap((s) =>
+  ["cycle 0", "cycle 6", "cycle 7"].some((n) => s.name.startsWith(`${n}:`)) ? [] : s.cycle.errors,
+);
+line(`unexpected cycle errors: ${errors.length}`);
 line(`total ${(performance.now() - started).toFixed(0)} ms`);
 if (errors.length > 0) process.exitCode = 1;
