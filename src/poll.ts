@@ -34,6 +34,7 @@ export interface PollResult {
   readonly complete: boolean;
   readonly fresh: readonly string[];
   readonly stale: readonly string[];
+  readonly halted?: "rate_limited" | "stopped";
   readonly state: PollState;
 }
 
@@ -46,12 +47,15 @@ export interface PollOptions {
   readonly maxPages?: number;
   readonly maxPageBytes?: number;
   readonly maxRecordsPerRepo?: number;
+  readonly signal?: AbortSignal;
 }
 
 export const LIST_REPOS_LIMIT = 1000;
 const DEFAULTS = { pageLimit: 100, maxPages: 1000, maxPageBytes: 4_000_000, maxRecords: 10_000 };
 
-type Page = { ok: true; body: Record<string, unknown> } | { ok: false; message: string };
+type Page =
+  { ok: true; body: Record<string, unknown> } | { ok: false; message: string; status?: number };
+type Listed = { items: unknown[]; error?: string; status?: number };
 
 export async function readBounded(res: Response, max: number): Promise<string | undefined> {
   if (res.body === null) return "";
@@ -76,7 +80,7 @@ async function getPage(fetch: FetchLike, url: string, maxBytes: number): Promise
     const res = await fetch(url);
     if (!res.ok) {
       await res.body?.cancel();
-      return { ok: false, message: `HTTP ${res.status} from ${url}` };
+      return { ok: false, message: `HTTP ${res.status} from ${url}`, status: res.status };
     }
     const text = await readBounded(res, maxBytes);
     if (text === undefined)
@@ -96,7 +100,7 @@ async function getPage(fetch: FetchLike, url: string, maxBytes: number): Promise
   }
 }
 
-export type ListOptions = Omit<PollOptions, "state">;
+export type ListOptions = Omit<PollOptions, "state" | "signal">;
 
 async function listAll(
   options: ListOptions,
@@ -105,7 +109,7 @@ async function listAll(
   items: string,
   limit: number,
   maxItems: number,
-): Promise<{ items: unknown[]; error?: string }> {
+): Promise<Listed> {
   const base = normalizePdsUrl(options.pdsUrl);
   const maxPages = options.maxPages ?? DEFAULTS.maxPages;
   const maxBytes = options.maxPageBytes ?? DEFAULTS.maxPageBytes;
@@ -116,7 +120,13 @@ async function listAll(
     const query = new URLSearchParams({ ...params, limit: String(limit) });
     if (cursor !== undefined) query.set("cursor", cursor);
     const page = await getPage(options.fetch, `${base}/xrpc/${method}?${query}`, maxBytes);
-    if (!page.ok) return { items: out, error: page.message };
+    if (!page.ok) {
+      return {
+        items: out,
+        error: page.message,
+        ...(page.status === undefined ? {} : { status: page.status }),
+      };
+    }
     const list = page.body[items];
     if (!Array.isArray(list)) return { items: out, error: `${method} page has no ${items} array` };
     if (list.length > limit) {
@@ -141,10 +151,7 @@ async function listAll(
   return { items: out, error: `${method} stopped after ${maxPages} pages` };
 }
 
-export function listCollection(
-  options: ListOptions,
-  did: string,
-): Promise<{ items: unknown[]; error?: string }> {
+export function listCollection(options: ListOptions, did: string): Promise<Listed> {
   return listAll(
     options,
     "com.atproto.repo.listRecords",
@@ -158,7 +165,7 @@ export function listCollection(
 async function readRepo(
   options: ListOptions,
   did: string,
-): Promise<{ records: FetchedRecord[] } | { error: string }> {
+): Promise<{ records: FetchedRecord[] } | { error: string; status?: number }> {
   const listed = await listCollection(options, did);
   const records: FetchedRecord[] = [];
   for (const r of listed.items) {
@@ -169,7 +176,8 @@ async function readRepo(
     if (!uri.startsWith(`at://${did}/`)) return { error: `record ${uri} is not in repo ${did}` };
     records.push({ uri, cid, value });
   }
-  return listed.error === undefined ? { records } : { error: listed.error };
+  if (listed.error === undefined) return { records };
+  return { error: listed.error, ...(listed.status === undefined ? {} : { status: listed.status }) };
 }
 
 export function normalizePdsUrl(pdsUrl: string): string {
@@ -199,6 +207,7 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
     Number.MAX_SAFE_INTEGER,
   );
   let enumerated = listed.error === undefined;
+  let halted: PollResult["halted"] = listed.status === 429 ? "rate_limited" : undefined;
   const entries = new Map<string, { rev: unknown; active: boolean }>();
   const stale = new Set<string>();
   for (const repo of listed.items) {
@@ -254,6 +263,13 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
       if (kept !== undefined) repos.set(did, kept);
       continue;
     }
+    if (halted === undefined && options.signal?.aborted === true) halted = "stopped";
+    if (halted !== undefined) {
+      stale.add(did);
+      if (kept !== undefined) repos.set(did, kept);
+      if (failed !== undefined) failures.set(did, failed);
+      continue;
+    }
     const read =
       typeof rev === "string" && rev !== ""
         ? await readRepo(options, did)
@@ -262,7 +278,10 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
       errors.push({ stage: "listRecords", did, message: read.error });
       stale.add(did);
       if (kept !== undefined) repos.set(did, kept);
-      if (typeof rev === "string") {
+      if (read.status === 429) {
+        halted = "rate_limited";
+        if (failed !== undefined) failures.set(did, failed);
+      } else if (typeof rev === "string") {
         const n = again ? failed.failures + 1 : 1;
         failures.set(did, { rev, failures: n, wait: Math.min(2 ** (n - 1), MAX_BACKOFF_CYCLES) });
       }
@@ -278,6 +297,7 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
     complete: enumerated,
     fresh: [...fresh].sort(),
     stale: [...stale].sort(),
+    ...(halted === undefined ? {} : { halted }),
     state: {
       pdsUrl,
       collection: options.collection,

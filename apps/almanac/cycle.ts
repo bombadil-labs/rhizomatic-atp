@@ -6,12 +6,14 @@ import {
   describeFailure,
   isDid,
   pollRepos,
+  writesNeeded,
   type Dangling,
   type HttpLike,
   type PollState,
   type ReconcileResult,
   type Rejection,
   type Session,
+  type Writes,
 } from "../../src/index.js";
 import { almanac, buildViewRecords, withheldCount } from "./almanac.js";
 
@@ -20,23 +22,27 @@ export interface CycleState {
   readonly poll?: PollState;
   readonly publisher?: Publisher;
   readonly rejections: ReadonlyMap<string, number>;
+  readonly planned?: ReadonlyMap<string, string>;
 }
 
 export interface CycleOptions {
   readonly fetch: HttpLike;
-  readonly session: Session;
+  readonly session?: Session;
+  readonly pdsUrl?: string;
   readonly now: number;
+  readonly signal?: AbortSignal;
   readonly aliasTrust?: readonly string[];
   readonly state?: CycleState;
 }
 
-export type Skipped = "listing_incomplete" | "session_expired";
+export type Skipped = "listing_incomplete" | "session_expired" | "rate_limited" | "stopped";
 
 export interface CycleResult {
   readonly state: CycleState;
   readonly requests: { readonly [method: string]: number };
   readonly reads: readonly string[];
   readonly publish?: ReconcileResult;
+  readonly planned?: Writes;
   readonly skipped?: Skipped;
   readonly rejected: readonly Rejection[];
   readonly dangling: readonly Dangling[];
@@ -60,17 +66,21 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
     return options.fetch(url, init);
   };
   const { session } = options;
+  const pdsUrl = session?.origin ?? options.pdsUrl;
+  if (pdsUrl === undefined) throw new Error("refused: a cycle needs a session or a PDS URL");
   const reader = options.state?.reader ?? new AtReader();
   const kept = options.state?.publisher;
-  const publisher = kept?.session === session ? kept : new Publisher(session, VIEW_NSID);
+  const publisher =
+    session === undefined || kept?.session === session ? kept : new Publisher(session, VIEW_NSID);
   const rejections = new Map(options.state?.rejections ?? []);
   const errors: string[] = [];
   const t0 = performance.now();
   const polled = await pollRepos({
     fetch,
-    pdsUrl: session.origin,
+    pdsUrl,
     collection: CLAIM_NSID,
     ...(options.state?.poll === undefined ? {} : { state: options.state.poll }),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
   });
   for (const e of polled.errors) {
     errors.push(`poll_${e.stage}_failed${e.did !== undefined && isDid(e.did) ? ` ${e.did}` : ""}`);
@@ -98,22 +108,47 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
   for (const rkey of views.skipped) errors.push(`view_skipped ${rkey}`);
   const t2 = performance.now();
   let publish: ReconcileResult | undefined;
-  let skipped: Skipped | undefined;
-  if (!polled.complete) skipped = "listing_incomplete";
-  else if (session.expired) skipped = "session_expired";
-  else {
+  let planned: Writes | undefined;
+  let plannedMap = options.state?.planned;
+  let skipped: Skipped | undefined =
+    polled.halted ??
+    (options.signal?.aborted === true
+      ? "stopped"
+      : polled.complete
+        ? undefined
+        : "listing_incomplete");
+  if (skipped !== undefined) {
+    errors.push(`publish skipped: ${skipped}`);
+  } else if (publisher === undefined) {
+    const all = writesNeeded(plannedMap ?? new Map(), views.records);
+    const keep = new Set(views.skipped);
+    planned = {
+      put: all.put.filter((w) => !keep.has(w.rkey)),
+      delete: all.delete.filter((k) => !keep.has(k)),
+    };
+    plannedMap = views.records;
+  } else if (publisher.session.expired) {
+    skipped = "session_expired";
+    errors.push(`publish skipped: ${skipped}`);
+  } else {
     publish = await publisher.reconcile(fetch, views.records, new Set(views.skipped));
     if (publish.refused !== undefined) errors.push(`publish ${describeFailure(publish.refused)}`);
     for (const f of publish.failed) errors.push(`publish ${describeFailure(f)}`);
     if (publish.pending.length > 0) errors.push(`publish pending: ${publish.pending.join(" ")}`);
   }
-  if (skipped !== undefined) errors.push(`publish skipped: ${skipped}`);
   const t3 = performance.now();
   return {
-    state: { reader, poll: polled.state, publisher, rejections },
+    state: {
+      reader,
+      poll: polled.state,
+      rejections,
+      ...(publisher === undefined ? {} : { publisher }),
+      ...(plannedMap === undefined ? {} : { planned: plannedMap }),
+    },
     requests,
     reads,
     ...(publish === undefined ? {} : { publish }),
+    ...(planned === undefined ? {} : { planned }),
     ...(skipped === undefined ? {} : { skipped }),
     rejected,
     dangling: observe.dangling,

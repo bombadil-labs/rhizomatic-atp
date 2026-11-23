@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TestNetworkNoAppView } from "@atproto/dev-env";
@@ -12,11 +12,15 @@ import {
   parseAtUri,
   type AtValue,
   type HttpLike,
+  type PollState,
   type Session,
+  type SessionResult,
   type StrongRef,
 } from "../../src/index.js";
 import { INDEX_RKEY, rkeyFor } from "./almanac.js";
 import { runCycle, type CycleResult, type CycleState } from "./cycle.js";
+import { loadState, rateLimit, saveState, serveLoop, type Sleep } from "./loop.js";
+import { parseSeeds, writeSeeds, type SeedResult } from "./seeder.js";
 
 export interface Agent {
   readonly handle: string;
@@ -53,6 +57,7 @@ interface Raw {
 export class LocalPds {
   private state: CycleState | undefined;
   private faults: Fault[] = [];
+  private readonly passwords = new Map<string, string>();
   private constructor(
     private readonly net: TestNetworkNoAppView,
     private readonly dir: string,
@@ -136,6 +141,7 @@ export class LocalPds {
     if (made.status !== 200) {
       throw new Error(`createAccount ${handle}: HTTP ${made.status} ${made.error ?? ""}`);
     }
+    this.passwords.set(handle, password);
     const s = await createSession({
       fetch: this.fetch,
       pdsUrl: this.url,
@@ -144,6 +150,15 @@ export class LocalPds {
     });
     if (!s.ok) throw new Error(s.message);
     return { handle, did: s.session.did, session: s.session };
+  }
+
+  login(handle: string, fetch: HttpLike = this.fetch): Promise<SessionResult> {
+    const password = this.passwords.get(handle) ?? "";
+    return createSession({ fetch, pdsUrl: this.url, identifier: handle, password });
+  }
+
+  file(name: string): string {
+    return join(this.dir, name);
   }
 
   async create(agent: Agent, record: Record<string, unknown>): Promise<Written> {
@@ -344,12 +359,126 @@ export interface Rehearsal {
     readonly negations: readonly string[];
     readonly authors: readonly string[];
   };
+  readonly serve?: ServeRehearsal;
+}
+
+export interface ServeCycle {
+  readonly code: string | undefined;
+  readonly result: CycleResult | undefined;
+}
+
+export interface ServeRehearsal {
+  readonly keeper: string;
+  readonly seeds: readonly {
+    readonly subject: string;
+    readonly key: string;
+    readonly value: string;
+  }[];
+  readonly seeded: readonly SeedResult[];
+  readonly seedWrites: readonly number[];
+  readonly retryUsedNewToken: boolean;
+  readonly first: readonly ServeCycle[];
+  readonly restart: readonly ServeCycle[];
+  readonly views: { readonly [subject: string]: ViewRecord | undefined };
+  readonly lines: readonly string[];
+}
+
+const SEEDS = [
+  { subject: "topic:rehearsal-lighthouse", key: "height", value: "31 m (fictional)" },
+  { subject: "topic:rehearsal-harbor", key: "berths", value: "12 (fictional)" },
+];
+
+async function serve(pds: LocalPds, log: (line: string) => void): Promise<ServeRehearsal> {
+  const keeper = await pds.account("keeper");
+  const parsed = parseSeeds(SEEDS);
+  if (!parsed.ok) throw new Error(parsed.reason);
+  const seeded: SeedResult[] = [];
+  const seedWrites: number[] = [];
+  for (const offset of [0, 3_600_000]) {
+    let writes = 0;
+    const counting: HttpLike = (url, init) => {
+      if (/(put|create)Record$/.test(new URL(url).pathname)) writes++;
+      return pds.fetch(url, init);
+    };
+    seeded.push(await writeSeeds(counting, keeper.session, parsed.seeds, Date.now() + offset));
+    seedWrites.push(writes);
+  }
+  let t = Date.now();
+  const sleep: Sleep = async (ms) => {
+    t += ms;
+  };
+  const auths: string[] = [];
+  let renewed = "";
+  const watched: HttpLike = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith("putRecord") && auths.length < 2) {
+      auths.push(String((init?.headers as Record<string, string>).authorization));
+    }
+    const res = await pds.fetch(url, init);
+    if (path.endsWith("refreshSession") && res.ok) {
+      renewed = String(((await res.clone().json()) as { accessJwt?: unknown }).accessJwt);
+    }
+    return res;
+  };
+  const statePath = pds.file("serve-state.json");
+  const lines: string[] = [];
+  const loop = async (cycles: number) => {
+    const out: ServeCycle[] = [];
+    const stop = new AbortController();
+    await serveLoop({
+      fetch: rateLimit(watched, 5, () => t, sleep),
+      login: (f) => pds.login(keeper.handle, f),
+      intervalMs: 60_000,
+      now: () => t,
+      sleep,
+      signal: stop.signal,
+      save: (s) => saveState(statePath, s),
+      log: (line) => {
+        lines.push(line);
+        log(`serve ${line}`);
+      },
+      onCycle: (result, code) => {
+        out.push({ code, result });
+        if (out.length >= cycles) stop.abort();
+      },
+      ...(existsSync(statePath) ? { poll: loadState(statePath) as PollState } : {}),
+    });
+    return out;
+  };
+  let expiredOnce = false;
+  const first = await pds.withFault(
+    (u) => {
+      if (expiredOnce || !u.pathname.endsWith("putRecord")) return undefined;
+      expiredOnce = true;
+      return fail(400, "ExpiredToken");
+    },
+    () => loop(3),
+  );
+  const retryUsedNewToken =
+    auths.length === 2 && renewed !== "" && auths[1] === `Bearer ${renewed}`;
+  auths.length = 0;
+  renewed = "";
+  const restart = await loop(1);
+  const views: Record<string, ViewRecord | undefined> = {};
+  for (const { subject } of SEEDS) views[subject] = await pds.view(keeper, subject);
+  return {
+    keeper: keeper.did,
+    seeds: SEEDS,
+    seeded,
+    seedWrites,
+    retryUsedNewToken,
+    first,
+    restart,
+    views,
+    lines,
+  };
 }
 
 export async function rehearse(log: (line: string) => void = () => {}): Promise<Rehearsal> {
   const pds = await LocalPds.start();
   try {
-    return await run(pds, log);
+    const main = await run(pds, log);
+    return { ...main, serve: await serve(pds, log) };
   } finally {
     await pds.stop();
   }

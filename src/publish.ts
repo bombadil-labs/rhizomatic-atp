@@ -15,6 +15,9 @@ export type FailureCode =
   | "write_network"
   | "write_bad_response"
   | "session_expired"
+  | "refresh_rejected"
+  | "refresh_network"
+  | "refresh_bad_response"
   | "refused"
   | "adopt_failed";
 
@@ -60,9 +63,11 @@ export function checkOrigin(pdsUrl: string): string | undefined {
 
 interface Secrets {
   readonly origin: string;
-  readonly access: string;
-  readonly all: readonly string[];
+  readonly password: string;
+  access: string;
+  refresh: string;
   expired: boolean;
+  renewing?: { readonly from: string; readonly done: Promise<Failure | undefined> };
 }
 
 const SECRETS = new WeakMap<Session, Secrets>();
@@ -93,16 +98,12 @@ export class Session {
     return SECRETS.get(this)?.expired ?? true;
   }
   echoes(text: string): boolean {
-    return (SECRETS.get(this)?.all ?? []).some((x) => text.includes(x));
+    const s = SECRETS.get(this);
+    return s === undefined || [s.access, s.refresh, s.password].some((x) => text.includes(x));
   }
   toJSON(): { origin: string; did: string; handle: string } {
     return { origin: this.origin, did: this.did, handle: this.handle };
   }
-}
-
-function expire(session: Session): void {
-  const s = SECRETS.get(session);
-  if (s !== undefined) s.expired = true;
 }
 
 type Refused = {
@@ -123,12 +124,13 @@ async function post(
 ): Promise<Posted> {
   let res: Response;
   try {
-    const headers: Record<string, string> = { "content-type": "application/json" };
+    const headers: Record<string, string> = {};
+    if (body !== undefined) headers["content-type"] = "application/json";
     if (authorization !== undefined) headers.authorization = authorization;
     res = await fetch(url, {
       method: "POST",
       headers,
-      body: JSON.stringify(body),
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       redirect: "manual",
     });
   } catch {
@@ -163,7 +165,7 @@ async function post(
   return { ok: true, value: obj };
 }
 
-function failureOf(prefix: "login" | "write", p: Refused): Failure {
+function failureOf(prefix: "login" | "write" | "refresh", p: Refused): Failure {
   const code =
     p.kind === "redirect"
       ? "redirect_refused"
@@ -221,11 +223,74 @@ export async function createSession(options: SessionOptions): Promise<SessionRes
   }
   const session = new Session(MINT, did, handle, {
     origin,
+    password,
     access: accessJwt,
-    all: secrets,
+    refresh: refreshJwt,
     expired: false,
   });
   return { ok: true, session };
+}
+
+function renew(session: Session, s: Secrets, fetch: HttpLike, from: string) {
+  if (s.renewing?.from === from) return s.renewing.done;
+  if (s.access !== from) return Promise.resolve(undefined);
+  const done = (async (): Promise<Failure | undefined> => {
+    const r = await post(
+      fetch,
+      `${s.origin}/xrpc/com.atproto.server.refreshSession`,
+      undefined,
+      (x) => session.echoes(x),
+      `Bearer ${s.refresh}`,
+    );
+    const v = r.ok ? r.value : {};
+    if (r.ok && isToken(v.accessJwt) && isToken(v.refreshJwt) && v.did === session.did) {
+      s.access = v.accessJwt;
+      s.refresh = v.refreshJwt;
+      return undefined;
+    }
+    s.expired = true;
+    return r.ok ? { code: "refresh_bad_response" } : failureOf("refresh", r);
+  })();
+  s.renewing = { from, done };
+  return done;
+}
+
+export function refreshSession(session: Session, fetch: HttpLike): Promise<Failure | undefined> {
+  const s = SECRETS.get(session);
+  if (s === undefined || s.expired) return Promise.resolve({ code: "session_expired" });
+  return renew(session, s, fetch, s.access);
+}
+
+export type Called = { ok: true; value: Record<string, unknown> } | { ok: false; failure: Failure };
+
+export async function call(
+  session: Session,
+  fetch: HttpLike,
+  nsid: string,
+  body: unknown,
+): Promise<Called> {
+  if (!isNsid(nsid)) throw new Error("refused: the method is not an NSID");
+  const s = SECRETS.get(session);
+  for (let retry = false; ; retry = true) {
+    if (s === undefined || s.expired) return { ok: false, failure: { code: "session_expired" } };
+    const from = s.access;
+    const r = await post(
+      fetch,
+      `${s.origin}/xrpc/${nsid}`,
+      body,
+      (x) => session.echoes(x),
+      `Bearer ${from}`,
+    );
+    if (r.ok) return r;
+    const failure = failureOf("write", r);
+    if (!r.expired) return { ok: false, failure };
+    const renewed = retry ? "expired again after a refresh" : await renew(session, s, fetch, from);
+    if (renewed !== undefined) {
+      s.expired = true;
+      const reason = typeof renewed === "string" ? renewed : describeFailure(renewed);
+      return { ok: false, failure: { ...failure, code: "session_expired", reason } };
+    }
+  }
 }
 
 export interface PublishResult {
@@ -319,10 +384,8 @@ export class Publisher {
       const code = reason === "session_expired" ? "session_expired" : "refused";
       return { ...NOTHING, refused: { code, reason } };
     }
-    const base = `${this.session.origin}/xrpc/com.atproto.repo.`;
     const repo = this.session.did;
     const collection = this.collection;
-    const echoes = (s: string) => this.session.echoes(s);
     const put: string[] = [];
     const deleted: string[] = [];
     const failures: Failure[] = [];
@@ -330,9 +393,10 @@ export class Publisher {
       ...writes.put.map((w) => ({ op: "put" as const, rkey: w.rkey, json: w.json })),
       ...writes.delete.map((rkey) => ({ op: "delete" as const, rkey, json: "" })),
     ];
+    let limited = false;
     for (let i = 0; i < ops.length; i++) {
       const { op, rkey, json } = ops[i] as (typeof ops)[number];
-      if (this.session.expired) {
+      if (this.session.expired || limited) {
         return { put, deleted, failed: failures, pending: ops.slice(i).map((o) => o.rkey) };
       }
       const body =
@@ -340,12 +404,10 @@ export class Publisher {
           ? { repo, collection, rkey, record: JSON.parse(json) as unknown }
           : { repo, collection, rkey };
       const method = op === "put" ? "putRecord" : "deleteRecord";
-      const r = await post(fetch, `${base}${method}`, body, echoes, this.session.authorization());
+      const r = await call(this.session, fetch, `com.atproto.repo.${method}`, body);
       if (!r.ok) {
-        const expired = r.expired;
-        if (expired) expire(this.session);
-        const f = failureOf("write", r);
-        failures.push({ ...f, ...(expired ? { code: "session_expired" } : {}), op, rkey });
+        limited = r.failure.status === 429;
+        failures.push({ ...r.failure, op, rkey });
         continue;
       }
       if (op === "put") {

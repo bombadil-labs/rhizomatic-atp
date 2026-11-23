@@ -1,0 +1,56 @@
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { checkOrigin } from "../../src/index.js";
+
+export interface Credentials {
+  readonly identifier: string;
+  readonly password: string;
+  readonly pdsUrl: string;
+}
+
+export type CredentialsResult = { ok: true; value: Credentials } | { ok: false; code: string };
+
+const KEYS = { ATP_IDENTIFIER: "identifier", ATP_APP_PASSWORD: "password", ATP_PDS_URL: "pdsUrl" };
+
+function insideGitTree(file: string): boolean {
+  for (let dir = dirname(file); ; dir = dirname(dir)) {
+    if (existsSync(join(dir, ".git"))) return true;
+    if (dirname(dir) === dir) return false;
+  }
+}
+
+export function readCredentials(path: string, platform = process.platform): CredentialsResult {
+  let file: string;
+  let text: string;
+  try {
+    file = realpathSync(path);
+    if (!statSync(file).isFile()) return { ok: false, code: "env_not_a_file" };
+    if (insideGitTree(file)) return { ok: false, code: "env_inside_git_tree" };
+    if (platform !== "win32" && (statSync(file).mode & 0o077) !== 0) {
+      return { ok: false, code: "env_mode_not_private" };
+    }
+    text = readFileSync(file, "utf8");
+  } catch {
+    return { ok: false, code: "env_unreadable" };
+  }
+  const found: Record<string, string> = {};
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] as string;
+    if (line.trim() === "" || line.startsWith("#")) continue;
+    const m = /^([A-Z_]+)=(.*)$/.exec(line);
+    const field = m === null ? undefined : KEYS[m[1] as keyof typeof KEYS];
+    if (m === null || field === undefined) return { ok: false, code: `env_bad_line ${i + 1}` };
+    if (field in found) return { ok: false, code: `env_duplicate_key ${i + 1}` };
+    found[field] = m[2] as string;
+  }
+  for (const [key, field] of Object.entries(KEYS)) {
+    if (!found[field]) return { ok: false, code: `env_missing ${key}` };
+  }
+  const pdsUrl = checkOrigin(found.pdsUrl as string);
+  if (pdsUrl === undefined) return { ok: false, code: "env_bad_pds_url" };
+  return {
+    ok: true,
+    value: { identifier: found.identifier as string, password: found.password as string, pdsUrl },
+  };
+}

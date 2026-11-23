@@ -125,6 +125,10 @@ A property test checks this with random records.
 - Each page is bounded in bytes (4,000,000 by default) and in items (the requested limit).
 - It reports HTTP errors, non-JSON pages, malformed pages and records outside their repository.
 - A failed repository read gives no partial snapshot.
+- An HTTP 429 halts the poll. No further repository is read in that cycle. The result says
+  `halted: "rate_limited"`. The 429 and the repositories left unread do not count as failures.
+- `options.signal` stops the poll the same way, as `halted: "stopped"`. A read in flight finishes.
+- Unread repositories are `stale` and keep their old snapshot. The next poll reads them.
 
 ### Credentials
 
@@ -164,10 +168,20 @@ A property test checks this with random records.
   one `putRecord` per put and one `deleteRecord` per delete.
 - It keeps what the repository holds in memory only. After any failed write it forgets it. The
   next `reconcile` lists the repository again, so a failed write is sent again.
-- A 401, `ExpiredToken` or `InvalidToken` marks the session expired. This is decided before the
-  error name is checked for display. The rest of the batch is
-  `pending`, and later batches are refused. There is no refresh: a long-running process must log
-  in again.
+- A 401, `ExpiredToken` or `InvalidToken` is an expired access token. This is decided before the
+  error name is checked for display.
+- On an expired access token, the session calls `com.atproto.server.refreshSession` once. Then it
+  sends the request once more with the new token. It never loops.
+- Requests that see expiry at the same time share one refresh.
+- The refresh goes only to the session origin, with the refresh token and `redirect: "manual"`.
+- The new token pair replaces the old pair in private storage. The old pair is discarded.
+- When the refresh fails, or the retry is expired again, the session is expired for good. The
+  failure is `session_expired`. Its `reason` holds the refresh code, such as `refresh_rejected HTTP 400 ExpiredToken`.
+- After that, the rest of the batch is `pending`, and later batches are refused. The caller logs in again.
+- The session keeps the password only to scan error names for it. It never uses it to log in again.
+- An HTTP 429 on a write stops the batch. The rest is `pending`.
+- `refreshSession(session, fetch)` refreshes on demand. `call(session, fetch, nsid, body)` sends one
+  authenticated request with the same rules.
 
 ### AT JSON
 
@@ -250,12 +264,15 @@ Each record stays within 100,000 encoded bytes, and the bound is deterministic:
 
 ### The cycle
 
-`runCycle({fetch, session, now, state})` in `apps/almanac/cycle.ts` does one round: poll,
+`runCycle({fetch, session, now, state, signal})` in `apps/almanac/cycle.ts` does one round: poll,
 `observe`, `almanac`, `viewRecords` and `Publisher.reconcile`. It writes the view records to the
 session's own repository, in the collection `VIEW_NSID`. It polls `session.origin`.
 
 - When `listRepos` was not read to the end, it publishes nothing and deletes nothing. The result
   says `skipped: "listing_incomplete"`. This covers a cold start too.
+- A halted poll publishes nothing either. The result says `skipped: "rate_limited"` or `"stopped"`.
+- Without a session, pass `pdsUrl`. The cycle then writes nothing. `planned` lists the puts and
+  deletes it would make, compared with the views of its previous cycle.
 - A stale repository does not stop publication. Its claims give no current answer, its
   negations stay in force, and the index names it in `staleRepos`.
 - It keeps no "last published" map on disk. Only the poll state may be saved. At start, and after
@@ -270,6 +287,64 @@ session's own repository, in the collection `VIEW_NSID`. It polls `session.origi
 - A publish changes the almanac repository's `rev`. So the cycle after a publish costs one more
   `listRecords` request, for the almanac's own repository. Only the cycle after that costs the
   `listRepos` pages alone.
+
+## The serve loop
+
+`npm run serve` runs the cycle on an interval. `serveLoop` in `apps/almanac/loop.ts` is the loop.
+`serve.ts` only reads the arguments.
+
+- `--env <file>` names the credential file. It holds `ATP_IDENTIFIER`, `ATP_APP_PASSWORD` and
+  `ATP_PDS_URL`, one `KEY=value` per line. Lines that start with `#` are ignored.
+- The loop refuses a credential file inside a git working tree.
+- It refuses a file with any group or other permission bit. Use `chmod 600`. Windows skips this check.
+- It never prints a value from the file. Its errors name only the line number or the key.
+- `--no-publish --pds <url>` reads and computes only. It needs no credentials and logs in to nothing.
+  It prints the rkeys and sizes it would write, never record bodies.
+- In `--no-publish` mode it does not read the almanac repository. The first cycle lists every
+  record as a put. Later cycles list only changes.
+- `--state <file>` keeps the poll state. The loop writes a temporary file and renames it. A restart
+  does not read unchanged repositories again.
+- `--interval <seconds>` sets the wait between cycles. The default is 60.
+- `--max-rps <n>` caps all requests, reads and writes, at n per second. The default is 5.
+- Cycles never overlap. A cycle longer than the interval is followed at once.
+- A failed cycle writes one line with a fixed code. Then the wait doubles each time, up to 10 minutes.
+  A success resets it.
+- On HTTP 429 the loop waits at least the `Retry-After` time, at most 10 minutes. Without
+  `Retry-After` it waits at least one interval.
+- When the session cannot refresh, the next cycle reads the credential file again and logs in.
+- SIGINT or SIGTERM stops the loop. Reads in flight finish and no new repository is read. A
+  cycle stopped during its reads publishes nothing. A publish already under way finishes.
+- Then the loop saves the state and the process exits 0. Send the signal to the node process.
+  `npx` does not pass it on.
+- Each cycle prints one line: time, code, requests by method, puts, deletes, stale repositories,
+  errors, duration and the next wait. A quiet cycle writes zero records.
+
+Limits:
+
+- The loop keeps the reader in memory only. A restart loses `replaced` and `gone` history, so the
+  first cycle after a restart can rewrite views whose history changed.
+- `Retry-After` is read in seconds or as an HTTP date. Other rate-limit headers are ignored.
+- A wrong password is tried again after each backoff. At the cap, that is once every 10 minutes.
+  A real PDS limits logins.
+
+## Seed claims
+
+`npm run seed -- --file <seeds.json> --env <file>` writes claims to the logged-in account's own
+repository, as `pub.rhizomatic.claim` records.
+
+- The file is a JSON array of `{subject, key, value, source?}`. `apps/almanac/seeds.example.json`
+  is an example.
+- Every seed is validated first. One invalid seed, or two seeds for one subject and key, stops the
+  run before any write.
+- `--dry-run` validates and prints. It needs no credentials.
+- The rkey is `seed.` and 32 hex digits of a SHA-256 of the subject and key. It is stable.
+- A seed whose record already holds the same content is not written again. `createdAt` is not
+  compared, so a later run does not rewrite it.
+- A new seed is written with `createRecord`. A changed seed is written with `putRecord` and
+  `swapRecord` set to the CID it read. Its `createdAt` is the time of that run.
+- The writer never deletes. It writes only seed rkeys in the claim collection. Removing a seed
+  from the file leaves its record in place.
+- It stops at the first failed write. The rest are reported as not attempted.
 
 ## Local rehearsal
 
@@ -286,6 +361,10 @@ contacted. All data goes in a temporary directory that is removed at the end.
   claim, a record replaced in place, two invalid records, a withheld claim about an account,
   and quiet cycles.
 - It injects two faults: a failed `listRepos` at cold start, and one failed repository read.
+- A second part seeds two claims twice. The second run writes nothing.
+- Then it runs the serve loop for three cycles with a fake clock. The first write gets a fake
+  `ExpiredToken`. The loop refreshes against the real PDS and retries with the new token.
+- Then it restarts the loop from the saved state. The restart reads no claim repository again.
 - It prints request counts and times per cycle.
 
 `test/rehearsal.test.ts` runs the same scenario with assertions. It takes about 6 seconds, so
@@ -307,13 +386,17 @@ What the rehearsal does not prove:
 - `npm run poll -- <pds-url> [--state <file>] [alias-trusted-did ...]`: poll a PDS and print
   the view records. `--state` keeps the poll state in a JSON file between runs.
   The command exits 1 when the poll reported an error.
+- `npm run serve -- (--env <file> | --no-publish --pds <url>) [--state <file>] [--interval <s>] [--max-rps <n>]`:
+  run the serve loop.
+- `npm run seed -- --file <seeds.json> (--env <file> | --dry-run)`: write seed claims.
 
 ## What is not built
 
 - Only one PDS. No relay, no Jetstream, no firehose, no accounts hosted elsewhere.
 - Writes exist, and are tested only against a local PDS. No real account publishes views yet.
+- `npm run serve` and `npm run seed` have not run against a real PDS.
 - The `npm run poll` command still only prints view records. It does not log in or publish.
-- No session refresh. A long-running process must log in again after its token expires.
+- The local PDS has no rate limits. The 429 handling is tested only with a fake server.
 - No signature bridging. A repository commit is not treated as a delta signature.
 - The bridge does not check that a CID matches the record bytes.
 - Without signatures, a PDS that lies in both the listing and the URI can attribute a claim to another DID.

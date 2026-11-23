@@ -1,7 +1,15 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { CLAIM_NSID, VIEW_NSID } from "../src/index.js";
 import { INDEX_RKEY, rkeyFor } from "../apps/almanac/almanac.js";
-import { SUBJECTS, keyOf, rehearse, type Rehearsal, type Step } from "../apps/almanac/rehearsal.js";
+import {
+  SUBJECTS,
+  keyOf,
+  rehearse,
+  type Rehearsal,
+  type ServeRehearsal,
+  type Step,
+} from "../apps/almanac/rehearsal.js";
+import { seedRkey } from "../apps/almanac/seeder.js";
 
 let r: Rehearsal;
 const step = (name: string): Step => {
@@ -247,5 +255,67 @@ describe("the rehearsal against a local PDS", () => {
     for (const name of ["cycle 1", "cycle 3", "cycle 4", "cycle 8", "cycle 9"]) {
       expect(step(name).visibleMs, name).toBeGreaterThan(0);
     }
+  });
+
+  describe("the serve loop and the seed writer", () => {
+    let v: ServeRehearsal;
+    const claimReads = (c: ServeRehearsal["first"][number]) =>
+      c.result?.reads.filter((x) => x.endsWith(` ${CLAIM_NSID}`)).length;
+    beforeAll(() => {
+      if (r.serve === undefined) throw new Error("the rehearsal ran no serve scenario");
+      v = r.serve;
+    });
+
+    it("seeding twice writes two claims, then zero, although the clock moved an hour", () => {
+      expect(v.seedWrites).toEqual([2, 0]);
+      expect(v.seeded[0]?.created).toEqual(v.seeds.map((x) => seedRkey(x.subject, x.key)));
+      expect(v.seeded[1]?.unchanged.length).toBe(2);
+      expect(v.seeded.map((x) => x.failed)).toEqual([undefined, undefined]);
+    });
+
+    it("an expired token is refreshed against the real PDS and the write is retried with the new token", () => {
+      const c = v.first[0];
+      expect(c?.result?.requests["com.atproto.server.refreshSession"]).toBe(1);
+      expect(v.retryUsedNewToken).toBe(true);
+      expect(c?.code).toBeUndefined();
+      expect(c?.result?.publish?.failed).toEqual([]);
+      expect(c?.result?.errors).toEqual([]);
+    });
+
+    it("the seeded claims appear in the views the loop publishes", () => {
+      for (const seed of v.seeds) {
+        const answer = v.views[seed.subject]?.keys[0]?.latest;
+        expect(answer?.value).toBe(seed.value);
+        expect(answer?.uri.startsWith(`at://${v.keeper}/${CLAIM_NSID}/seed.`)).toBe(true);
+      }
+    });
+
+    it("the loop publishes once, then writes zero records; the quiet cycle costs only listRepos", () => {
+      const puts = v.first.map((c) => c.result?.publish?.writes.put.length);
+      expect(puts[0]).toBeGreaterThan(2);
+      expect(puts.slice(1)).toEqual([0, 0]);
+      expect(v.first.map((c) => c.result?.publish?.writes.delete.length)).toEqual([0, 0, 0]);
+      expect(Object.keys(v.first[2]?.result?.requests ?? {})).toEqual([LIST_REPOS]);
+      expect(v.first.map((c) => c.code)).toEqual([undefined, undefined, undefined]);
+    });
+
+    it("a restart from the saved state reads no claim repository again and writes nothing", () => {
+      expect(claimReads(v.first[0] as ServeRehearsal["first"][number])).toBeGreaterThan(4);
+      const c = v.restart[0];
+      expect(claimReads(c as ServeRehearsal["first"][number])).toBe(0);
+      expect(c?.result?.reads.length).toBeGreaterThan(0);
+      expect(c?.result?.reads.every((x) => x === `${v.keeper} ${VIEW_NSID}`)).toBe(true);
+      expect(c?.result?.publish?.writes).toEqual({ put: [], delete: [] });
+      expect(c?.code).toBeUndefined();
+    });
+
+    it("every serve line is one cycle line with fixed fields", () => {
+      expect(v.lines.length).toBe(4);
+      for (const line of v.lines) {
+        expect(line).toMatch(
+          /^\S+Z cycle ok requests \S+ puts=\d+ deletes=\d+ stale=0 errors=0 ms=\d+ next=\d+$/,
+        );
+      }
+    });
   });
 });

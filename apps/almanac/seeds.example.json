@@ -1,0 +1,13 @@
+[
+  {
+    "subject": "topic:example-imaginary-river",
+    "key": "length",
+    "value": "42 km (a made-up example)"
+  },
+  {
+    "subject": "tool:example-fictional-tool",
+    "key": "homepage",
+    "value": "an example value only",
+    "source": "https://example.invalid/fictional"
+  }
+]

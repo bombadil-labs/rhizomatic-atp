@@ -6,8 +6,10 @@ import {
   CLAIM_NSID,
   Publisher,
   VIEW_NSID,
+  call,
   checkOrigin,
   createSession,
+  refreshSession,
   type HttpLike,
   type Session,
   type Writes,
@@ -31,7 +33,7 @@ interface Sent {
   readonly body: Record<string, unknown>;
 }
 
-type Route = (s: Sent) => Response | Promise<Response> | undefined;
+type Route = (s: Sent) => Response | Promise<Response | undefined> | undefined;
 
 function fake(...routes: Route[]): { fetch: HttpLike; sent: Sent[] } {
   const sent: Sent[] = [];
@@ -455,7 +457,7 @@ describe("the publisher", () => {
     expect(r.writes.put.map((w) => w.rkey)).toEqual(["a"]);
   });
 
-  it("an expired token stops the batch, leaves the rest pending, and refuses later batches", async () => {
+  it("an expired token whose refresh fails stops the batch, leaves the rest pending, and refuses later batches", async () => {
     const s = await session();
     const { fetch, sent } = fake(
       listing(VIEW_NSID, []),
@@ -477,7 +479,14 @@ describe("the publisher", () => {
     );
     expect(r.put).toEqual(["a"]);
     expect(r.failed).toEqual([
-      { code: "session_expired", status: 400, name: "ExpiredToken", op: "put", rkey: "b" },
+      {
+        code: "session_expired",
+        status: 400,
+        name: "ExpiredToken",
+        reason: "refresh_rejected HTTP 404 NotFound",
+        op: "put",
+        rkey: "b",
+      },
     ]);
     expect(r.pending).toEqual(["c", "d"]);
     expect(s.expired).toBe(true);
@@ -487,7 +496,7 @@ describe("the publisher", () => {
   });
 
   it.each(["Token", "ExpiredToken"])(
-    "ExpiredToken marks the session expired even when the password is %s and the name is dropped",
+    "ExpiredToken with a failed refresh marks the session expired even when the password is %s and the name is dropped",
     async (password) => {
       const fetch = fake(login, listing(VIEW_NSID, []), (x) =>
         is(x, "com.atproto.repo.putRecord") ? json(400, { error: "ExpiredToken" }) : undefined,
@@ -501,13 +510,21 @@ describe("the publisher", () => {
         ],
         delete: [],
       });
-      expect(r.failed).toEqual([{ code: "session_expired", status: 400, op: "put", rkey: "a" }]);
+      expect(r.failed).toEqual([
+        {
+          code: "session_expired",
+          status: 400,
+          reason: "refresh_rejected HTTP 404 NotFound",
+          op: "put",
+          rkey: "a",
+        },
+      ]);
       expect(r.pending).toEqual(["b"]);
       expect(logged.session.expired).toBe(true);
     },
   );
 
-  it("a 401 also marks the session expired", async () => {
+  it("a 401 with a failed refresh also marks the session expired", async () => {
     const s = await session();
     const { fetch } = fake((x) =>
       is(x, "com.atproto.repo.putRecord") ? json(401, { error: "AuthRequired" }) : undefined,
@@ -669,5 +686,237 @@ describe("a hostile PDS that plays secrets back in errors, headers and response 
         expect(at, text.slice(Math.max(0, at - 300), at + 40)).toBe(-1);
       }
     }
+  });
+});
+
+const ACCESS2 = "access.SECONDACCESSJWT.sig";
+const REFRESH2 = "refresh.SECONDREFRESHJWT.sig";
+const ACCESS3 = "access.THIRDACCESSJWT.sig";
+const REFRESH3 = "refresh.THIRDREFRESHJWT.sig";
+const PUT = "com.atproto.repo.putRecord";
+const REFRESH_METHOD = "com.atproto.server.refreshSession";
+const putBody = (rkey: string) => ({
+  repo: DID,
+  collection: VIEW_NSID,
+  rkey,
+  record: { $type: VIEW_NSID },
+});
+const later = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
+
+const renewing =
+  (pairs: [string, string][], delayMs = 0): Route =>
+  async (s) => {
+    if (!is(s, REFRESH_METHOD)) return undefined;
+    await later(delayMs);
+    const at = pairs.findIndex(([, refresh]) => s.headers.authorization === `Bearer ${refresh}`);
+    const next = pairs[at + 1];
+    if (at === -1 || next === undefined) return json(400, { error: "ExpiredToken" });
+    return json(200, { did: DID, handle: HANDLE, accessJwt: next[0], refreshJwt: next[1] });
+  };
+
+const acceptOnly =
+  (...tokens: string[]): Route =>
+  (s) => {
+    if (!is(s, PUT)) return undefined;
+    if (!tokens.some((t) => s.headers.authorization === `Bearer ${t}`)) {
+      return json(400, { error: "ExpiredToken" });
+    }
+    return json(200, {
+      uri: `at://${DID}/${VIEW_NSID}/${String(s.body.rkey)}`,
+      cid: "bafyreifakecid",
+    });
+  };
+
+const CHAIN: [string, string][] = [
+  [ACCESS, REFRESH],
+  [ACCESS2, REFRESH2],
+  [ACCESS3, REFRESH3],
+];
+
+describe("session refresh", () => {
+  it("an expired access token is refreshed once at the session origin and the request is retried once with the new token", async () => {
+    const s = await session();
+    const { fetch, sent } = fake(renewing(CHAIN), acceptOnly(ACCESS2));
+    const r = await new Publisher(s, VIEW_NSID).publish(fetch, {
+      put: [{ rkey: "a", json: view(1) }],
+      delete: [],
+    });
+    expect(r).toEqual({ put: ["a"], deleted: [], failed: [], pending: [] });
+    expect(sent.map((x) => x.url.pathname)).toEqual([
+      `/xrpc/${PUT}`,
+      `/xrpc/${REFRESH_METHOD}`,
+      `/xrpc/${PUT}`,
+    ]);
+    const refresh = sent[1] as Sent;
+    expect(refresh.url.origin).toBe(PDS);
+    expect(refresh.method).toBe("POST");
+    expect(refresh.redirect).toBe("manual");
+    expect(refresh.headers.authorization === `Bearer ${REFRESH}`).toBe(true);
+    expect(refresh.body).toEqual({});
+    expect(sent[2]?.headers.authorization === `Bearer ${ACCESS2}`).toBe(true);
+    expect(s.expired).toBe(false);
+  });
+
+  it("refresh tokens rotate: the next refresh uses the new refresh token and the old pair is discarded", async () => {
+    const s = await session();
+    const { fetch, sent } = fake(renewing(CHAIN));
+    expect(await refreshSession(s, fetch)).toBeUndefined();
+    expect(await refreshSession(s, fetch)).toBeUndefined();
+    const auths = sent.map((x) => x.headers.authorization);
+    expect(auths[0] === `Bearer ${REFRESH}` && auths[1] === `Bearer ${REFRESH2}`).toBe(true);
+    expect(s.authorization() === `Bearer ${ACCESS3}`).toBe(true);
+    expect([ACCESS, REFRESH, ACCESS2, REFRESH2].map((x) => s.echoes(x))).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+    expect([ACCESS3, REFRESH3, PASSWORD].map((x) => s.echoes(x))).toEqual([true, true, true]);
+    const shown = `${inspect(s, { depth: null, showHidden: true })}${JSON.stringify(s)}${String(s)}`;
+    for (const secret of [ACCESS3, REFRESH3, PASSWORD]) expect(shown.includes(secret)).toBe(false);
+  });
+
+  it("no loop: when the retried request is also expired, the session expires after one refresh and two attempts", async () => {
+    const s = await session();
+    const { fetch, sent } = fake(renewing(CHAIN), acceptOnly());
+    const r = await call(s, fetch, PUT, putBody("a"));
+    expect(r).toEqual({
+      ok: false,
+      failure: {
+        code: "session_expired",
+        status: 400,
+        name: "ExpiredToken",
+        reason: "expired again after a refresh",
+      },
+    });
+    expect(sent.map((x) => x.url.pathname.slice(6))).toEqual([PUT, REFRESH_METHOD, PUT]);
+    expect(s.expired).toBe(true);
+    expect((await call(s, fetch, PUT, putBody("b"))).ok).toBe(false);
+    expect(sent.length).toBe(3);
+  });
+
+  it.each([
+    [
+      "a rejected refresh",
+      () => json(400, { error: "ExpiredToken", message: `${REFRESH} ${ACCESS}` }),
+      "refresh_rejected HTTP 400 ExpiredToken",
+    ],
+    [
+      "a network failure",
+      () => {
+        throw new Error(`socket closed ${REFRESH}`);
+      },
+      "refresh_network",
+    ],
+    [
+      "a response with no tokens",
+      () => json(200, { did: DID, accessJwt: ACCESS2 }),
+      "refresh_bad_response",
+    ],
+    [
+      "a response for another DID",
+      () => json(200, { did: "did:plc:other", accessJwt: ACCESS2, refreshJwt: REFRESH2 }),
+      "refresh_bad_response",
+    ],
+    [
+      "a redirect",
+      () => new Response(null, { status: 307, headers: { location: "https://evil.example/" } }),
+      "redirect_refused HTTP 307",
+    ],
+  ])(
+    "%s gives a fixed code, expires the session, and leaks no token",
+    async (_, answer, reason) => {
+      const s = await session();
+      const { fetch, sent } = fake(
+        (x) => (is(x, REFRESH_METHOD) ? answer() : undefined),
+        acceptOnly(),
+      );
+      const r = await new Publisher(s, VIEW_NSID).publish(fetch, {
+        put: [
+          { rkey: "a", json: view(1) },
+          { rkey: "b", json: view(2) },
+        ],
+        delete: [],
+      });
+      expect(r.failed).toEqual([
+        {
+          code: "session_expired",
+          status: 400,
+          name: "ExpiredToken",
+          reason,
+          op: "put",
+          rkey: "a",
+        },
+      ]);
+      expect(r.pending).toEqual(["b"]);
+      expect(s.expired).toBe(true);
+      expect(sent.filter((x) => is(x, REFRESH_METHOD)).length).toBe(1);
+      expect(sent.every((x) => x.url.origin === PDS)).toBe(true);
+      const text = inspect(r, { depth: null });
+      for (const secret of SECRETS) expect(text.includes(secret)).toBe(false);
+    },
+  );
+
+  it("concurrent requests that see expiry cause exactly one refresh, also when one sees it after the refresh is done", async () => {
+    const s = await session();
+    const slowExpiry: Route = async (x) => {
+      if (!is(x, PUT) || x.body.rkey !== "slow" || x.headers.authorization !== `Bearer ${ACCESS}`) {
+        return undefined;
+      }
+      const done = () =>
+        sent.filter((y) => is(y, PUT) && y.headers.authorization === `Bearer ${ACCESS2}`).length ===
+        3;
+      while (!done()) await later(1);
+      return json(400, { error: "ExpiredToken" });
+    };
+    const { fetch, sent } = fake(slowExpiry, renewing(CHAIN, 5), acceptOnly(ACCESS2));
+    const results = await Promise.all(
+      ["a", "b", "c", "slow"].map((rkey) => call(s, fetch, PUT, putBody(rkey))),
+    );
+    expect(results.map((r) => r.ok)).toEqual([true, true, true, true]);
+    expect(sent.filter((x) => is(x, REFRESH_METHOD)).length).toBe(1);
+    const retried = sent.filter(
+      (x) => is(x, PUT) && x.headers.authorization === `Bearer ${ACCESS2}`,
+    );
+    expect(retried.map((x) => x.body.rkey).sort()).toEqual(["a", "b", "c", "slow"]);
+  });
+
+  it("a request that sees expiry after two later refreshes retries with the newest token and starts no third refresh", async () => {
+    const s = await session();
+    const slowExpiry: Route = async (x) => {
+      if (!is(x, PUT) || x.headers.authorization !== `Bearer ${ACCESS}`) return undefined;
+      await gate;
+      return json(400, { error: "ExpiredToken" });
+    };
+    let open = () => {};
+    const gate = new Promise<void>((ok) => (open = ok));
+    const { fetch, sent } = fake(slowExpiry, renewing(CHAIN), acceptOnly(ACCESS3));
+    const slow = call(s, fetch, PUT, putBody("slow"));
+    expect(await refreshSession(s, fetch)).toBeUndefined();
+    expect(await refreshSession(s, fetch)).toBeUndefined();
+    open();
+    expect((await slow).ok).toBe(true);
+    expect(sent.filter((x) => is(x, REFRESH_METHOD)).length).toBe(2);
+    expect(sent.at(-1)?.headers.authorization === `Bearer ${ACCESS3}`).toBe(true);
+  });
+
+  it("a 429 stops the batch; the rest is pending and the status is reported", async () => {
+    const s = await session();
+    const { fetch, sent } = fake((x) =>
+      is(x, PUT) ? json(429, { error: "RateLimitExceeded" }, { "retry-after": "30" }) : undefined,
+    );
+    const r = await new Publisher(s, VIEW_NSID).publish(fetch, {
+      put: [
+        { rkey: "a", json: view(1) },
+        { rkey: "b", json: view(2) },
+      ],
+      delete: [],
+    });
+    expect(r.failed).toEqual([
+      { code: "write_rejected", status: 429, name: "RateLimitExceeded", op: "put", rkey: "a" },
+    ]);
+    expect(r.pending).toEqual(["b"]);
+    expect(sent.length).toBe(1);
+    expect(s.expired).toBe(false);
   });
 });
