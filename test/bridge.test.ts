@@ -870,12 +870,16 @@ describe("the layer boundary", () => {
     }
   });
 
-  it("the almanac imports only the bridge index, its own files, node builtins and the published library", () => {
+  it("the almanac imports only the bridge index, its own files, node builtins and the published library; only the rehearsal imports the local PDS", () => {
     const allowed = new Set(["../../src/index.js", "@bombadil/rhizomatic"]);
     for (const file of sourceFiles(join(root, "apps/almanac"))) {
+      const local = file.endsWith("/apps/almanac/rehearsal.ts");
       for (const s of specifiers(file)) {
         expect(
-          allowed.has(s) || /^\.\/[\w-]+\.js$/.test(s) || /^node:\w+$/.test(s),
+          allowed.has(s) ||
+            (local && s === "@atproto/dev-env") ||
+            /^\.\/[\w-]+\.js$/.test(s) ||
+            /^node:\w+$/.test(s),
           `${file} imports ${s}`,
         ).toBe(true);
       }

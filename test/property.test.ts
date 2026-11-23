@@ -171,6 +171,7 @@ interface ModelRecord {
 function model(w: World): Answer[] {
   const admitted = new Map<string, { record: ModelRecord; raw: string }>();
   let status = new Map<string, { cid: string | null; stale: boolean }>();
+  const gone = new Set<string>();
   w.steps.forEach((_, n) => {
     const { records: rs, stale } = cycle(w, n);
     const next = new Map<string, { cid: string | null; stale: boolean }>();
@@ -206,14 +207,24 @@ function model(w: World): Answer[] {
         });
       }
     }
+    for (const uri of status.keys()) {
+      if (next.has(uri)) continue;
+      for (const [key, a] of admitted) if (a.record.uri === uri) gone.add(key);
+    }
     status = next;
   });
-  const all = [...admitted.values()].map((a) => a.record);
   const statusOf = (r: ModelRecord) => {
     const s = status.get(r.uri);
-    if (s === undefined || s.cid !== r.cid) return "other";
+    if (s === undefined || s.cid !== r.cid || gone.has(`${r.uri} ${r.cid}`)) return "other";
     return s.stale ? "stale" : "live";
   };
+  const admittedRecords = [...admitted.values()].map((a) => a.record);
+  const optedIn = new Set(
+    admittedRecords.filter((r) => statusOf(r) === "live" && r.at <= NOW).map((r) => r.did),
+  );
+  const all = admittedRecords;
+  const published = (r: ModelRecord) =>
+    !r.subject.startsWith("did:") || r.subject === r.did || optedIn.has(r.subject);
   const negating = (r: ModelRecord) => statusOf(r) !== "other";
   const targetOf = (r: ModelRecord) =>
     r.negates === undefined
@@ -229,7 +240,7 @@ function model(w: World): Answer[] {
     return false;
   };
   const negator = (m: ModelRecord) =>
-    negating(m) && m.at <= NOW && targetOf(m) !== undefined && !blocked(m);
+    published(m) && negating(m) && m.at <= NOW && targetOf(m) !== undefined && !blocked(m);
   const memo = new Map<ModelRecord, boolean>();
   const alive = (m: ModelRecord): boolean => {
     const known = memo.get(m);
@@ -239,7 +250,9 @@ function model(w: World): Answer[] {
     return result;
   };
   const hidden = (t: ModelRecord) => all.some((m) => targetOf(m) === t && alive(m));
-  const shown = all.filter((r) => statusOf(r) === "live" && r.at <= NOW && !hidden(r));
+  const shown = all.filter(
+    (r) => published(r) && statusOf(r) === "live" && r.at <= NOW && !hidden(r),
+  );
   const groups = new Map<string, ModelRecord[]>();
   for (const r of shown) {
     const k = JSON.stringify([r.subject, r.key]);
@@ -271,7 +284,59 @@ function model(w: World): Answer[] {
   return out.sort((a, b) => (order(a) < order(b) ? -1 : 1));
 }
 
+function recreates(w: World): boolean {
+  return w.slots.some((_, slot) => {
+    const uri = uriOf(w, slot);
+    const present = w.steps.map((_, n) => cycle(w, n).records.some((r) => r.uri === uri));
+    const firstGap = present.findIndex((p, i) => !p && present.slice(0, i).some(Boolean));
+    return firstGap !== -1 && present.slice(firstGap).some(Boolean);
+  });
+}
+
+function goneVersions(w: World): Set<string> {
+  const out = new Set<string>();
+  const seen = new Map<string, Set<string>>();
+  w.steps.forEach((_, n) => {
+    const { records: rs, stale } = cycle(w, n);
+    const listed = new Set(rs.map((r) => r.uri));
+    for (const [uri, cids] of seen) {
+      if (listed.has(uri) || stale.includes(didOf({ uri }))) continue;
+      for (const cid of cids) out.add(`${uri} ${cid}`);
+      seen.delete(uri);
+    }
+    for (const r of rs) seen.set(r.uri, new Set([...(seen.get(r.uri) ?? []), r.cid]));
+  });
+  return out;
+}
+
 describe("reading is a function of the records, not of how they arrive", () => {
+  it("the generator produces records that are deleted and then recreated at the same URI", () => {
+    expect(fc.sample(world, { numRuns: 500, seed: 7 }).filter(recreates).length).toBeGreaterThan(
+      20,
+    );
+  });
+
+  it("property D: a version observed gone appears in no view record, whatever comes later", () => {
+    fc.assert(
+      fc.property(world, (w) => {
+        const reader = sequence(w);
+        const json = records(almanac(reader, ALIAS))
+          .map(([, j]) => j)
+          .join("\n");
+        for (const key of goneVersions(w)) {
+          const [uri = "", cid = ""] = key.split(" ");
+          const admitted = reader.set.ids().some((id) => {
+            const r = reader.recordOf(id);
+            return r?.uri === uri && r.cid === cid;
+          });
+          if (admitted) expect(reader.statusOf({ uri, cid })).toBe("gone");
+          expect(json).not.toContain(`"cid":"${cid}"`);
+        }
+      }),
+      RUNS,
+    );
+  });
+
   it("property M: the current answers equal a naive reference model of the final state (no aliases)", () => {
     fc.assert(
       fc.property(world, (w) => {
@@ -331,6 +396,7 @@ describe("reading is a function of the records, not of how they arrive", () => {
     fc.assert(
       fc.property(world, (w) => {
         fc.pre(w.steps.every((s) => s.stale.every((b) => !b) && s.mutate.every((b) => !b)));
+        fc.pre(!recreates(w));
         const fresh = new AtReader();
         fresh.observe(cycle(w, w.steps.length - 1).records, { complete: true });
         expect(current(almanac(fresh, ALIAS))).toEqual(current(almanac(sequence(w), ALIAS)));

@@ -42,11 +42,16 @@ function encode(v: unknown, path: string): string {
   throw new Error(`${path} is not in the AT data model: ${typeof v}`);
 }
 
-export function encodeRecord(record: { readonly [key: string]: AtValue }): string {
+export class RecordTooLarge extends Error {}
+
+export function encodeRecord(
+  record: { readonly [key: string]: AtValue },
+  maxBytes = MAX_RECORD_BYTES,
+): string {
   const json = encode(record, "record");
   const size = utf8.encode(json).length;
-  if (size > MAX_RECORD_BYTES)
-    throw new Error(`record is ${size} bytes; the bound is ${MAX_RECORD_BYTES}`);
+  const bound = Math.min(maxBytes, MAX_RECORD_BYTES);
+  if (size > bound) throw new RecordTooLarge(`record is ${size} bytes; the bound is ${bound}`);
   return json;
 }
 

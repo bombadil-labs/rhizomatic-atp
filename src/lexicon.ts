@@ -46,6 +46,21 @@ const NSID = /^[a-zA-Z]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a
 const RKEY = /^[A-Za-z0-9._:~-]{1,512}$/;
 const CID = /^b[a-z2-7]+$/;
 const SOURCE = /^(https?:\/\/|at:\/\/)\S+$/;
+export const isDid = (s: unknown): s is string =>
+  typeof s === "string" && s.length <= 2048 && DID.test(s);
+
+const HANDLE =
+  /^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
+
+export const isHandle = (s: unknown): s is string =>
+  typeof s === "string" && s.length <= 253 && HANDLE.test(s);
+
+export const isNsid = (s: unknown): s is string =>
+  typeof s === "string" && s.length <= 317 && NSID.test(s);
+
+export const isRkey = (s: unknown): s is string =>
+  typeof s === "string" && RKEY.test(s) && s !== "." && s !== "..";
+
 const RECORD_FIELDS = new Set([
   "$type",
   "subject",

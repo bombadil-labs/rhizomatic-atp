@@ -53,7 +53,7 @@ const DEFAULTS = { pageLimit: 100, maxPages: 1000, maxPageBytes: 4_000_000, maxR
 
 type Page = { ok: true; body: Record<string, unknown> } | { ok: false; message: string };
 
-async function readBounded(res: Response, max: number): Promise<string | undefined> {
+export async function readBounded(res: Response, max: number): Promise<string | undefined> {
   if (res.body === null) return "";
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -96,8 +96,10 @@ async function getPage(fetch: FetchLike, url: string, maxBytes: number): Promise
   }
 }
 
+export type ListOptions = Omit<PollOptions, "state">;
+
 async function listAll(
-  options: PollOptions,
+  options: ListOptions,
   method: string,
   params: Record<string, string>,
   items: string,
@@ -139,11 +141,11 @@ async function listAll(
   return { items: out, error: `${method} stopped after ${maxPages} pages` };
 }
 
-async function readRepo(
-  options: PollOptions,
+export function listCollection(
+  options: ListOptions,
   did: string,
-): Promise<{ records: FetchedRecord[] } | { error: string }> {
-  const listed = await listAll(
+): Promise<{ items: unknown[]; error?: string }> {
+  return listAll(
     options,
     "com.atproto.repo.listRecords",
     { repo: did, collection: options.collection },
@@ -151,6 +153,13 @@ async function readRepo(
     options.pageLimit ?? DEFAULTS.pageLimit,
     options.maxRecordsPerRepo ?? DEFAULTS.maxRecords,
   );
+}
+
+async function readRepo(
+  options: ListOptions,
+  did: string,
+): Promise<{ records: FetchedRecord[] } | { error: string }> {
+  const listed = await listCollection(options, did);
   const records: FetchedRecord[] = [];
   for (const r of listed.items) {
     const { uri, cid, value } = (r ?? {}) as Record<string, unknown>;
