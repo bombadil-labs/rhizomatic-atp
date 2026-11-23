@@ -1,5 +1,5 @@
-export const CLAIM_NSID = "example.rhizomatic.claim";
-export const VIEW_NSID = "example.rhizomatic.view";
+export const CLAIM_NSID = "pub.rhizomatic.claim";
+export const VIEW_NSID = "pub.rhizomatic.almanac.view";
 
 export const LIMITS = {
   subject: 128,

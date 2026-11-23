@@ -264,7 +264,7 @@ describe("view records", () => {
     expect(rkeyFor("topic:a b")).toBe("s.topic:a~20b");
     expect(rkeyFor("topic:a~20b")).toBe("s.topic:a~7E20b");
     expect(rkeyFor("topic:é")).toBe("s.topic:~C3~A9");
-    expect(CLAIM_NSID).toBe("example.rhizomatic.claim");
+    expect(CLAIM_NSID).toBe("pub.rhizomatic.claim");
   });
 });
 
