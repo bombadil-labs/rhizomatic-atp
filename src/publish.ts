@@ -1,6 +1,6 @@
 import { encodeRecord, writesNeeded, type AtValue, type Writes } from "./atjson.js";
 import { checkCid, isDid, isHandle, isNsid, isRkey, parseAtUri } from "./lexicon.js";
-import { DEADLINE_MS, listCollection, normalizePdsUrl, readBounded, withDeadline } from "./poll.js";
+import { DEADLINE_MS, listCollection, normalizePdsUrl, request } from "./poll.js";
 
 export type HttpLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -131,63 +131,46 @@ async function post(
   echoes: (s: string) => boolean,
   authorization?: string,
 ): Promise<Posted> {
-  const r = await withDeadline(ms, (signal) =>
-    send(signal, fetch, url, body, echoes, authorization),
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers["content-type"] = "application/json";
+  if (authorization !== undefined) headers.authorization = authorization;
+  const a = await request(
+    fetch,
+    url,
+    { method: "POST", headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) },
+    { deadlineMs: ms, maxBytes: MAX_RESPONSE_BYTES },
   );
-  return r === "timeout" ? { ok: false, kind: "timeout", expired: false } : r;
-}
-
-async function send(
-  signal: AbortSignal,
-  fetch: HttpLike,
-  url: string,
-  body: unknown,
-  echoes: (s: string) => boolean,
-  authorization?: string,
-): Promise<Posted> {
-  let res: Response;
-  try {
-    const headers: Record<string, string> = {};
-    if (body !== undefined) headers["content-type"] = "application/json";
-    if (authorization !== undefined) headers.authorization = authorization;
-    res = await fetch(url, {
-      method: "POST",
-      headers,
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      redirect: "manual",
-      signal,
-    });
-  } catch {
-    return { ok: false, kind: "network", expired: false };
-  }
-  if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
-    await res.body?.cancel().catch(() => undefined);
-    return {
-      ok: false,
-      kind: "redirect",
-      expired: false,
-      ...(res.status === 0 ? {} : { status: res.status }),
-    };
+  const status = a.status === undefined || a.status === 0 ? {} : { status: a.status };
+  if (a.error === "redirect") return { ok: false, kind: "redirect", expired: false, ...status };
+  if (a.status === undefined) {
+    return { ok: false, kind: a.error === "timeout" ? "timeout" : "network", expired: false };
   }
   let obj: Record<string, unknown> | undefined;
   try {
-    const text = await readBounded(res, MAX_RESPONSE_BYTES);
-    const json: unknown = text === undefined ? undefined : text === "" ? {} : JSON.parse(text);
+    const json: unknown =
+      a.text === undefined ? undefined : a.text === "" ? {} : JSON.parse(a.text);
     if (typeof json === "object" && json !== null && !Array.isArray(json)) {
       obj = json as Record<string, unknown>;
     }
   } catch {
     obj = undefined;
   }
-  if (!res.ok) {
+  if (a.status < 200 || a.status >= 300) {
     const name = obj?.error;
     const expired =
-      res.status !== 429 &&
-      (res.status === 401 || (typeof name === "string" && EXPIRED_NAMES.has(name)));
+      a.status !== 429 &&
+      (a.status === 401 || (typeof name === "string" && EXPIRED_NAMES.has(name)));
     const safe = typeof name === "string" && ERROR_NAME.test(name) && !echoes(name);
-    return { ok: false, kind: "rejected", status: res.status, expired, ...(safe ? { name } : {}) };
+    return { ok: false, kind: "rejected", status: a.status, expired, ...(safe ? { name } : {}) };
   }
-  if (obj === undefined) return { ok: false, kind: "bad", status: res.status, expired: false };
+  if (obj === undefined) {
+    return {
+      ok: false,
+      kind: a.error === "timeout" ? "timeout" : "bad",
+      expired: false,
+      ...status,
+    };
+  }
   return { ok: true, value: obj };
 }
 

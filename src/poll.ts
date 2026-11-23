@@ -76,8 +76,8 @@ export async function withDeadline<T>(
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<"timeout">((done) => {
     timer = setTimeout(() => {
-      stop.abort();
       done("timeout");
+      stop.abort();
     }, ms);
   });
   try {
@@ -135,42 +135,69 @@ export async function readBounded(res: Response, max: number): Promise<string | 
   return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
 }
 
-async function getPage(fetch: FetchLike, url: string, maxBytes: number, ms: number): Promise<Page> {
-  const page = await withDeadline(ms, (signal) => readPage(fetch, url, maxBytes, signal));
-  return page === "timeout" ? { ok: false, message: "timeout" } : page;
+export interface Answer {
+  readonly status?: number;
+  readonly text?: string;
+  readonly error?: "network" | "redirect" | "timeout" | "too_large" | "read_failed" | "stopped";
 }
 
-async function readPage(
+export async function request(
   fetch: FetchLike,
   url: string,
-  maxBytes: number,
-  signal: AbortSignal,
-): Promise<Page> {
-  let res: Response;
-  try {
-    res = await fetch(url, { redirect: "manual", signal });
-  } catch {
-    return { ok: false, message: "network_error" };
+  init: RequestInit,
+  limits: { readonly deadlineMs: number; readonly maxBytes: number; readonly signal?: AbortSignal },
+): Promise<Answer> {
+  let status: number | undefined;
+  const r = await withDeadline(limits.deadlineMs, async (deadline): Promise<Answer> => {
+    const stop = limits.signal;
+    const signal = stop === undefined ? deadline : AbortSignal.any([deadline, stop]);
+    let res: Response;
+    try {
+      res = await fetch(url, { ...init, redirect: "manual", signal });
+    } catch {
+      return { error: stop?.aborted === true ? "stopped" : "network" };
+    }
+    status = res.status;
+    if (res.type === "opaqueredirect" || (status >= 300 && status < 400)) {
+      void res.body?.cancel().catch(() => undefined);
+      return { status, error: "redirect" };
+    }
+    try {
+      const text = await readBounded(res, limits.maxBytes);
+      return text === undefined ? { status, error: "too_large" } : { status, text };
+    } catch {
+      return { status, error: stop?.aborted === true ? "stopped" : "read_failed" };
+    }
+  });
+  return r === "timeout" ? { ...(status === undefined ? {} : { status }), error: "timeout" } : r;
+}
+
+const PAGE_ERRORS: Record<string, string> = {
+  network: "network_error",
+  redirect: "redirect_refused",
+  too_large: "page_too_large",
+};
+
+async function getPage(options: ListOptions, url: string, maxBytes: number): Promise<Page> {
+  const a = await request(
+    options.fetch,
+    url,
+    {},
+    {
+      deadlineMs: options.deadlineMs ?? DEADLINE_MS,
+      maxBytes,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    },
+  );
+  const status = a.status === undefined ? {} : { status: a.status };
+  if (a.error !== "redirect" && a.status !== undefined && (a.status < 200 || a.status >= 300)) {
+    return { ok: false, message: `http_${a.status}`, ...status };
   }
-  const redirect = res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400);
-  if (redirect || !res.ok) {
-    await res.body?.cancel().catch(() => undefined);
-    return {
-      ok: false,
-      message: redirect ? "redirect_refused" : `http_${res.status}`,
-      status: res.status,
-    };
-  }
-  let text: string | undefined;
-  try {
-    text = await readBounded(res, maxBytes);
-  } catch {
-    return { ok: false, message: "read_failed" };
-  }
-  if (text === undefined) return { ok: false, message: "page_too_large" };
+  if (a.error !== undefined)
+    return { ok: false, message: PAGE_ERRORS[a.error] ?? a.error, ...status };
   let body: unknown;
   try {
-    body = JSON.parse(text);
+    body = JSON.parse(a.text ?? "");
   } catch {
     return { ok: false, message: "not_json" };
   }
@@ -200,12 +227,7 @@ async function listAll(
     if (options.signal?.aborted === true) return { items: out, error: "stopped" };
     const query = new URLSearchParams({ ...params, limit: String(limit) });
     if (cursor !== undefined) query.set("cursor", cursor);
-    const page = await getPage(
-      options.fetch,
-      `${base}/xrpc/${method}?${query}`,
-      maxBytes,
-      options.deadlineMs ?? DEADLINE_MS,
-    );
+    const page = await getPage(options, `${base}/xrpc/${method}?${query}`, maxBytes);
     if (!page.ok) {
       return {
         items: out,
