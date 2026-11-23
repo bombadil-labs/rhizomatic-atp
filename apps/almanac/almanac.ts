@@ -433,10 +433,10 @@ export function buildViewRecords(
       skipped.push(rkey.slice(0, 512));
       continue;
     }
-    index.push({ subject: view.subject, rkey });
     try {
       const r = subjectRecord(view, maxBytes);
       out.set(rkey, r.json);
+      index.push({ subject: view.subject, rkey });
       if (r.tooLarge) tooLarge.push(rkey);
       else if (r.truncated > 0) truncated.push({ rkey, count: r.truncated });
     } catch {

@@ -260,7 +260,7 @@ session's own repository, in the collection `VIEW_NSID`. It polls `session.origi
   negations stay in force, and the index names it in `staleRepos`.
 - It keeps no "last published" map on disk. Only the poll state may be saved. At start, and after
   any failed write, it reads the view collection again.
-- Its errors are fixed codes, such as `poll_listRecords_failed <did>`. They hold no server text.
+- Its errors are fixed codes, such as `poll_listRecords_failed <did>`. They hold no server message text: only fixed codes, HTTP statuses and vetted plain error names.
 - It reports a rejected record once per URI and CID per process. `state.rejections` counts the
   rest.
 - It returns the publish result, request counts by method, the repositories read, errors and
