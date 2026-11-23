@@ -5,9 +5,9 @@ import {
   evalTerm,
   makeDelta,
   parsePred,
+  negationWitnesses,
   parseSchema,
   parseTerm,
-  resolveView,
   viewCanonicalHex,
   type Delta,
   type HView,
@@ -18,6 +18,7 @@ import {
 import {
   ROLES,
   VIEW_NSID,
+  deltaSource,
   encodeRecord,
   type AtReader,
   type AtValue,
@@ -66,7 +67,6 @@ export interface SubjectView {
   readonly keys: readonly KeyView[];
 }
 
-const LIVE = parseTerm({ op: "mask", policy: "drop", in: "input" });
 const HISTORY = parseTerm({
   op: "group",
   key: "byTargetContext",
@@ -74,8 +74,11 @@ const HISTORY = parseTerm({
 });
 
 const byTimestamp = { byTimestamp: "desc" };
-const pick = (order: unknown) => ({ pick: { order } });
-const PICK_LATEST = parseSchema({ props: {}, default: pick(byTimestamp) }).default;
+const policyOf = (order: unknown) =>
+  parseSchema({ props: {}, default: { pick: { order } } }).default;
+const PICK_LATEST = policyOf(byTimestamp);
+
+const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 function hviewOf(term: ReturnType<typeof parseTerm>, set: DeltaSet, now: number, root: string) {
   const result = evalTerm(term, set, now, root);
@@ -96,18 +99,26 @@ function subjectOf(delta: Delta): { id: string; key: string } | undefined {
   return { id: p.target.entity.id, key: p.target.entity.context };
 }
 
-function aliasMappings(set: DeltaSet, now: number): Delta[] {
-  const live = evalTerm(LIVE, set, now);
-  if (live.sort !== "dset") throw new Error("the live term did not give a delta set");
-  const out: Delta[] = [];
-  for (const d of live.set) {
+function negatedId(delta: Delta): string | undefined {
+  const p = delta.claims.pointers.find((x) => x.role === ROLES.negates);
+  return p?.target.kind === "delta" ? p.target.deltaRef.delta : undefined;
+}
+
+function aliasDeltas(current: DeltaSet): Delta[] {
+  const memo = new Map<string, Delta | undefined>();
+  const derive = (d: Delta): Delta | undefined => {
+    if (memo.has(d.id)) return memo.get(d.id);
+    let out: Delta | undefined;
     const subject = subjectOf(d);
     const fragment = stringAt(d, ROLES.value);
-    if (subject?.key !== ALIAS_KEY || !subject.id.startsWith("topic:") || fragment === undefined) {
-      continue;
-    }
-    out.push(
-      makeDelta({
+    const target = negatedId(d);
+    const targetDelta = target === undefined ? undefined : current.get(target);
+    const from = {
+      role: "almanac.from",
+      target: { kind: "delta", deltaRef: { delta: d.id } },
+    } as const;
+    if (subject?.key === ALIAS_KEY && subject.id.startsWith("topic:") && fragment !== undefined) {
+      out = makeDelta({
         ...d.claims,
         pointers: [
           { role: "rhizomatic.alias.fragment", target: { kind: "primitive", value: fragment } },
@@ -118,57 +129,70 @@ function aliasMappings(set: DeltaSet, now: number): Delta[] {
               entity: { id: `${subject.id}#key`, context: "rhizomatic.alias.mappings" },
             },
           },
-          { role: "almanac.from", target: { kind: "delta", deltaRef: { delta: d.id } } },
+          from,
         ],
-      }),
-    );
-  }
-  return out;
+      });
+    } else if (targetDelta !== undefined) {
+      const mirrored = derive(targetDelta);
+      if (mirrored !== undefined) {
+        out = makeDelta({
+          ...d.claims,
+          pointers: [
+            { role: ROLES.negates, target: { kind: "delta", deltaRef: { delta: mirrored.id } } },
+            from,
+          ],
+        });
+      }
+    }
+    memo.set(d.id, out);
+    return out;
+  };
+  return [...current].flatMap((d) => derive(d) ?? []);
 }
 
 function answerOf(view: View | undefined): Answer | undefined {
   if (view === undefined) return undefined;
   const v = view as Record<string, View>;
-  const value = v[ROLES.value];
-  const uri = v[ROLES.record];
+  const value = Object.hasOwn(v, ROLES.value) ? v[ROLES.value] : undefined;
+  const uri = Object.hasOwn(v, ROLES.record) ? v[ROLES.record] : undefined;
   if (typeof value !== "string" || typeof uri !== "string") {
     throw new Error("a claim candidate lacks its value or record");
   }
   return { value, uri };
 }
 
-function keyView(
-  reader: AtReader,
-  set: DeltaSet,
-  history: HView,
-  subject: string,
-  spellings: readonly string[],
-  options: { now: number; trust: { json: unknown; pred: Pred } | undefined },
-): KeyView {
-  const key = spellings[0] ?? "";
+function answer(order: unknown, entries: readonly HVEntry[], root: string): Answer | undefined {
+  const r = applyPolicy(policyOf(order), entries, root);
+  return r.kind === "present" ? answerOf(r.value) : undefined;
+}
+
+interface Read {
+  readonly reader: AtReader;
+  readonly current: DeltaSet;
+  readonly history: HView;
+  readonly witnesses: (id: string) => readonly Delta[];
+  readonly subject: string;
+  readonly now: number;
+  readonly trust: { json: unknown; pred: Pred } | undefined;
+}
+
+function keyView(read: Read, key: string, spellings: readonly string[]): KeyView {
+  const { reader, subject } = read;
   const context =
-    options.trust === undefined
-      ? { exact: key }
-      : { aliased: { name: key, trust: options.trust.json } };
+    read.trust === undefined ? { exact: key } : { aliased: { name: key, trust: read.trust.json } };
   const term = parseTerm({
     op: "group",
     key: { const: key },
     in: {
       op: "select",
-      pred: { hasPointer: { targetEntity: { var: "root" }, context } },
+      pred: {
+        hasPointer: { role: { exact: ROLES.subject }, targetEntity: { var: "root" }, context },
+      },
       in: { op: "mask", policy: "drop", in: "input" },
     },
   });
-  const live = hviewOf(term, set, options.now, subject);
-  const entries = live.props.get(key) ?? [];
-  const resolve = (order: unknown) =>
-    answerOf(
-      (
-        resolveView(parseSchema({ props: { [key]: pick(order) }, default: pick(order) }), live) as
-          Record<string, View> | undefined
-      )?.[key],
-    );
-  const authors = [...new Set(entries.map((e) => e.delta.claims.author))].sort();
+  const entries = hviewOf(term, read.current, read.now, subject).props.get(key) ?? [];
+  const authors = [...new Set(entries.map((e) => e.delta.claims.author))].sort(cmp);
   const keepAll = authors.flatMap((author) => {
     const mine = entries.filter((e) => e.delta.claims.author === author);
     const r = applyPolicy(PICK_LATEST, mine, subject);
@@ -176,28 +200,28 @@ function keyView(
     return a === undefined ? [] : [{ author, ...a }];
   });
   const distinct = new Set(keepAll.map((a) => viewCanonicalHex(a.value)));
-  const historyEntries: { spelling: string; entry: HVEntry }[] = spellings.flatMap((spelling) =>
-    (history.props.get(spelling) ?? []).map((entry) => ({ spelling, entry })),
+  const claims = spellings.flatMap((spelling) =>
+    (read.history.props.get(spelling) ?? []).map((entry): ClaimLine => {
+      const claim = reader.recordOf(entry.delta.id);
+      if (claim === undefined) throw new Error(`delta ${entry.delta.id} has no source record`);
+      const by = read.witnesses(entry.delta.id).map((n) => reader.recordOf(n.id)?.uri ?? n.id);
+      return {
+        author: claim.author,
+        spelling,
+        value: claim.record.value,
+        uri: claim.uri,
+        cid: claim.cid,
+        createdAt: claim.record.createdAt,
+        negated: entry.negated,
+        negatedBy: [...new Set(by)].sort(cmp),
+        source: reader.statusOf(claim),
+        delta: entry.delta.id,
+      };
+    }),
   );
-  const claims = historyEntries.map(({ spelling, entry }): ClaimLine => {
-    const claim = reader.claimOf(entry.delta.id);
-    if (claim === undefined) throw new Error(`delta ${entry.delta.id} has no source record`);
-    return {
-      author: claim.author,
-      spelling,
-      value: claim.record.value,
-      uri: claim.uri,
-      cid: claim.cid,
-      createdAt: claim.record.createdAt,
-      negated: entry.negated,
-      negatedBy: reader.negatedBy(entry.delta.id).map((n) => n.uri),
-      source: reader.statusOf(claim),
-      delta: entry.delta.id,
-    };
-  });
   claims.sort((a, b) => a.createdAt - b.createdAt || cmp(a.uri, b.uri) || cmp(a.cid, b.cid));
-  const latest = resolve(byTimestamp);
-  const selfFirst = resolve({ chain: [{ byAuthorRank: [subject] }, byTimestamp] });
+  const latest = answer(byTimestamp, entries, subject);
+  const selfFirst = answer({ chain: [{ byAuthorRank: [subject] }, byTimestamp] }, entries, subject);
   return {
     key,
     spellings,
@@ -209,36 +233,35 @@ function keyView(
   };
 }
 
-const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
-
 export function almanac(reader: AtReader, options: AlmanacOptions): SubjectView[] {
   const trusted = options.aliasTrust ?? [];
-  const json = { match: { field: "author", cmp: "inSet", const: [...trusted].sort() } };
+  const json = { match: { field: "author", cmp: "inSet", const: [...trusted].sort(cmp) } };
   const trust = trusted.length === 0 ? undefined : { json, pred: parsePred(json) };
-  const set =
-    trust === undefined
-      ? reader.set
-      : reader.set.union(DeltaSet.from(aliasMappings(reader.set, options.now)));
+  const isClaim = (d: Delta) => subjectOf(d) !== undefined && negatedId(d) === undefined;
+  const live = reader.set.filtered((d) => reader.isLive(d.id));
+  const current = trust === undefined ? live : live.union(DeltaSet.from(aliasDeltas(live)));
+  const historySet = reader.set.filtered((d) => isClaim(d) || reader.isLive(d.id));
+  const witnesses = negationWitnesses(deltaSource(historySet), options.now, () => true);
   const subjects = new Set<string>();
   for (const d of reader.set) {
-    const s = subjectOf(d);
+    const s = isClaim(d) ? subjectOf(d) : undefined;
     if (s !== undefined) subjects.add(s.id);
   }
   return [...subjects].sort(cmp).map((subject) => {
-    const history = hviewOf(HISTORY, set, options.now, subject);
+    const history = hviewOf(HISTORY, historySet, options.now, subject);
+    const read: Read = { reader, current, history, witnesses, subject, now: options.now, trust };
     const spellings = [...history.props.keys()].sort(cmp);
-    const groups = new Map<string, string[]>();
+    const groups = new Map<string, { name: string; members: string[] }>();
     for (const spelling of spellings) {
       const closure =
         trust === undefined
           ? [spelling]
-          : aliasClosure(set, { name: spelling, trust: trust.pred }, subject);
+          : aliasClosure(current, { name: spelling, trust: trust.pred }, subject);
       const members = spellings.filter((s) => closure.includes(s));
-      groups.set(members.join("\n"), members);
+      const id = members.join("\n");
+      if (!groups.has(id)) groups.set(id, { name: spelling, members });
     }
-    const keys = [...groups.values()].map((members) =>
-      keyView(reader, set, history, subject, members, { now: options.now, trust }),
-    );
+    const keys = [...groups.values()].map((g) => keyView(read, g.name, g.members));
     return { subject, aliasing: trust !== undefined, keys };
   });
 }

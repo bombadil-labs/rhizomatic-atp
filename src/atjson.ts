@@ -6,6 +6,13 @@ export const MAX_STRING_BYTES = 4096;
 
 const utf8 = new TextEncoder();
 
+export const MAX_KEY_BYTES = 256;
+
+function checkString(v: string, what: string, max: number): void {
+  if (!v.isWellFormed()) throw new Error(`${what} is not well-formed Unicode`);
+  if (utf8.encode(v).length > max) throw new Error(`${what} is longer than ${max} UTF-8 bytes`);
+}
+
 function encode(v: unknown, path: string): string {
   if (v === null || typeof v === "boolean") return JSON.stringify(v);
   if (typeof v === "number") {
@@ -13,15 +20,23 @@ function encode(v: unknown, path: string): string {
     return JSON.stringify(v);
   }
   if (typeof v === "string") {
-    if (utf8.encode(v).length > MAX_STRING_BYTES) {
-      throw new Error(`${path} is longer than ${MAX_STRING_BYTES} UTF-8 bytes`);
-    }
+    checkString(v, path, MAX_STRING_BYTES);
     return JSON.stringify(v);
   }
-  if (Array.isArray(v)) return `[${v.map((x, i) => encode(x, `${path}[${i}]`)).join(",")}]`;
+  if (Array.isArray(v)) {
+    const items: string[] = [];
+    for (let i = 0; i < v.length; i++) {
+      if (!Object.hasOwn(v, i)) throw new Error(`${path}[${i}] is a hole`);
+      items.push(encode(v[i], `${path}[${i}]`));
+    }
+    return `[${items.join(",")}]`;
+  }
   if (typeof v === "object" && [Object.prototype, null].includes(Object.getPrototypeOf(v))) {
-    const keys = Object.keys(v).sort();
-    const body = keys.map((k) => `${JSON.stringify(k)}:${encode((v as never)[k], `${path}.${k}`)}`);
+    const entries = Object.entries(v).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    const body = entries.map(([k, x]) => {
+      checkString(k, `a property name in ${path}`, MAX_KEY_BYTES);
+      return `${JSON.stringify(k)}:${encode(x, `${path}.${k}`)}`;
+    });
     return `{${body.join(",")}}`;
   }
   throw new Error(`${path} is not in the AT data model: ${typeof v}`);

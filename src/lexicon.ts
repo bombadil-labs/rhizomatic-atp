@@ -70,11 +70,14 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 function boundedString(v: unknown, field: string, max: number): string | { reason: string } {
   if (typeof v !== "string") return { reason: `${field} must be a string` };
   if (v.length === 0) return { reason: `${field} must not be empty` };
+  if (!v.isWellFormed()) return { reason: `${field} is not well-formed Unicode` };
   if (utf8Length(v) > max) return { reason: `${field} is longer than ${max} UTF-8 bytes` };
   return v;
 }
 
 export function parseAtUri(uri: string): Checked<AtUri> {
+  if (typeof uri !== "string") return fail("uri must be a string");
+  if (!uri.isWellFormed()) return fail("uri is not well-formed Unicode");
   if (utf8Length(uri) > LIMITS.uri) return fail(`uri is longer than ${LIMITS.uri} bytes`);
   const m = /^at:\/\/([^/]+)\/([^/]+)\/([^/]+)$/.exec(uri);
   if (m === null) return fail("uri must have the form at://<did>/<collection>/<rkey>");

@@ -1,4 +1,5 @@
 import { readFileSync, readdirSync } from "node:fs";
+import { evalTerm, parseTerm } from "@bombadil/rhizomatic";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -13,6 +14,7 @@ import {
   validateClaim,
   writesNeeded,
   type FetchLike,
+  type PollState,
   type FetchedRecord,
 } from "../src/index.js";
 
@@ -25,6 +27,21 @@ const rec = (did: string, rkey: string, cid: string, value: object = base): Fetc
   value,
 });
 const A1 = rec(ALICE, "r1", "bafya");
+const idOf = (r: FetchedRecord): string => {
+  const m = mapRecord(r);
+  if (!m.ok) throw new Error(m.reason);
+  return m.value.delta.id;
+};
+const LIVE_CLAIMS = parseTerm({
+  op: "select",
+  pred: { hasPointer: { role: { exact: "subject" } } },
+  in: { op: "mask", policy: "drop", in: "input" },
+});
+const liveIds = (reader: AtReader): string[] => {
+  const r = evalTerm(LIVE_CLAIMS, reader.set, 1_000_000);
+  if (r.sort !== "dset") throw new Error("not a set");
+  return r.set.ids();
+};
 const B1 = rec(BOB, "r1", "bafyb", { ...base, value: "w", createdAt: 20 });
 const B1_NEW = rec(BOB, "r1", "bafyc", { ...base, value: "x", createdAt: 30 });
 const NEG_A1 = rec(BOB, "r2", "bafyd", {
@@ -98,6 +115,16 @@ describe("strict claim validation", () => {
       if (!r.ok) expect(r.reason).toContain(reason);
     });
   }
+
+  it("rejects a lone surrogate in any string field", () => {
+    for (const field of ["subject", "key", "value", "source"] as const) {
+      const bad =
+        field === "subject" ? "topic:a\ud800" : field === "source" ? "https://x/\udc00" : "a\ud800";
+      const r = validateClaim({ ...base, [field]: bad });
+      expect(r).toEqual({ ok: false, reason: `${field} is not well-formed Unicode` });
+    }
+    expect(mapRecord({ ...A1, uri: `${A1.uri}\ud800` }).ok).toBe(false);
+  });
 
   it("rejects a record whose uri is in another collection, a bad cid, or a self-negation", () => {
     expect(mapRecord({ ...A1, uri: `at://${ALICE}/app.bsky.feed.post/r1` })).toEqual({
@@ -201,19 +228,20 @@ describe("the reader keeps what it has read", () => {
       ),
     );
     expect(negations.map((n) => n.claims.author)).toEqual([BOB]);
-    expect(reader.negatedBy(a1.value.delta.id).map((c) => c.uri)).toEqual([NEG_A1.uri]);
+    expect(negations.map((n) => reader.recordOf(n.id)?.uri)).toEqual([NEG_A1.uri]);
   });
 
-  it("reports a ref to an unseen record as dangling, adds no negation, and resolves it when the target arrives", () => {
+  it("reports a ref to an unseen record as dangling, adds no negation, and resolves it when only the target arrives later", () => {
     const reader = new AtReader();
     const first = reader.observe([NEG_A1], { complete: true });
     expect(first.dangling).toEqual([
-      { uri: NEG_A1.uri, cid: NEG_A1.cid, ref: { uri: A1.uri, cid: A1.cid } },
+      { uri: NEG_A1.uri, cid: NEG_A1.cid, ref: { uri: A1.uri, cid: A1.cid }, reason: "unseen" },
     ]);
     expect(reader.set.size).toBe(1);
-    const second = reader.observe([NEG_A1, A1], { complete: true });
+    const second = reader.observe([A1], { complete: false });
     expect(second.dangling).toEqual([]);
     expect(reader.set.size).toBe(3);
+    expect(liveIds(reader)).toEqual([idOf(NEG_A1)]);
   });
 
   it("a ref whose uri is known but whose cid differs stays dangling and is never guessed", () => {
@@ -227,12 +255,31 @@ describe("the reader keeps what it has read", () => {
     expect(reader.set.size).toBe(2);
   });
 
-  it("rejects a uri listed twice in one snapshot and a known uri and cid with new content", () => {
+  it("rejects every record of a uri listed with two cids in one snapshot, in either order, and marks the uri ambiguous", () => {
+    for (const order of [
+      [A1, { ...A1, cid: "bafyq" }],
+      [{ ...A1, cid: "bafyq" }, A1],
+    ]) {
+      const reader = new AtReader();
+      const twice = reader.observe(order, { complete: true });
+      expect(twice.rejected.map((r) => [r.cid, r.reason])).toEqual([
+        ["bafya", "uri appears with more than one cid in one snapshot"],
+        ["bafyq", "uri appears with more than one cid in one snapshot"],
+      ]);
+      expect(reader.set.size).toBe(0);
+      expect(reader.statusOf(A1)).toBe("ambiguous");
+    }
+  });
+
+  it("accepts the same uri and cid listed twice with the same content once", () => {
     const reader = new AtReader();
-    const twice = reader.observe([A1, { ...A1, cid: "bafyq" }], { complete: true });
-    expect(twice.rejected.map((r) => r.reason)).toEqual([
-      "uri appears twice in one snapshot (cid bafya first)",
-    ]);
+    expect(reader.observe([A1, structuredClone(A1)], { complete: true }).rejected).toEqual([]);
+    expect(reader.set.size).toBe(1);
+  });
+
+  it("rejects a known uri and cid with new content, keeps the first delta and marks the uri ambiguous", () => {
+    const reader = new AtReader();
+    reader.observe([A1], { complete: true });
     const changed = reader.observe([{ ...A1, value: { ...base, value: "changed" } }], {
       complete: true,
     });
@@ -240,7 +287,75 @@ describe("the reader keeps what it has read", () => {
       "this uri and cid were read before with different content",
     ]);
     expect(reader.set.size).toBe(1);
-    expect(reader.statusOf(A1)).toBe("gone");
+    expect(reader.statusOf(A1)).toBe("ambiguous");
+  });
+
+  it("rejects a replay of one uri and cid whose negates ref changed, and the ref is part of the claim id", () => {
+    const toA = rec(BOB, "r5", "bafyr", { ...base, negates: { uri: A1.uri, cid: A1.cid } });
+    const toB = rec(BOB, "r5", "bafyr", { ...base, negates: { uri: B1.uri, cid: B1.cid } });
+    expect(idOf(toA)).not.toBe(idOf(toB));
+    const reader = new AtReader();
+    reader.observe([A1, B1, toA], { complete: true });
+    const replay = reader.observe([A1, B1, toB], { complete: true });
+    expect(replay.rejected.map((r) => r.reason)).toEqual([
+      "this uri and cid were read before with different content",
+    ]);
+    expect(liveIds(reader).sort()).toEqual([idOf(B1), idOf(toA)].sort());
+  });
+
+  it("an invalid replacement marks its predecessor replaced on a complete and on a partial read", () => {
+    const broken = { ...A1, cid: "bafyn", value: { ...base, createdAt: 1.5 } };
+    for (const complete of [true, false]) {
+      const reader = new AtReader();
+      reader.observe([A1], { complete: true });
+      const report = reader.observe([broken], { complete });
+      expect(report.rejected.map((r) => r.cid)).toEqual(["bafyn"]);
+      expect(reader.statusOf(A1)).toBe("replaced");
+      expect(reader.set.has(idOf(A1))).toBe(true);
+    }
+  });
+
+  it("negating a negating record reinstates the record it negated", () => {
+    const C = rec(ALICE, "r6", "bafys", {
+      ...base,
+      value: "z",
+      createdAt: 50,
+      negates: { uri: NEG_A1.uri, cid: NEG_A1.cid },
+    });
+    for (const order of [
+      [A1, NEG_A1, C],
+      [C, NEG_A1, A1],
+    ]) {
+      const reader = new AtReader();
+      reader.observe(order, { complete: true });
+      expect(liveIds(reader).sort()).toEqual([idOf(A1), idOf(C)].sort());
+    }
+  });
+
+  it("a replacement may negate its own earlier cid, but a record may not negate its own uri and cid", () => {
+    const retract = rec(ALICE, "r1", "bafyn", { ...base, negates: { uri: A1.uri, cid: A1.cid } });
+    expect(mapRecord(retract).ok).toBe(true);
+    const reader = new AtReader();
+    reader.observe([A1], { complete: true });
+    reader.observe([retract], { complete: true });
+    expect(liveIds(reader)).toEqual([idOf(retract)]);
+    const self = rec(ALICE, "r1", "bafyn", { ...base, negates: { uri: A1.uri, cid: "bafyn" } });
+    expect(mapRecord(self)).toEqual({ ok: false, reason: "a claim cannot negate its own record" });
+  });
+
+  it("a negation cycle among records is reported and adds no unbounded chain", () => {
+    const X = rec(ALICE, "r7", "bafyx", {
+      ...base,
+      negates: { uri: A1.uri.replace("r1", "r8"), cid: "bafyy" },
+    });
+    const Y = rec(ALICE, "r8", "bafyy", { ...base, negates: { uri: X.uri, cid: "bafyx" } });
+    const reader = new AtReader();
+    const report = reader.observe([X, Y], { complete: true });
+    expect(report.dangling.map((d) => [d.uri, d.reason])).toEqual([
+      [X.uri, "cycle"],
+      [Y.uri, "cycle"],
+    ]);
+    expect(reader.set.size).toBeLessThan(10);
   });
 });
 
@@ -262,6 +377,13 @@ describe("AT data model JSON", () => {
       Array.from({ length: 40 }, (_, i) => [`k${i}`, "x".repeat(4000)]),
     );
     expect(() => encodeRecord(many)).toThrow(`the bound is ${MAX_RECORD_BYTES}`);
+  });
+
+  it("refuses an array hole, an over-long property name and a lone surrogate in a value or a name", () => {
+    expect(() => encodeRecord({ a: new Array(2) as never })).toThrow("record.a[0] is a hole");
+    expect(() => encodeRecord({ ["k".repeat(4097)]: 1 })).toThrow("property name");
+    expect(() => encodeRecord({ s: "a\ud800" })).toThrow("not well-formed Unicode");
+    expect(() => encodeRecord({ ["a\udc00"]: 1 })).toThrow("not well-formed Unicode");
   });
 
   it("writesNeeded returns only changed or new records and the removed rkeys", () => {
@@ -286,70 +408,83 @@ describe("AT data model JSON", () => {
   });
 });
 
-type Reply = { status: number; body?: unknown } | Error;
+type Reply = { status: number; body?: unknown; raw?: string } | Error;
 
 function fakeFetch(routes: Record<string, Reply>): { fetch: FetchLike; calls: string[] } {
   const calls: string[] = [];
   const fetch: FetchLike = async (url) => {
-    calls.push(url);
+    calls.push(url.replace("https://pds.test/xrpc/", ""));
     const reply = routes[url.replace("https://pds.test/xrpc/", "")];
-    if (reply === undefined) return { ok: false, status: 404, json: async () => ({}) };
+    if (reply === undefined) return new Response("{}", { status: 404 });
     if (reply instanceof Error) throw reply;
-    return { ok: reply.status === 200, status: reply.status, json: async () => reply.body };
+    return new Response(reply.raw ?? JSON.stringify(reply.body ?? {}), { status: reply.status });
   };
   return { fetch, calls };
 }
 
-const repos = (q: string) => `com.atproto.sync.listRepos?${q}`;
+const repos = (q = "") => `com.atproto.sync.listRepos?limit=1000${q}`;
 const records = (did: string, q = "") =>
   `com.atproto.repo.listRecords?repo=${encodeURIComponent(did)}&collection=${CLAIM_NSID}&limit=2${q}`;
 const entry = (r: FetchedRecord) => ({ uri: r.uri, cid: r.cid, value: r.value });
-
-describe("pollRepos", () => {
-  it("follows cursors on both listRepos and listRecords and returns every record", async () => {
-    const A2 = rec(ALICE, "r2", "bafyf");
-    const A3 = rec(ALICE, "r3", "bafyg");
-    const { fetch, calls } = fakeFetch({
-      [repos("limit=2")]: { status: 200, body: { repos: [{ did: ALICE }], cursor: "p2" } },
-      [repos("limit=2&cursor=p2")]: { status: 200, body: { repos: [{ did: BOB }] } },
-      [records(ALICE)]: { status: 200, body: { records: [entry(A1), entry(A2)], cursor: "c2" } },
-      [records(ALICE, "&cursor=c2")]: { status: 200, body: { records: [entry(A3)], cursor: "c3" } },
-      [records(ALICE, "&cursor=c3")]: { status: 200, body: { records: [], cursor: "c4" } },
-      [records(BOB)]: { status: 200, body: { records: [entry(B1)] } },
-    });
-    const result = await pollRepos({
-      fetch,
-      pdsUrl: "https://pds.test/",
-      collection: CLAIM_NSID,
-      pageLimit: 2,
-    });
-    expect(result.errors).toEqual([]);
-    expect(result.records.map((r) => r.uri)).toEqual([A1.uri, A2.uri, A3.uri, B1.uri]);
-    expect(calls).toHaveLength(6);
+const repo = (did: string, rev: string) => ({ did, rev, head: "bafyhead", active: true });
+const poll = (fetch: FetchLike, state?: PollState, extra: object = {}) =>
+  pollRepos({
+    fetch,
+    pdsUrl: "https://pds.test/",
+    collection: CLAIM_NSID,
+    pageLimit: 2,
+    ...(state === undefined ? {} : { state }),
+    ...extra,
   });
 
-  it("reports an HTTP error, a malformed page, a foreign record and a thrown fetch without dropping the rest", async () => {
+describe("pollRepos", () => {
+  const A2 = rec(ALICE, "r2", "bafyf");
+  const A3 = rec(ALICE, "r3", "bafyg");
+
+  it("follows cursors on both listRepos and listRecords, through an empty page, and returns every record", async () => {
+    const { fetch, calls } = fakeFetch({
+      [repos()]: { status: 200, body: { repos: [repo(ALICE, "1")], cursor: "p2" } },
+      [repos("&cursor=p2")]: { status: 200, body: { repos: [], cursor: "p3" } },
+      [repos("&cursor=p3")]: { status: 200, body: { repos: [repo(BOB, "1")] } },
+      [records(ALICE)]: { status: 200, body: { records: [entry(A1), entry(A2)], cursor: "c2" } },
+      [records(ALICE, "&cursor=c2")]: { status: 200, body: { records: [], cursor: "c3" } },
+      [records(ALICE, "&cursor=c3")]: { status: 200, body: { records: [entry(A3)] } },
+      [records(BOB)]: { status: 200, body: { records: [entry(B1)] } },
+    });
+    const result = await poll(fetch);
+    expect(result.errors).toEqual([]);
+    expect(result.complete).toBe(true);
+    expect(result.records.map((r) => r.uri)).toEqual([A1.uri, A2.uri, A3.uri, B1.uri]);
+    expect(calls).toHaveLength(7);
+  });
+
+  it("reports an HTTP error, a malformed page, a non-JSON body, a foreign record and a thrown fetch", async () => {
     const CAROL = "did:plc:bridgetestcarol";
     const DAVE = "did:plc:bridgetestdave";
+    const ERIN = "did:plc:bridgetesterin";
     const { fetch } = fakeFetch({
-      [repos("limit=2")]: {
+      [repos()]: {
         status: 200,
         body: {
-          repos: [{ did: ALICE }, { did: BOB }, { did: CAROL }, { did: DAVE }, { nodid: 1 }],
+          repos: [
+            repo(ALICE, "1"),
+            repo(BOB, "1"),
+            repo(CAROL, "1"),
+            repo(DAVE, "1"),
+            repo(ERIN, "1"),
+            { nodid: 1 },
+          ],
         },
       },
       [records(ALICE)]: { status: 500 },
       [records(BOB)]: { status: 200, body: { records: "nope" } },
       [records(CAROL)]: { status: 200, body: { records: [entry(A1), { uri: "x" }] } },
       [records(DAVE)]: new Error("connection reset"),
+      [records(ERIN)]: { status: 200, raw: "<html>" },
     });
-    const result = await pollRepos({
-      fetch,
-      pdsUrl: "https://pds.test",
-      collection: CLAIM_NSID,
-      pageLimit: 2,
-    });
+    const result = await poll(fetch);
     expect(result.records).toEqual([]);
+    expect(result.complete).toBe(false);
     expect(
       result.errors.map((e) => [e.stage, e.did ?? "", e.message.replace(/ from .*/, "")]),
     ).toEqual([
@@ -357,29 +492,121 @@ describe("pollRepos", () => {
       ["listRecords", ALICE, "HTTP 500"],
       ["listRecords", BOB, "com.atproto.repo.listRecords page has no records array"],
       ["listRecords", CAROL, `record ${A1.uri} is not in repo ${CAROL}`],
-      ["listRecords", CAROL, "a record entry lacks uri, cid or value"],
       ["listRecords", DAVE, expect.stringContaining("connection reset")],
+      ["listRecords", ERIN, expect.stringContaining("not JSON")],
     ]);
+    expect(result.state.repos).toEqual({});
   });
 
   it("reports a repeated cursor instead of looping", async () => {
     const { fetch } = fakeFetch({
-      [repos("limit=2")]: { status: 200, body: { repos: [{ did: ALICE }], cursor: "same" } },
-      [repos("limit=2&cursor=same")]: {
-        status: 200,
-        body: { repos: [{ did: ALICE }], cursor: "same" },
-      },
+      [repos()]: { status: 200, body: { repos: [repo(ALICE, "1")], cursor: "same" } },
+      [repos("&cursor=same")]: { status: 200, body: { repos: [], cursor: "same" } },
       [records(ALICE)]: { status: 200, body: { records: [] } },
     });
-    const result = await pollRepos({
-      fetch,
-      pdsUrl: "https://pds.test",
-      collection: CLAIM_NSID,
-      pageLimit: 2,
-    });
+    const result = await poll(fetch);
     expect(result.errors.map((e) => e.message)).toEqual([
       "com.atproto.sync.listRepos repeated cursor same",
     ]);
+    expect(result.complete).toBe(false);
+  });
+
+  it("reports a page over the byte bound and a page with more items than the limit", async () => {
+    const { fetch } = fakeFetch({
+      [repos()]: { status: 200, body: { repos: [repo(ALICE, "1"), repo(BOB, "1")] } },
+      [records(ALICE)]: { status: 200, body: { records: [entry(A1)], pad: "x".repeat(5000) } },
+      [records(BOB)]: { status: 200, body: { records: [entry(B1), entry(B1), entry(B1)] } },
+    });
+    const result = await poll(fetch, undefined, { maxPageBytes: 4000 });
+    expect(result.errors.map((e) => [e.did, e.message.replace(/ from .*/, "")])).toEqual([
+      [ALICE, "a page is larger than 4000 bytes"],
+      [BOB, "com.atproto.repo.listRecords page has 3 items; the limit is 2"],
+    ]);
+    expect(result.records).toEqual([]);
+  });
+
+  const two = {
+    [repos()]: { status: 200, body: { repos: [repo(ALICE, "1"), repo(BOB, "1")] } },
+    [records(ALICE)]: { status: 200, body: { records: [entry(A1)] } },
+    [records(BOB)]: { status: 200, body: { records: [] } },
+  };
+
+  it("a quiet cycle costs only the listRepos page and returns the kept snapshots, the empty one included", async () => {
+    const first = await poll(fakeFetch(two).fetch);
+    expect(first.state.repos[BOB]).toEqual({ rev: "1", records: [] });
+    const { fetch, calls } = fakeFetch({ [repos()]: two[repos()] as Reply });
+    const quiet = await poll(fetch, first.state);
+    expect(calls).toEqual([repos()]);
+    expect(quiet.complete).toBe(true);
+    expect(quiet.records).toEqual(first.records);
+  });
+
+  it("one changed repository costs one more read", async () => {
+    const first = await poll(fakeFetch(two).fetch);
+    const { fetch, calls } = fakeFetch({
+      [repos()]: { status: 200, body: { repos: [repo(ALICE, "1"), repo(BOB, "2")] } },
+      [records(BOB)]: { status: 200, body: { records: [entry(B1)] } },
+    });
+    const next = await poll(fetch, first.state);
+    expect(calls).toEqual([repos(), records(BOB)]);
+    expect(next.records.map((r) => r.uri)).toEqual([A1.uri, B1.uri]);
+    expect(next.state.repos[BOB]?.rev).toBe("2");
+  });
+
+  it("a failed read keeps the old rev and the old snapshot, and the next cycle reads it again", async () => {
+    const first = await poll(fakeFetch(two).fetch);
+    const changed = {
+      [repos()]: { status: 200, body: { repos: [repo(ALICE, "5"), repo(BOB, "1")] } },
+    };
+    const failing = await poll(
+      fakeFetch({ ...changed, [records(ALICE)]: { status: 502 } }).fetch,
+      first.state,
+    );
+    expect(failing.complete).toBe(false);
+    expect(failing.state.repos[ALICE]?.rev).toBe("1");
+    expect(failing.records.map((r) => r.uri)).toEqual([A1.uri]);
+    const { fetch, calls } = fakeFetch({
+      ...changed,
+      [records(ALICE)]: { status: 200, body: { records: [entry(A2)] } },
+    });
+    const retry = await poll(fetch, failing.state);
+    expect(calls).toEqual([repos(), records(ALICE)]);
+    expect(retry.state.repos[ALICE]?.rev).toBe("5");
+    expect(retry.records.map((r) => r.uri)).toEqual([A2.uri]);
+  });
+
+  it("drops a repository that left a complete listing, and keeps it when the listing failed", async () => {
+    const first = await poll(fakeFetch(two).fetch);
+    const failed = await poll(
+      fakeFetch({
+        [repos()]: { status: 200, body: { repos: [repo(BOB, "1")], cursor: "p2" } },
+        [repos("&cursor=p2")]: { status: 503 },
+      }).fetch,
+      first.state,
+    );
+    expect(failed.complete).toBe(false);
+    expect(Object.keys(failed.state.repos).sort()).toEqual([ALICE, BOB].sort());
+    const gone = await poll(
+      fakeFetch({ [repos()]: { status: 200, body: { repos: [repo(BOB, "1")] } } }).fetch,
+      first.state,
+    );
+    expect(gone.complete).toBe(true);
+    expect(Object.keys(gone.state.repos)).toEqual([BOB]);
+    expect(gone.records).toEqual([]);
+  });
+
+  it("does not read an inactive repository and drops its snapshot", async () => {
+    const first = await poll(fakeFetch(two).fetch);
+    const { fetch, calls } = fakeFetch({
+      [repos()]: {
+        status: 200,
+        body: { repos: [{ ...repo(ALICE, "2"), active: false }, repo(BOB, "1")] },
+      },
+    });
+    const next = await poll(fetch, first.state);
+    expect(calls).toEqual([repos()]);
+    expect(next.records).toEqual([]);
+    expect(Object.keys(next.state.repos)).toEqual([BOB]);
   });
 });
 
@@ -418,11 +645,14 @@ describe("the layer boundary", () => {
     }
   });
 
-  it("the almanac imports only the bridge index, its own files and the published library", () => {
+  it("the almanac imports only the bridge index, its own files, node builtins and the published library", () => {
     const allowed = new Set(["../../src/index.js", "@bombadil/rhizomatic"]);
     for (const file of sourceFiles(join(root, "apps/almanac"))) {
       for (const s of specifiers(file)) {
-        expect(allowed.has(s) || /^\.\/[\w-]+\.js$/.test(s), `${file} imports ${s}`).toBe(true);
+        expect(
+          allowed.has(s) || /^\.\/[\w-]+\.js$/.test(s) || /^node:\w+$/.test(s),
+          `${file} imports ${s}`,
+        ).toBe(true);
       }
     }
   });

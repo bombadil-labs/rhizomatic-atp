@@ -131,7 +131,9 @@ describe("negation", () => {
   it("a dangling negation is reported, negates nothing, and its own claim still answers", () => {
     const reader = new AtReader();
     const report = reader.observe(FIRST_SNAPSHOT, { complete: true });
-    expect(report.dangling).toEqual([{ uri: DANGLING.uri, cid: DANGLING.cid, ref: UNSEEN }]);
+    expect(report.dangling).toEqual([
+      { uri: DANGLING.uri, cid: DANGLING.cid, ref: UNSEEN, reason: "unseen" },
+    ]);
     const negations = [...reader.set].filter((d) =>
       d.claims.pointers.some((p) => p.role === "negates"),
     );
@@ -215,6 +217,8 @@ describe("view records", () => {
     const forward = viewRecords(almanac(read(FIRST_SNAPSHOT), options));
     const backward = viewRecords(almanac(read([...FIRST_SNAPSHOT].reverse()), options));
     const shuffled = [...FIRST_SNAPSHOT].sort((a, b) => (a.cid < b.cid ? 1 : -1));
+    expect(forward.size).toBe(6);
+    expect(JSON.parse(forward.get(rkeyFor(AGENT)) ?? "{}").keys[0].claims).toHaveLength(3);
     expect([...backward]).toEqual([...forward]);
     expect([...viewRecords(almanac(read(shuffled), options))]).toEqual([...forward]);
   });
@@ -260,5 +264,192 @@ describe("view records", () => {
     expect(rkeyFor("topic:a~20b")).toBe("s.topic:a~7E20b");
     expect(rkeyFor("topic:é")).toBe("s.topic:~C3~A9");
     expect(CLAIM_NSID).toBe("example.rhizomatic.claim");
+  });
+});
+
+describe("review round 1", () => {
+  it("a negated target that is the newest claim leaves latest, and a bystander key keeps its answer", () => {
+    const newest = claim(GROVE, "3lnewest", cidFor(15), {
+      subject: "pds:example.test",
+      key: "max_blob_kb",
+      value: "9999",
+      createdAt: 9_000,
+    });
+    const strike = claim(
+      FERN,
+      "3lstrike",
+      cidFor(16),
+      { subject: "pds:example.test", key: "note", value: "9999 was a typo", createdAt: 9_500 },
+      { negates: { uri: newest.uri, cid: newest.cid } },
+    );
+    const reader = read([...FIRST_SNAPSHOT, newest, strike]);
+    expect(reader.set.has(idOf(newest))).toBe(true);
+    const k = keyOf(reader, "pds:example.test", "max_blob_kb");
+    expect(k.latest).toEqual({ value: "5000", uri: BLOB_LARGE.uri });
+    expect(k.keepAll.map((a) => a.value)).toEqual(["1000", "5000"]);
+    expect(k.claims.find((c) => c.uri === newest.uri)).toMatchObject({
+      negated: true,
+      negatedBy: [strike.uri],
+    });
+    expect(keyOf(reader, "pds:example.test", "note").latest?.value).toBe("9999 was a typo");
+  });
+
+  it("a stranger's negation of a trusted mapping does not split the trusted alias, and still counts for the mapping claim itself", () => {
+    const stranger = claim(
+      WREN,
+      "3lstranger",
+      cidFor(17),
+      { subject: "topic:agent-keys", key: "note", value: "no", createdAt: 7_600 },
+      { negates: { uri: ALIAS_RUNS_ON.uri, cid: ALIAS_RUNS_ON.cid } },
+    );
+    const reader = read([...FIRST_SNAPSHOT, stranger]);
+    expect(keys(reader, AGENT, { aliasTrust: [HERON] })).toEqual(["model"]);
+    const mapping = keyOf(reader, "topic:agent-keys", "alias", { aliasTrust: [HERON] });
+    expect(mapping.claims.find((c) => c.uri === ALIAS_RUNS_ON.uri)?.negated).toBe(true);
+    expect(mapping.claims.find((c) => c.uri === ALIAS_MODEL.uri)?.negated).toBe(false);
+  });
+
+  it("a deleted source neither answers latest nor keeps a conflict alive, while history still lists it", () => {
+    const reader = read(FIRST_SNAPSHOT, SECOND_SNAPSHOT);
+    const blob = keyOf(reader, "pds:example.test", "max_blob_kb");
+    expect(blob.latest).toEqual({ value: "1000", uri: BLOB_SMALL.uri });
+    expect(blob.keepAll.map((a) => a.author)).toEqual([FERN]);
+    expect(blob.conflict).toBe(false);
+    expect(blob.claims.map((c) => c.source)).toEqual(["live", "gone"]);
+  });
+
+  it("a backdated replacement answers instead of its predecessor", () => {
+    const backdated = claim(WREN, "3lquota", cidFor(18), {
+      subject: "tool:at_mcp",
+      key: "write_quota_hr",
+      value: "12",
+      createdAt: 500,
+    });
+    const reader = read(FIRST_SNAPSHOT, [...FIRST_SNAPSHOT.filter((r) => r !== QUOTA), backdated]);
+    const quota = keyOf(reader, "tool:at_mcp", "write_quota_hr");
+    expect(quota.latest).toEqual({ value: "12", uri: backdated.uri });
+    expect(quota.keepAll.map((a) => a.value)).toEqual(["12"]);
+    expect(quota.claims.map((c) => [c.value, c.source])).toEqual([
+      ["12", "live"],
+      ["16", "replaced"],
+    ]);
+  });
+
+  it("a negation dated after now does not negate and is not listed in negatedBy", () => {
+    const future = claim(
+      FERN,
+      "3lfuture",
+      cidFor(19),
+      { subject: "topic:spaces-beta", key: "note", value: "later", createdAt: NOW + 1_000 },
+      { negates: { uri: RELAY_TRUE.uri, cid: RELAY_TRUE.cid } },
+    );
+    const reader = read([...FIRST_SNAPSHOT, future]);
+    const relay = keyOf(reader, "topic:spaces-beta", "has_relay");
+    expect(relay.latest?.value).toBe("true");
+    expect(relay.claims.map((c) => [c.negated, c.negatedBy])).toEqual([[false, []]]);
+  });
+
+  it("deleting the middle negation of a chain reinstates the first claim in the current answer", () => {
+    const reader = read(
+      FIRST_SNAPSHOT,
+      FIRST_SNAPSHOT.filter((r) => r !== JETSTREAM_PROTOTYPE),
+    );
+    const k = keyOf(reader, "topic:spaces-beta", "has_jetstream");
+    expect(k.latest).toEqual({ value: "false", uri: JETSTREAM_FALSE.uri });
+    expect(k.claims.map((c) => [c.uri, c.negated, c.source])).toEqual([
+      [JETSTREAM_FALSE.uri, false, "live"],
+      [JETSTREAM_PROTOTYPE.uri, false, "gone"],
+    ]);
+    expect(keyOf(reader, "topic:spaces-beta", "has_relay").latest?.value).toBe("true");
+  });
+
+  it("a deleted mapping record no longer unifies the keys", () => {
+    const reader = read(
+      FIRST_SNAPSHOT,
+      FIRST_SNAPSHOT.filter((r) => r !== ALIAS_RUNS_ON),
+    );
+    expect(keys(reader, AGENT, { aliasTrust: [HERON] })).toEqual(["model", "runsOn"]);
+  });
+
+  it("negating a replaced record leaves the live replacement answering", () => {
+    const strike = claim(
+      FERN,
+      "3lstrikeold",
+      cidFor(20),
+      { subject: "tool:at_mcp", key: "note", value: "old quota wrong", createdAt: 9_500 },
+      { negates: { uri: QUOTA.uri, cid: QUOTA.cid } },
+    );
+    const reader = read(FIRST_SNAPSHOT, [...SECOND_SNAPSHOT, strike]);
+    const quota = keyOf(reader, "tool:at_mcp", "write_quota_hr");
+    expect(quota.latest?.value).toBe("24");
+    expect(quota.claims.map((c) => [c.value, c.negated, c.source])).toEqual([
+      ["16", true, "replaced"],
+      ["24", false, "live"],
+    ]);
+  });
+
+  it("a claim about a slot entity, a negated constructor key and a __proto__ key render without error", () => {
+    const slotClaim = claim(FERN, "3lslot", cidFor(21), {
+      subject: "topic:agent-keys#key",
+      key: "rhizomatic.alias.mappings",
+      value: "v",
+      createdAt: 100,
+    });
+    const ctor = claim(FERN, "3lctor", cidFor(22), {
+      subject: "topic:odd",
+      key: "constructor",
+      value: "v",
+      createdAt: 100,
+    });
+    const proto = claim(FERN, "3lproto", cidFor(23), {
+      subject: "topic:odd",
+      key: "__proto__",
+      value: "p",
+      createdAt: 100,
+    });
+    const strike = claim(
+      GROVE,
+      "3lctorx",
+      cidFor(24),
+      { subject: "topic:odd", key: "note", value: "x", createdAt: 200 },
+      { negates: { uri: ctor.uri, cid: ctor.cid } },
+    );
+    const reader = read([...FIRST_SNAPSHOT, slotClaim, ctor, proto, strike]);
+    const options = { aliasTrust: [HERON] };
+    expect(
+      keyOf(reader, "topic:agent-keys#key", "rhizomatic.alias.mappings", options).claims,
+    ).toHaveLength(1);
+    const c = keyOf(reader, "topic:odd", "constructor", options);
+    expect(c.latest).toBeUndefined();
+    expect(c.claims.map((x) => x.negated)).toEqual([true]);
+    expect(keyOf(reader, "topic:odd", "__proto__", options).latest?.value).toBe("p");
+    expect(() => viewRecords(almanac(reader, { now: NOW, ...options }))).not.toThrow();
+  });
+
+  it("overlapping alias slots give one entry per queried spelling with no duplicate key", () => {
+    const alias = (rkey: string, n: number, subject: string, value: string) =>
+      claim(HERON, rkey, cidFor(n), { subject, key: "alias", value, createdAt: 50 + n });
+    const on = (rkey: string, n: number, key: string) =>
+      claim(FERN, rkey, cidFor(n), { subject: "topic:z", key, value: key, createdAt: 10 + n });
+    const reader = read([
+      alias("3lsa", 1, "topic:s1", "a"),
+      alias("3lsb", 2, "topic:s1", "b"),
+      alias("3lsc", 3, "topic:s2", "b"),
+      alias("3lsd", 4, "topic:s2", "c"),
+      on("3lza", 5, "a"),
+      on("3lzb", 6, "b"),
+      on("3lzc", 7, "c"),
+    ]);
+    const view = almanac(reader, { now: NOW, aliasTrust: [HERON] }).find(
+      (v) => v.subject === "topic:z",
+    );
+    expect(view?.keys.map((k) => [k.key, k.spellings, k.latest?.value])).toEqual([
+      ["a", ["a", "b"], "b"],
+      ["b", ["a", "b", "c"], "c"],
+      ["c", ["b", "c"], "c"],
+    ]);
+    for (const k of view?.keys ?? []) {
+      expect(k.claims.map((c) => c.spelling)).toEqual(k.spellings);
+    }
   });
 });

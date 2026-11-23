@@ -17,6 +17,8 @@ export const ROLES = {
   negates: "negates",
   record: "at.record",
   cid: "at.cid",
+  negatesUri: "at.negates.uri",
+  negatesCid: "at.negates.cid",
 } as const;
 
 export const RECORD_CONTEXTS = { claim: "at.claim", negation: "at.negation" } as const;
@@ -49,7 +51,7 @@ export function mapRecord(input: FetchedRecord): Checked<MappedClaim> {
   if (!cid.ok) return cid;
   const record = validateClaim(input.value);
   if (!record.ok) return record;
-  if (record.value.negates?.uri === input.uri) {
+  if (record.value.negates?.uri === input.uri && record.value.negates.cid === cid.value) {
     return { ok: false, reason: "a claim cannot negate its own record" };
   }
   const r = record.value;
@@ -57,6 +59,9 @@ export function mapRecord(input: FetchedRecord): Checked<MappedClaim> {
     { role: ROLES.subject, target: { kind: "entity", entity: { id: r.subject, context: r.key } } },
     primitive(ROLES.value, r.value),
     ...(r.source === undefined ? [] : [primitive(ROLES.source, r.source)]),
+    ...(r.negates === undefined
+      ? []
+      : [primitive(ROLES.negatesUri, r.negates.uri), primitive(ROLES.negatesCid, r.negates.cid)]),
     ...provenance(input.uri, cid.value, RECORD_CONTEXTS.claim),
   ];
   const author = uri.value.did;
