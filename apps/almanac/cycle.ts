@@ -4,20 +4,16 @@ import {
   Publisher,
   VIEW_NSID,
   describeFailure,
-  encodeRecord,
   isDid,
   pollRepos,
-  type AtValue,
   type Dangling,
-  type FetchedRecord,
   type HttpLike,
-  type PollResult,
   type PollState,
   type ReconcileResult,
   type Rejection,
   type Session,
 } from "../../src/index.js";
-import { almanac, viewRecords, withheldCount } from "./almanac.js";
+import { almanac, buildViewRecords, withheldCount } from "./almanac.js";
 
 export interface CycleState {
   readonly reader: AtReader;
@@ -45,60 +41,9 @@ export interface CycleResult {
   readonly rejected: readonly Rejection[];
   readonly dangling: readonly Dangling[];
   readonly stale: readonly string[];
-  readonly echoes: number;
+  readonly truncated: readonly { readonly rkey: string; readonly count: number }[];
   readonly errors: readonly string[];
   readonly ms: { readonly poll: number; readonly compute: number; readonly publish: number };
-}
-
-const CONTROL = /[\u0000-\u001f\u007f]/g;
-
-function textOf(r: FetchedRecord): string {
-  let value: string;
-  try {
-    value = encodeRecord(r.value as { [k: string]: AtValue });
-  } catch {
-    value = JSON.stringify(r.value) ?? "";
-  }
-  return `${String(r.uri)} ${String(r.cid)} ${value}`;
-}
-
-function clean(session: Session, polled: PollResult): { polled: PollResult; echoes: number } {
-  const dropped = new Set<string>();
-  const safeRecord = (r: FetchedRecord): boolean => {
-    const text = textOf(r);
-    if (!session.echoes(text)) return true;
-    dropped.add(text);
-    return false;
-  };
-  const safeDid = (did: string) => isDid(did) && !session.echoes(did);
-  const repos = Object.fromEntries(
-    Object.entries(polled.state.repos)
-      .filter(([did, snap]) => safeDid(did) && !session.echoes(snap.rev))
-      .map(([did, snap]) => [did, { rev: snap.rev, records: snap.records.filter(safeRecord) }]),
-  );
-  const failures = Object.fromEntries(
-    Object.entries(polled.state.failures).filter(
-      ([did, f]) => safeDid(did) && !session.echoes(f.rev),
-    ),
-  );
-  const records = polled.records.filter(safeRecord);
-  return {
-    echoes: dropped.size,
-    polled: {
-      ...polled,
-      records,
-      fresh: polled.fresh.filter(safeDid),
-      stale: polled.stale.filter(safeDid),
-      errors: polled.errors.map((e) => ({
-        stage: e.stage,
-        ...(e.did !== undefined && safeDid(e.did) ? { did: e.did } : {}),
-        message: session.echoes(e.message)
-          ? "the message is withheld: it holds a credential"
-          : e.message.replace(CONTROL, " ").slice(0, 300),
-      })),
-      state: { ...polled.state, repos, failures },
-    },
-  };
 }
 
 export async function runCycle(options: CycleOptions): Promise<CycleResult> {
@@ -121,17 +66,15 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
   const rejections = new Map(options.state?.rejections ?? []);
   const errors: string[] = [];
   const t0 = performance.now();
-  const raw = await pollRepos({
+  const polled = await pollRepos({
     fetch,
     pdsUrl: session.origin,
     collection: CLAIM_NSID,
     ...(options.state?.poll === undefined ? {} : { state: options.state.poll }),
   });
-  const { polled, echoes } = clean(session, raw);
   for (const e of polled.errors) {
-    errors.push(`poll ${e.stage}${e.did === undefined ? "" : ` ${e.did}`}: ${e.message}`);
+    errors.push(`poll_${e.stage}_failed${e.did !== undefined && isDid(e.did) ? ` ${e.did}` : ""}`);
   }
-  if (echoes > 0) errors.push(`dropped ${echoes} records that hold a credential`);
   const t1 = performance.now();
   const observe = reader.observe(polled.records, {
     complete: polled.complete,
@@ -144,20 +87,22 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
     rejections.set(key, n + 1);
     return n === 0;
   });
-  const next = viewRecords(
+  const views = buildViewRecords(
     almanac(reader, {
       now: options.now,
       ...(options.aliasTrust === undefined ? {} : { aliasTrust: options.aliasTrust }),
     }),
-    { staleRepos: polled.stale, withheld: withheldCount(reader) },
+    { staleRepos: polled.stale.filter(isDid), withheld: withheldCount(reader, options.now) },
   );
+  for (const rkey of views.tooLarge) errors.push(`view_too_large ${rkey}`);
+  for (const rkey of views.skipped) errors.push(`view_skipped ${rkey}`);
   const t2 = performance.now();
   let publish: ReconcileResult | undefined;
   let skipped: Skipped | undefined;
   if (!polled.complete) skipped = "listing_incomplete";
   else if (session.expired) skipped = "session_expired";
   else {
-    publish = await publisher.reconcile(fetch, next);
+    publish = await publisher.reconcile(fetch, views.records, new Set(views.skipped));
     if (publish.refused !== undefined) errors.push(`publish ${describeFailure(publish.refused)}`);
     for (const f of publish.failed) errors.push(`publish ${describeFailure(f)}`);
     if (publish.pending.length > 0) errors.push(`publish pending: ${publish.pending.join(" ")}`);
@@ -167,13 +112,13 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
   return {
     state: { reader, poll: polled.state, publisher, rejections },
     requests,
-    reads: reads.filter((x) => !session.echoes(x)),
+    reads,
     ...(publish === undefined ? {} : { publish }),
     ...(skipped === undefined ? {} : { skipped }),
     rejected,
     dangling: observe.dangling,
     stale: polled.stale,
-    echoes,
+    truncated: views.truncated,
     errors,
     ms: { poll: t1 - t0, compute: t2 - t1, publish: t3 - t2 },
   };

@@ -7,12 +7,11 @@ export type HttpLike = (url: string, init?: RequestInit) => Promise<Response>;
 export type FailureCode =
   | "bad_origin"
   | "login_rejected"
-  | "login_redirect"
+  | "redirect_refused"
   | "login_network"
   | "login_bad_response"
   | "login_echo"
   | "write_rejected"
-  | "write_redirect"
   | "write_network"
   | "write_bad_response"
   | "session_expired"
@@ -60,6 +59,7 @@ export function checkOrigin(pdsUrl: string): string | undefined {
 }
 
 interface Secrets {
+  readonly origin: string;
   readonly access: string;
   readonly all: readonly string[];
   expired: boolean;
@@ -71,11 +71,18 @@ const MINT = Symbol("mint");
 export class Session {
   constructor(
     mint: typeof MINT,
-    readonly origin: string,
     readonly did: string,
     readonly handle: string,
+    secrets: Secrets,
   ) {
     if (mint !== MINT) throw new Error("refused: a Session comes only from createSession");
+    SECRETS.set(this, secrets);
+    Object.freeze(this);
+  }
+  get origin(): string {
+    const s = SECRETS.get(this);
+    if (s === undefined) throw new Error("refused: a Session comes only from createSession");
+    return s.origin;
   }
   authorization(): string {
     const s = SECRETS.get(this);
@@ -102,6 +109,7 @@ type Refused = {
   ok: false;
   status?: number;
   name?: string;
+  expired: boolean;
   kind: "rejected" | "redirect" | "network" | "bad";
 };
 type Posted = { ok: true; value: Record<string, unknown> } | Refused;
@@ -121,15 +129,19 @@ async function post(
       method: "POST",
       headers,
       body: JSON.stringify(body),
-      redirect: "error",
+      redirect: "manual",
     });
-  } catch (e) {
-    const cause = (e as { cause?: { message?: unknown } } | null)?.cause?.message;
-    return { ok: false, kind: cause === "unexpected redirect" ? "redirect" : "network" };
+  } catch {
+    return { ok: false, kind: "network", expired: false };
   }
-  if (res.status >= 300 && res.status < 400) {
+  if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
     await res.body?.cancel();
-    return { ok: false, kind: "redirect", status: res.status };
+    return {
+      ok: false,
+      kind: "redirect",
+      expired: false,
+      ...(res.status === 0 ? {} : { status: res.status }),
+    };
   }
   let obj: Record<string, unknown> | undefined;
   try {
@@ -143,15 +155,19 @@ async function post(
   }
   if (!res.ok) {
     const name = obj?.error;
+    const expired = res.status === 401 || (typeof name === "string" && EXPIRED_NAMES.has(name));
     const safe = typeof name === "string" && ERROR_NAME.test(name) && !echoes(name);
-    return { ok: false, kind: "rejected", status: res.status, ...(safe ? { name } : {}) };
+    return { ok: false, kind: "rejected", status: res.status, expired, ...(safe ? { name } : {}) };
   }
-  if (obj === undefined) return { ok: false, kind: "bad", status: res.status };
+  if (obj === undefined) return { ok: false, kind: "bad", status: res.status, expired: false };
   return { ok: true, value: obj };
 }
 
 function failureOf(prefix: "login" | "write", p: Refused): Failure {
-  const code = `${prefix}_${p.kind === "bad" ? "bad_response" : p.kind}` as FailureCode;
+  const code =
+    p.kind === "redirect"
+      ? "redirect_refused"
+      : (`${prefix}_${p.kind === "bad" ? "bad_response" : p.kind}` as FailureCode);
   return {
     code,
     ...(p.status === undefined ? {} : { status: p.status }),
@@ -203,8 +219,12 @@ export async function createSession(options: SessionOptions): Promise<SessionRes
   if (options.identifier.startsWith("did:") && did !== options.identifier) {
     return failed({ code: "login_bad_response", reason: "the DID is not the identifier" });
   }
-  const session = new Session(MINT, origin, did, handle);
-  SECRETS.set(session, { access: accessJwt, all: secrets, expired: false });
+  const session = new Session(MINT, did, handle, {
+    origin,
+    access: accessJwt,
+    all: secrets,
+    expired: false,
+  });
   return { ok: true, session };
 }
 
@@ -264,7 +284,7 @@ export class Publisher {
       } catch {
         json = "\0unencodable";
       }
-      known.set(rkey, this.session.echoes(json) ? "\0echo" : json);
+      known.set(rkey, json);
     }
     this.#known = known;
     for (const rkey of known.keys()) this.#owned.add(rkey);
@@ -322,7 +342,7 @@ export class Publisher {
       const method = op === "put" ? "putRecord" : "deleteRecord";
       const r = await post(fetch, `${base}${method}`, body, echoes, this.session.authorization());
       if (!r.ok) {
-        const expired = r.status === 401 || (r.name !== undefined && EXPIRED_NAMES.has(r.name));
+        const expired = r.expired;
         if (expired) expire(this.session);
         const f = failureOf("write", r);
         failures.push({ ...f, ...(expired ? { code: "session_expired" } : {}), op, rkey });
@@ -343,7 +363,11 @@ export class Publisher {
     return { put, deleted, failed: failures, pending: [] };
   }
 
-  async reconcile(fetch: HttpLike, next: ReadonlyMap<string, string>): Promise<ReconcileResult> {
+  async reconcile(
+    fetch: HttpLike,
+    next: ReadonlyMap<string, string>,
+    keep: ReadonlySet<string> = new Set(),
+  ): Promise<ReconcileResult> {
     if (this.session.expired) {
       return { writes: EMPTY, ...NOTHING, refused: { code: "session_expired" } };
     }
@@ -354,7 +378,11 @@ export class Publisher {
       adopted = a;
     }
     const known = this.#known as Map<string, string>;
-    const writes = writesNeeded(known, next);
+    const all = writesNeeded(known, next);
+    const writes = {
+      put: all.put.filter((w) => !keep.has(w.rkey)),
+      delete: all.delete.filter((k) => !keep.has(k)),
+    };
     const extra = adopted === undefined ? {} : { adopted };
     if (writes.put.length === 0 && writes.delete.length === 0) {
       return { writes, ...NOTHING, ...extra };

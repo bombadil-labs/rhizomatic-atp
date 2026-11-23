@@ -53,7 +53,6 @@ interface Raw {
 export class LocalPds {
   private state: CycleState | undefined;
   private faults: Fault[] = [];
-  private readonly sessions: Session[] = [];
   private constructor(
     private readonly net: TestNetworkNoAppView,
     private readonly dir: string,
@@ -100,10 +99,6 @@ export class LocalPds {
     });
   }
 
-  private echoes(text: string): boolean {
-    return this.sessions.some((s) => s.echoes(text));
-  }
-
   private async raw(nsid: string, params: object, auth?: Session): Promise<Raw> {
     const post = auth !== undefined || nsid.startsWith("com.atproto.server.");
     const url = new URL(`/xrpc/${nsid}`, auth?.origin ?? this.url);
@@ -114,7 +109,7 @@ export class LocalPds {
     const res = await fetch(url, {
       method: post ? "POST" : "GET",
       headers,
-      redirect: "error",
+      redirect: "manual",
       ...(post ? { body: JSON.stringify(params) } : {}),
     });
     const text = await res.text();
@@ -126,7 +121,7 @@ export class LocalPds {
       body = {};
     }
     const name = body.error;
-    const safe = typeof name === "string" && ERROR_NAME.test(name) && !this.echoes(name);
+    const safe = typeof name === "string" && ERROR_NAME.test(name);
     return { status: res.status, ...(safe ? { error: name } : {}), body };
   }
 
@@ -148,7 +143,6 @@ export class LocalPds {
       password,
     });
     if (!s.ok) throw new Error(s.message);
-    this.sessions.push(s.session);
     return { handle, did: s.session.did, session: s.session };
   }
 
@@ -239,7 +233,7 @@ export class LocalPds {
     } catch {
       name = undefined;
     }
-    return typeof name === "string" && ERROR_NAME.test(name) && !this.echoes(name)
+    return typeof name === "string" && ERROR_NAME.test(name)
       ? { status: res.status, error: name }
       : { status: res.status };
   }
@@ -258,7 +252,6 @@ export class LocalPds {
     if (typeof uri !== "string" || !parseAtUri(uri).ok || !cid.ok || json === undefined) {
       return { status: r.status, error: "UnreadableRecord" };
     }
-    if (this.echoes(json)) return { status: r.status, error: "CredentialEcho" };
     return { status: r.status, uri, cid: cid.value, json };
   }
 

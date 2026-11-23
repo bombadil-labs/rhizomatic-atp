@@ -665,7 +665,7 @@ describe("what the almanac will not publish", () => {
   });
 
   it("a subject whose only claim is deleted has no view record and leaves the index", () => {
-    const lone = claim(FERN, "3llone", cidFor(40), {
+    const lone = claim(FERN, "3llone", cidFor(26), {
       subject: "topic:lonely",
       key: "k",
       value: "only",
@@ -682,7 +682,7 @@ describe("what the almanac will not publish", () => {
 
   it("a claim about a DID that has no live claim of its own is withheld and only counted", () => {
     const quiet = "did:plc:fixturequietsubject";
-    const about = claim(FERN, "3labout", cidFor(41), {
+    const about = claim(FERN, "3labout", cidFor(27), {
       subject: quiet,
       key: "model",
       value: "secret-model",
@@ -691,7 +691,7 @@ describe("what the almanac will not publish", () => {
     const reader = read([...FIRST_SNAPSHOT, about]);
     const records = viewRecords(almanac(reader, { now: NOW }), {
       staleRepos: [],
-      withheld: withheldCount(reader),
+      withheld: withheldCount(reader, NOW),
     });
     const out = [...records.values()].join("\n");
     expect(out).not.toContain("secret-model");
@@ -703,13 +703,13 @@ describe("what the almanac will not publish", () => {
 
   it("withheld claims appear when the subject writes a claim and are withheld again when it deletes it", () => {
     const quiet = "did:plc:fixturequietsubject";
-    const about = claim(FERN, "3labout", cidFor(41), {
+    const about = claim(FERN, "3labout", cidFor(27), {
       subject: quiet,
       key: "model",
       value: "secret-model",
       createdAt: 9_000,
     });
-    const own = claim(quiet, "3lown", cidFor(42), {
+    const own = claim(quiet, "3lown", cidFor(28), {
       subject: "topic:anything",
       key: "hello",
       value: "hi",
@@ -717,10 +717,10 @@ describe("what the almanac will not publish", () => {
     });
     const reader = read([...FIRST_SNAPSHOT, about, own]);
     expect(keyOf(reader, quiet, "model").latest?.value).toBe("secret-model");
-    expect(withheldCount(reader)).toBe(0);
+    expect(withheldCount(reader, NOW)).toBe(0);
     reader.observe([...FIRST_SNAPSHOT, about], { complete: true });
     expect(json(reader)).not.toContain("secret-model");
-    expect(withheldCount(reader)).toBe(1);
+    expect(withheldCount(reader, NOW)).toBe(1);
   });
 
   it("the index carries staleRepos and withheld when they are given", () => {
@@ -731,5 +731,99 @@ describe("what the almanac will not publish", () => {
     const index = JSON.parse(records.get("index") ?? "{}");
     expect(index.staleRepos).toEqual([FERN]);
     expect(index.withheld).toBe(0);
+  });
+});
+
+describe("review round 2: deleted versions and opt-in", () => {
+  const all = (reader: AtReader, now = NOW) =>
+    [
+      ...viewRecords(almanac(reader, { now }), {
+        staleRepos: [],
+        withheld: withheldCount(reader, now),
+      }).values(),
+    ].join("\n");
+
+  it("a version observed gone never returns to a view, even when its URI is recreated; a bystander stays", () => {
+    const first = claim(FERN, "3lreborn", cidFor(29), {
+      subject: "topic:reborn",
+      key: "k",
+      value: "deleted-value",
+      createdAt: 9_000,
+    });
+    const recreated = claim(FERN, "3lreborn", cidFor(31), {
+      subject: "topic:reborn",
+      key: "k",
+      value: "new-value",
+      createdAt: 9_500,
+    });
+    const reader = read([...FIRST_SNAPSHOT, first], FIRST_SNAPSHOT, [...FIRST_SNAPSHOT, recreated]);
+    expect(reader.statusOf(first)).toBe("gone");
+    expect(reader.counts(idOf(first))).toBe(false);
+    expect(reader.statusOf(recreated)).toBe("live");
+    const out = all(reader);
+    expect(out).not.toContain("deleted-value");
+    expect(out).not.toContain(cidFor(29));
+    expect(out).not.toContain(idOf(first));
+    expect(out).toContain("new-value");
+    expect(out).toContain(BLOB_SMALL.uri);
+  });
+
+  it("the same version that reappears after it was observed gone stays unpublished", () => {
+    const first = claim(FERN, "3lback", cidFor(29), {
+      subject: "topic:back",
+      key: "k",
+      value: "came-back",
+      createdAt: 9_000,
+    });
+    const reader = read([...FIRST_SNAPSHOT, first], FIRST_SNAPSHOT, [...FIRST_SNAPSHOT, first]);
+    expect(all(reader)).not.toContain("came-back");
+    expect(all(reader)).toContain(BLOB_SMALL.uri);
+  });
+
+  const quiet = "did:plc:fixturequietsubject";
+  const about = claim(FERN, "3labout", cidFor(27), {
+    subject: quiet,
+    key: "model",
+    value: "secret-model",
+    createdAt: 9_000,
+  });
+
+  it("a sole claim dated after now does not opt its author in", () => {
+    const future = claim(quiet, "3lfuture", cidFor(28), {
+      subject: "topic:later",
+      key: "k",
+      value: "v",
+      createdAt: NOW + 1_000,
+    });
+    const reader = read([...FIRST_SNAPSHOT, about, future]);
+    expect(all(reader)).not.toContain("secret-model");
+    expect(withheldCount(reader, NOW)).toBe(1);
+    expect(all(reader, NOW + 2_000)).toContain("secret-model");
+  });
+
+  it("a negated sole claim still opts its author in, whoever negated it", () => {
+    const own = claim(quiet, "3lown", cidFor(28), {
+      subject: "topic:anything",
+      key: "hello",
+      value: "hi",
+      createdAt: 9_100,
+    });
+    for (const negator of [FERN, quiet]) {
+      const strike = claim(
+        negator,
+        "3lstrike",
+        cidFor(30),
+        {
+          subject: "topic:anything",
+          key: "hello",
+          value: "no",
+          createdAt: 9_200,
+        },
+        { negates: { uri: own.uri, cid: own.cid } },
+      );
+      const reader = read([...FIRST_SNAPSHOT, about, own, strike]);
+      expect(all(reader), negator).toContain("secret-model");
+      expect(withheldCount(reader, NOW)).toBe(0);
+    }
   });
 });

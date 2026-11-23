@@ -56,6 +56,7 @@ const didOf = (uri: string): string => {
 export class AtReader {
   private readonly admitted = new Map<string, { claim: MappedClaim; raw: string }>();
   private readonly seen = new Map<string, Seen>();
+  private readonly goneVersions = new Set<string>();
   private derived = { set: new DeltaSet(), recordOf: new Map<string, MappedClaim>() };
   private dangling: readonly Dangling[] = [];
 
@@ -103,7 +104,12 @@ export class AtReader {
       const did = didOf(uri);
       const was = this.seen.get(uri);
       if (stale.has(did) && was !== undefined) this.seen.set(uri, { cid: was.cid, stale: true });
-      else if (options.complete || fresh.has(did)) this.seen.delete(uri);
+      else if (options.complete || fresh.has(did)) {
+        this.seen.delete(uri);
+        for (const { claim } of this.admitted.values()) {
+          if (claim.uri === uri) this.goneVersions.add(refKey(claim));
+        }
+      }
     }
     for (const [uri, status] of listed) this.seen.set(uri, status);
     this.derive();
@@ -170,7 +176,7 @@ export class AtReader {
 
   statusOf(claim: { uri: string; cid: string }): SourceStatus {
     const now = this.seen.get(claim.uri);
-    if (now === undefined) return "gone";
+    if (now === undefined || this.goneVersions.has(refKey(claim))) return "gone";
     if (now.cid === null) return "ambiguous";
     if (now.cid !== claim.cid) return "replaced";
     return now.stale ? "stale" : "live";

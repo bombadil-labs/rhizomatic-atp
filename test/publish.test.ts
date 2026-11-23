@@ -137,7 +137,7 @@ describe("origins", () => {
 });
 
 describe("redirects", () => {
-  it("every credential-bearing request asks fetch to refuse redirects", async () => {
+  it("every credential-bearing request asks fetch not to follow redirects", async () => {
     const { fetch, sent } = fake(login, listing(VIEW_NSID, []), putOk, deleteOk);
     const s = await session(fetch);
     const p = new Publisher(s, VIEW_NSID);
@@ -145,7 +145,7 @@ describe("redirects", () => {
     await p.publish(fetch, { put: [{ rkey: "a", json: view(1) }], delete: [] });
     const credentialed = sent.filter((x) => x.method === "POST");
     expect(credentialed.length).toBe(2);
-    for (const x of credentialed) expect(x.redirect).toBe("error");
+    for (const x of credentialed) expect(x.redirect).toBe("manual");
   });
 
   it("a real 307 from a loopback server is a reported login failure and the password is not resent", async () => {
@@ -173,7 +173,7 @@ describe("redirects", () => {
         password: PASSWORD,
       });
       expect(s.ok).toBe(false);
-      expect(!s.ok && s.failure.code).toBe("login_redirect");
+      expect(!s.ok && s.failure.code).toBe("redirect_refused");
       expect(hits).toBe(1);
       expect(target).toBe(0);
     } finally {
@@ -194,7 +194,29 @@ describe("redirects", () => {
       delete: [],
     });
     expect(r.put).toEqual([]);
-    expect(r.failed).toEqual([{ code: "write_redirect", status: 308, op: "put", rkey: "a" }]);
+    expect(r.failed).toEqual([{ code: "redirect_refused", status: 308, op: "put", rkey: "a" }]);
+  });
+
+  it("an opaqueredirect response is redirect_refused, whatever the fetch implementation throws or omits", async () => {
+    const opaque = () => {
+      const res = new Response(null, { status: 200 });
+      Object.defineProperty(res, "type", { value: "opaqueredirect" });
+      Object.defineProperty(res, "status", { value: 0 });
+      return res;
+    };
+    const s = await createSession({
+      fetch: async () => opaque(),
+      pdsUrl: PDS,
+      identifier: HANDLE,
+      password: PASSWORD,
+    });
+    expect(!s.ok && s.failure).toEqual({ code: "redirect_refused" });
+    const live = await session();
+    const r = await new Publisher(live, VIEW_NSID).publish(async () => opaque(), {
+      put: [{ rkey: "a", json: view(1) }],
+      delete: [],
+    });
+    expect(r.failed).toEqual([{ code: "redirect_refused", op: "put", rkey: "a" }]);
   });
 });
 
@@ -206,6 +228,24 @@ describe("login", () => {
     expect(sent[0]?.body).toEqual({ identifier: HANDLE, password: PASSWORD });
     expect([s.did, s.handle]).toEqual([DID, HANDLE]);
     expect(s.authorization()).toBe(`Bearer ${ACCESS}`);
+  });
+
+  it("a plain-JS assignment cannot move a session to another origin; writes still go to the first", async () => {
+    const s = await session();
+    const loose = s as unknown as Record<string, unknown>;
+    expect(() => {
+      loose.origin = "https://evil.example";
+    }).toThrow(TypeError);
+    expect(() => Object.defineProperty(s, "origin", { value: "https://evil.example" })).toThrow(
+      TypeError,
+    );
+    expect(() => {
+      loose.did = "did:plc:someoneelse";
+    }).toThrow(TypeError);
+    expect(s.origin).toBe(PDS);
+    const { fetch, sent } = fake(listing(VIEW_NSID, []), putOk);
+    await new Publisher(s, VIEW_NSID).reconcile(fetch, new Map([["a", view(1)]]));
+    expect(sent.map((x) => x.url.origin)).toEqual([PDS, PDS]);
   });
 
   it("a session prints and serializes without any secret", async () => {
@@ -446,6 +486,27 @@ describe("the publisher", () => {
     expect((await p.reconcile(fetch, new Map())).refused?.code).toBe("session_expired");
   });
 
+  it.each(["Token", "ExpiredToken"])(
+    "ExpiredToken marks the session expired even when the password is %s and the name is dropped",
+    async (password) => {
+      const fetch = fake(login, listing(VIEW_NSID, []), (x) =>
+        is(x, "com.atproto.repo.putRecord") ? json(400, { error: "ExpiredToken" }) : undefined,
+      ).fetch;
+      const logged = await createSession({ fetch, pdsUrl: PDS, identifier: HANDLE, password });
+      if (!logged.ok) throw new Error(logged.message);
+      const r = await new Publisher(logged.session, VIEW_NSID).publish(fetch, {
+        put: [
+          { rkey: "a", json: view(1) },
+          { rkey: "b", json: view(2) },
+        ],
+        delete: [],
+      });
+      expect(r.failed).toEqual([{ code: "session_expired", status: 400, op: "put", rkey: "a" }]);
+      expect(r.pending).toEqual(["b"]);
+      expect(logged.session.expired).toBe(true);
+    },
+  );
+
   it("a 401 also marks the session expired", async () => {
     const s = await session();
     const { fetch } = fake((x) =>
@@ -475,13 +536,13 @@ describe("the publisher", () => {
   });
 });
 
-describe("a hostile PDS that echoes every secret it can", () => {
+describe("a hostile PDS that plays secrets back in errors, headers and response fields", () => {
   const spies: ReturnType<typeof vi.spyOn>[] = [];
   afterEach(() => {
     for (const s of spies) s.mockRestore();
   });
 
-  it("no secret reaches an error, a result, the session, the state, a log line or a view record", async () => {
+  it("no secret reaches a thrown error, a log line, a cycle result, the state, or the Session; record content it supplies is out of scope", async () => {
     const printed: string[] = [];
     for (const m of ["log", "info", "warn", "error", "debug"] as const) {
       spies.push(
@@ -509,84 +570,59 @@ describe("a hostile PDS that echoes every secret it can", () => {
       if (s.headers.authorization !== undefined) seenAuth = s.headers.authorization;
       if (typeof s.body.password === "string") password = s.body.password;
       if (is(s, "com.atproto.server.createSession")) {
-        return json(
-          200,
-          { did: DID, handle: HANDLE, accessJwt: ACCESS, refreshJwt: REFRESH, note: echo() },
-          headers(),
-        );
+        const body = {
+          did: DID,
+          handle: HANDLE,
+          accessJwt: ACCESS,
+          refreshJwt: REFRESH,
+          note: echo(),
+        };
+        return json(200, body, headers());
       }
       if (is(s, "com.atproto.sync.listRepos")) {
-        return json(
-          200,
-          {
-            repos: [
-              { did: author, rev: "3aaaaaaaaaaaa", active: true },
-              { did: DID, rev: "3aaaaaaaaaaab" },
-              { did: `did:plc:${ACCESS}`, rev: "x" },
-            ],
-            note: echo(),
-          },
-          headers(),
-        );
+        const repos = [
+          { did: author, rev: "3aaaaaaaaaaaa", active: true },
+          { did: DID, rev: "3aaaaaaaaaaab" },
+        ];
+        return json(200, { repos, note: echo() }, headers());
       }
       if (
         is(s, "com.atproto.repo.listRecords") &&
         s.url.searchParams.get("collection") === CLAIM_NSID
       ) {
         const repo = s.url.searchParams.get("repo") ?? "";
-        const claim = (rkey: string, value: string) => ({
-          uri: `at://${repo}/${CLAIM_NSID}/${rkey}`,
-          cid: "bafyreifakecid" + rkey,
-          value: {
-            $type: CLAIM_NSID,
-            subject: "topic:echo",
-            key: "k",
-            value,
-            createdAt: "2026-01-01T00:00:00Z",
-          },
-        });
-        return json(200, {
-          records:
-            repo === author
-              ? [
-                  claim("clean", "plain value"),
-                  claim("token", echo()),
-                  claim("refresh", REFRESH),
-                  claim("pw", password),
-                ]
-              : [],
-        });
+        const records =
+          repo === author
+            ? [
+                {
+                  uri: `at://${repo}/${CLAIM_NSID}/clean`,
+                  cid: "bafyreifakecidclean",
+                  value: {
+                    $type: CLAIM_NSID,
+                    subject: "topic:echo",
+                    key: "k",
+                    value: "plain value",
+                    createdAt: "2026-01-01T00:00:00Z",
+                  },
+                },
+              ]
+            : [];
+        return json(200, { records, note: echo() }, headers());
       }
-      if (is(s, "com.atproto.repo.listRecords")) {
-        return json(200, {
-          records: [
-            {
-              uri: `at://${DID}/${VIEW_NSID}/s.topic:echo`,
-              cid: "bafyreifakecid",
-              value: { $type: VIEW_NSID, echo: echo() },
-            },
-          ],
-        });
-      }
+      if (is(s, "com.atproto.repo.listRecords"))
+        return json(200, { records: [], note: echo() }, headers());
       if (is(s, "com.atproto.repo.putRecord")) {
         if (failPut) {
           failPut = false;
           return json(500, { error: password, message: echo() }, headers());
         }
-        return json(
-          200,
-          {
-            uri: `at://${DID}/${VIEW_NSID}/${String(s.body.rkey)}`,
-            cid: "bafyreifakecid",
-            echo: echo(),
-          },
-          headers(),
-        );
+        const uri = `at://${DID}/${VIEW_NSID}/${String(s.body.rkey)}`;
+        return json(200, { uri, cid: "bafyreifakecid", echo: echo() }, headers());
       }
       if (is(s, "com.atproto.repo.deleteRecord")) return json(200, { echo: echo() }, headers());
       return json(400, { error: "Unknown", message: echo() }, headers());
     };
-    const { fetch, sent } = fake(hostile);
+    const { fetch } = fake(hostile);
     const logged = await createSession({
       fetch,
       pdsUrl: PDS,
@@ -600,10 +636,11 @@ describe("a hostile PDS that echoes every secret it can", () => {
     const thrown: unknown[] = [];
     for (let i = 0; i < 3; i++) {
       try {
+        const now = Date.parse("2026-06-01T00:00:00Z");
         const r = await runCycle({
           fetch,
           session: s,
-          now: Date.parse("2026-06-01T00:00:00Z"),
+          now,
           ...(state === undefined ? {} : { state }),
         });
         results.push(r);
@@ -616,10 +653,6 @@ describe("a hostile PDS that echoes every secret it can", () => {
     expect(results[0]?.publish?.failed.length).toBe(1);
     expect(results[1]?.publish?.failed).toEqual([]);
     expect(results[1]?.publish?.put.length).toBeGreaterThan(0);
-    const published = sent
-      .filter((x) => is(x, "com.atproto.repo.putRecord"))
-      .map((x) => JSON.stringify(x.body));
-    expect(published.some((p) => p.includes("plain value"))).toBe(true);
     const scanned = [
       inspect(logged, { depth: null, showHidden: true }),
       JSON.stringify(logged),
@@ -627,7 +660,6 @@ describe("a hostile PDS that echoes every secret it can", () => {
       inspect(state, { depth: null, showHidden: true }),
       JSON.stringify(state?.poll),
       ...results.flatMap((r) => r.errors),
-      ...published,
       ...printed,
       ...thrown.map(String),
     ];
@@ -637,6 +669,5 @@ describe("a hostile PDS that echoes every secret it can", () => {
         expect(at, text.slice(Math.max(0, at - 300), at + 40)).toBe(-1);
       }
     }
-    expect(results[0]?.echoes).toBe(3);
   });
 });

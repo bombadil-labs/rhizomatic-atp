@@ -16,7 +16,9 @@ import {
   type View,
 } from "@bombadil/rhizomatic";
 import {
+  MAX_RECORD_BYTES,
   ROLES,
+  RecordTooLarge,
   VIEW_NSID,
   deltaSource,
   encodeRecord,
@@ -234,9 +236,17 @@ function keyView(read: Read, key: string, spellings: readonly string[]): KeyView
   };
 }
 
-function publishable(reader: AtReader): { visible: (d: Delta) => boolean; withheld: number } {
+function publishable(
+  reader: AtReader,
+  now: number,
+): { visible: (d: Delta) => boolean; withheld: number } {
   const optedIn = new Set<string>();
-  for (const d of reader.set) if (reader.isLive(d.id)) optedIn.add(d.claims.author);
+  for (const d of reader.set) {
+    const record = reader.recordOf(d.id);
+    if (reader.isLive(d.id) && record !== undefined && record.at <= now) {
+      optedIn.add(d.claims.author);
+    }
+  }
   const shown = (record: ReturnType<AtReader["recordOf"]>): boolean => {
     if (record === undefined || reader.statusOf(record) === "gone") return false;
     const subject = record.record.subject;
@@ -252,8 +262,8 @@ function publishable(reader: AtReader): { visible: (d: Delta) => boolean; withhe
   return { visible: (d) => shown(reader.recordOf(d.id)), withheld: withheld.size };
 }
 
-export function withheldCount(reader: AtReader): number {
-  return publishable(reader).withheld;
+export function withheldCount(reader: AtReader, now: number): number {
+  return publishable(reader, now).withheld;
 }
 
 export function almanac(reader: AtReader, options: AlmanacOptions): SubjectView[] {
@@ -261,7 +271,7 @@ export function almanac(reader: AtReader, options: AlmanacOptions): SubjectView[
   const json = { match: { field: "author", cmp: "inSet", const: [...trusted].sort(cmp) } };
   const trust = trusted.length === 0 ? undefined : { json, pred: parsePred(json) };
   const isClaim = (d: Delta) => subjectOf(d) !== undefined && negatedId(d) === undefined;
-  const { visible } = publishable(reader);
+  const { visible } = publishable(reader, options.now);
   const live = reader.set.filtered((d) => reader.counts(d.id) && visible(d));
   const current = trust === undefined ? live : live.union(DeltaSet.from(aliasDeltas(live)));
   const validNow = evalTerm(parseTerm("input"), current, options.now);
@@ -323,29 +333,128 @@ export interface IndexFacts {
   readonly withheld: number;
 }
 
+export interface ViewReport {
+  readonly records: Map<string, string>;
+  readonly truncated: readonly { readonly rkey: string; readonly count: number }[];
+  readonly tooLarge: readonly string[];
+  readonly skipped: readonly string[];
+}
+
+type Json = { [k: string]: AtValue };
+
+function largest(n: number, fits: (k: number) => boolean): number {
+  let lo = 0;
+  let hi = n;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (fits(mid)) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+function tryEncode(record: Json, maxBytes: number): string | undefined {
+  try {
+    return encodeRecord(record, maxBytes);
+  } catch (e) {
+    if (e instanceof RecordTooLarge) return undefined;
+    throw e;
+  }
+}
+
+function subjectRecord(
+  view: SubjectView,
+  maxBytes: number,
+): { json: string; truncated: number; tooLarge: boolean } {
+  const keys = [...view.keys].sort((a, b) => cmp(a.key, b.key));
+  const base = { $type: VIEW_NSID, kind: "subject", ...view };
+  const lines = keys.flatMap((k) => k.claims);
+  const newest = [...lines].sort(
+    (a, b) => cmp(b.createdAt, a.createdAt) || cmp(b.uri, a.uri) || cmp(b.cid, a.cid),
+  );
+  const build = (n: number): Json => {
+    const keep = new Set(newest.slice(0, n));
+    const record = {
+      ...base,
+      keys: keys.map((k) => ({ ...k, claims: k.claims.filter((c) => keep.has(c)) })),
+    };
+    return (n < lines.length
+      ? { ...record, historyTruncated: lines.length - n }
+      : record) as unknown as Json;
+  };
+  const full = tryEncode(build(lines.length), maxBytes);
+  if (full !== undefined) return { json: full, truncated: 0, tooLarge: false };
+  const n = largest(lines.length - 1, (k) => tryEncode(build(k), maxBytes) !== undefined);
+  const json = tryEncode(build(n), maxBytes);
+  if (json !== undefined) return { json, truncated: lines.length - n, tooLarge: false };
+  const minimal = { $type: VIEW_NSID, kind: "subject", subject: view.subject, tooLarge: true };
+  return { json: encodeRecord(minimal), truncated: lines.length, tooLarge: true };
+}
+
+function indexRecord(
+  index: readonly { subject: string; rkey: string }[],
+  facts: IndexFacts | undefined,
+  maxBytes: number,
+): string {
+  const stale = facts === undefined ? [] : [...facts.staleRepos].sort(cmp);
+  const build = (n: number, s: number): Json => ({
+    $type: VIEW_NSID,
+    kind: "index",
+    subjects: index.slice(0, n),
+    ...(n < index.length ? { subjectsTruncated: index.length - n } : {}),
+    ...(facts === undefined
+      ? {}
+      : {
+          staleRepos: stale.slice(0, s),
+          ...(s < stale.length ? { staleReposTruncated: stale.length - s } : {}),
+          withheld: facts.withheld,
+        }),
+  });
+  const fits = (n: number, s: number) => tryEncode(build(n, s), maxBytes) !== undefined;
+  if (fits(index.length, stale.length)) return encodeRecord(build(index.length, stale.length));
+  const s = fits(0, stale.length) ? stale.length : largest(stale.length, (k) => fits(0, k));
+  const n = largest(index.length, (k) => fits(k, s));
+  return encodeRecord(build(n, s));
+}
+
+export function buildViewRecords(
+  views: readonly SubjectView[],
+  facts?: IndexFacts,
+  maxBytes = MAX_RECORD_BYTES,
+): ViewReport {
+  const out = new Map<string, string>();
+  const index: { subject: string; rkey: string }[] = [];
+  const truncated: { rkey: string; count: number }[] = [];
+  const tooLarge: string[] = [];
+  const skipped: string[] = [];
+  for (const view of [...views].sort((a, b) => cmp(a.subject, b.subject))) {
+    const rkey = rkeyFor(view.subject);
+    if (rkey.length > 512 || out.has(rkey) || rkey === INDEX_RKEY) {
+      skipped.push(rkey.slice(0, 512));
+      continue;
+    }
+    index.push({ subject: view.subject, rkey });
+    try {
+      const r = subjectRecord(view, maxBytes);
+      out.set(rkey, r.json);
+      if (r.tooLarge) tooLarge.push(rkey);
+      else if (r.truncated > 0) truncated.push({ rkey, count: r.truncated });
+    } catch {
+      skipped.push(rkey);
+    }
+  }
+  out.set(INDEX_RKEY, indexRecord(index, facts, maxBytes));
+  return {
+    records: new Map([...out].sort(([a], [b]) => cmp(a, b))),
+    truncated,
+    tooLarge,
+    skipped,
+  };
+}
+
 export function viewRecords(
   views: readonly SubjectView[],
   facts?: IndexFacts,
 ): Map<string, string> {
-  const out = new Map<string, string>();
-  const index: { subject: string; rkey: string }[] = [];
-  for (const view of [...views].sort((a, b) => cmp(a.subject, b.subject))) {
-    const rkey = rkeyFor(view.subject);
-    if (rkey.length > 512) throw new Error(`the rkey for ${view.subject} is longer than 512`);
-    if (out.has(rkey) || rkey === INDEX_RKEY) throw new Error(`rkey collision on ${rkey}`);
-    index.push({ subject: view.subject, rkey });
-    const record = {
-      $type: VIEW_NSID,
-      kind: "subject",
-      ...view,
-      keys: [...view.keys].sort((a, b) => cmp(a.key, b.key)),
-    };
-    out.set(rkey, encodeRecord(record as unknown as { [k: string]: AtValue }));
-  }
-  const extra =
-    facts === undefined
-      ? {}
-      : { staleRepos: [...facts.staleRepos].sort(cmp), withheld: facts.withheld };
-  out.set(INDEX_RKEY, encodeRecord({ $type: VIEW_NSID, kind: "index", subjects: index, ...extra }));
-  return new Map([...out].sort(([a], [b]) => cmp(a, b)));
+  return buildViewRecords(views, facts).records;
 }

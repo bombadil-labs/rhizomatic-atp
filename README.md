@@ -126,6 +126,13 @@ A property test checks this with random records.
 - It reports HTTP errors, non-JSON pages, malformed pages and records outside their repository.
 - A failed repository read gives no partial snapshot.
 
+### Credentials
+
+- Trusted with the credential: the PDS the session logs in to. It already holds it.
+- Not trusted: any other origin, any redirect, and record content written by other accounts.
+- Our code never puts a credential into a log, an error, a state file or a published record.
+- Out of scope: a PDS that plays our own secret back to us in record content or record keys.
+
 ### Writing
 
 `createSession({fetch, pdsUrl, identifier, password})` logs in with
@@ -133,12 +140,14 @@ A property test checks this with random records.
 
 - The origin must be `https:`. Plain `http:` is allowed only on `localhost`, `127.0.0.1` and
   `[::1]`. A URL with a user name or password is refused.
-- The `Session` is bound to that origin. Every write goes to `session.origin`.
-- Every request that carries a credential uses `redirect: "error"`. A redirect is a failure.
+- The `Session` is bound to that origin. The origin is kept in private storage and the object is
+  frozen, so an assignment at run time cannot move it. Every write goes to `session.origin`.
+- Every request that carries a credential uses `redirect: "manual"`. A 3xx status or an
+  `opaqueredirect` response is the failure `redirect_refused`. No redirect is followed.
 - The response must give a valid DID, a valid handle and two non-empty tokens.
 - A response whose DID or handle holds the password or a token is refused as `login_echo`.
-- The tokens and the password are kept outside the object, in a module `WeakMap`. They are kept
-  only to refuse echoes. `JSON.stringify`, `String` and `util.inspect` do not show them.
+- The tokens and the password are kept outside the object, in a module `WeakMap`.
+  `JSON.stringify`, `String` and `util.inspect` do not show them.
 - A failure is a fixed code, the HTTP status, and the server's `error` name. The name is kept
   only when it matches `^[A-Za-z]{1,64}$` and is not a secret. A server message is never kept.
 
@@ -147,13 +156,16 @@ A property test checks this with random records.
 - `adopt()` lists that collection. It accepts a listed record only when its URI is exactly
   `at://<session DID>/<collection>/<valid rkey>`. It counts the others as ignored.
 - It deletes only rkeys that it adopted or wrote itself.
+- The almanac owns its view collection wholly. A record there that the current run does not
+  produce is stale, and the almanac deletes it.
 - It refuses a whole batch, and sends nothing, when a record's `$type` is not its collection,
   an rkey is not valid or appears twice, or a delete names an rkey it does not own.
 - `reconcile(fetch, next)` adopts when it must, applies `writesNeeded`, and publishes. It sends
   one `putRecord` per put and one `deleteRecord` per delete.
 - It keeps what the repository holds in memory only. After any failed write it forgets it. The
   next `reconcile` lists the repository again, so a failed write is sent again.
-- A 401, `ExpiredToken` or `InvalidToken` marks the session expired. The rest of the batch is
+- A 401, `ExpiredToken` or `InvalidToken` marks the session expired. This is decided before the
+  error name is checked for display. The rest of the batch is
   `pending`, and later batches are refused. There is no refresh: a long-running process must log
   in again.
 
@@ -190,10 +202,12 @@ each part.
 
 - A claim whose record its author deleted (`gone`). It leaves the answers and the claims list.
   The reader still keeps it. A `replaced` version stays in the claims list.
+- A version once seen as deleted stays unpublished for good, also when its URI is used again.
 - A subject whose only claims are deleted has no view record. It leaves the index.
 - A claim about an account, when the account has not opted in. A claim whose `subject` is a DID
   other than its author is published only while that DID has at least one live, valid claim
-  record of its own.
+  record of its own, dated at or before `now`. A negation of that record does not revoke the
+  opt-in: no other account can opt someone in or out.
 - Such a claim is withheld from the answers and the claims list. Its negations do not count. The
   index counts withheld claims in `withheld`, as a number only.
 - When the account writes a claim, the withheld claims appear. When it deletes all its claims,
@@ -224,6 +238,16 @@ subject is `s.` and the subject, with each byte outside `A-Za-z0-9._:-` written 
 subjects get distinct rkeys. The same snapshots give the same JSON bytes, however the reads were
 split or ordered.
 
+Each record stays within 100,000 encoded bytes, and the bound is deterministic:
+
+- A subject record keeps its answers whole. It keeps the newest claims that fit and adds
+  `historyTruncated` with the count it left out.
+- When the answers alone do not fit, the subject gets a minimal record with `tooLarge: true`.
+  The cycle reports `view_too_large` with the rkey.
+- The index keeps the subjects in sorted order that fit and adds `subjectsTruncated`.
+- When one subject fails to encode for another reason, the cycle reports `view_skipped` and
+  leaves that rkey as it is. All other writes and deletes go ahead.
+
 ### The cycle
 
 `runCycle({fetch, session, now, state})` in `apps/almanac/cycle.ts` does one round: poll,
@@ -236,8 +260,7 @@ session's own repository, in the collection `VIEW_NSID`. It polls `session.origi
   negations stay in force, and the index names it in `staleRepos`.
 - It keeps no "last published" map on disk. Only the poll state may be saved. At start, and after
   any failed write, it reads the view collection again.
-- It drops any polled record, DID or error message that holds a session secret, and counts the
-  dropped records in `echoes`.
+- Its errors are fixed codes, such as `poll_listRecords_failed <did>`. They hold no server text.
 - It reports a rejected record once per URI and CID per process. `state.rejections` counts the
   rest.
 - It returns the publish result, request counts by method, the repositories read, errors and
