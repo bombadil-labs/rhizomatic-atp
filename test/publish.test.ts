@@ -984,8 +984,8 @@ describe("session refresh, keyed on a generation", () => {
       "refresh_bad_response",
     ],
     [
-      "a token inside the public handle",
-      { did: DID, handle: HANDLE, accessJwt: "almanac", refreshJwt: REFRESH2 },
+      "a token inside the session's public handle",
+      { did: DID, handle: "other.test", accessJwt: "example", refreshJwt: REFRESH2 },
       "refresh_echo",
     ],
   ])("a refresh response with %s is refused like a login response", async (_, body, code) => {

@@ -269,7 +269,6 @@ function renew(session: Session, s: Secrets, fetch: HttpLike, gen: number) {
         : pair === "bad" || pair.did !== session.did
           ? { code: "refresh_bad_response" }
           : undefined;
-    if (s.gen !== gen) return failure;
     if (s.expired) return { code: "session_expired" };
     if (failure !== undefined || typeof pair === "string") {
       s.expired = true;

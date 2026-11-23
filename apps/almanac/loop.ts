@@ -188,7 +188,7 @@ export async function serveLoop(o: LoopOptions): Promise<string | undefined> {
         fatal = "login_rejected";
       }
     }
-    if (code === undefined && !o.signal.aborted) {
+    if (code === undefined) {
       try {
         result = await runCycle({
           fetch,
