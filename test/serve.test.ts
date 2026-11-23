@@ -22,6 +22,7 @@ import {
   MAX_FAILURES,
   call,
   createSession,
+  refreshSession,
   describeFailure,
   pollRepos,
   type Failure,
@@ -2000,12 +2001,12 @@ describe("round 4", () => {
       return pds.fetch(url, init);
     };
     const session = await quick(fetch);
-    const starter = call(session, fetch, "com.atproto.repo.putRecord", { repo: ME });
-    await new Promise((ok) => setTimeout(ok, 5));
+    const starter = refreshSession(session, fetch);
     const waiter = call(session, fetch, "com.atproto.repo.putRecord", { repo: ME });
-    const [a, b] = await Promise.all([starter, waiter]);
-    expect([a.ok, b.ok]).toEqual([false, false]);
+    expect(await starter).toEqual({ code: "refresh_timeout" });
+    const b = await waiter;
     expect(!b.ok && b.failure.code).toBe("session_expired");
+    expect(pds.count("putRecord")).toBe(0);
   });
 
   it("refuses an empty collection up front", async () => {

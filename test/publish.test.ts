@@ -1198,3 +1198,24 @@ describe("session refresh, round 3", () => {
     }
   });
 });
+
+describe("the publisher keeps no memory of the PDS", () => {
+  it("one publisher, reconciling twice, restores a record removed between the two calls", async () => {
+    const s = await session();
+    let items: unknown[] = [];
+    const { fetch } = fake(
+      (x) => (is(x, "com.atproto.repo.listRecords") ? json(200, { records: items }) : undefined),
+      (x) => {
+        if (!is(x, "com.atproto.repo.putRecord")) return undefined;
+        items = [viewItem(String(x.body.rkey), 1)];
+        return putOk(x);
+      },
+    );
+    const p = new Publisher(s, VIEW_NSID);
+    const next = new Map([["a", JSON.stringify({ $type: VIEW_NSID, n: 1 })]]);
+    expect((await p.reconcile(fetch, next)).put).toEqual(["a"]);
+    expect((await p.reconcile(fetch, next)).put).toEqual([]);
+    items = [];
+    expect((await p.reconcile(fetch, next)).put).toEqual(["a"]);
+  });
+});
