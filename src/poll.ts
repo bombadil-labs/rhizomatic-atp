@@ -96,8 +96,10 @@ async function getPage(fetch: FetchLike, url: string, maxBytes: number): Promise
   }
 }
 
+export type ListOptions = Omit<PollOptions, "state">;
+
 async function listAll(
-  options: PollOptions,
+  options: ListOptions,
   method: string,
   params: Record<string, string>,
   items: string,
@@ -140,7 +142,7 @@ async function listAll(
 }
 
 async function readRepo(
-  options: PollOptions,
+  options: ListOptions,
   did: string,
 ): Promise<{ records: FetchedRecord[] } | { error: string }> {
   const listed = await listAll(
@@ -161,6 +163,13 @@ async function readRepo(
     records.push({ uri, cid, value });
   }
   return listed.error === undefined ? { records } : { error: listed.error };
+}
+
+export async function readCollection(
+  options: ListOptions,
+  did: string,
+): Promise<{ records: FetchedRecord[] } | { error: string }> {
+  return readRepo(options, did);
 }
 
 export function normalizePdsUrl(pdsUrl: string): string {

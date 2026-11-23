@@ -126,6 +126,25 @@ A property test checks this with random records.
 - It reports HTTP errors, non-JSON pages, malformed pages and records outside their repository.
 - A failed repository read gives no partial snapshot.
 
+### Writing
+
+`createSession({fetch, pdsUrl, identifier, password})` logs in with
+`com.atproto.server.createSession`. It returns a `Session`.
+
+- A `Session` keeps its access token in a private field. `JSON.stringify` and string output do
+  not show it.
+- No error message holds the password or the token. The bridge removes both from every message.
+- The bridge does not refresh a session. An expired token gives failed writes.
+
+`publishRecords({fetch, pdsUrl, session, repo, collection, writes})` applies a `writesNeeded`
+result. It sends one `com.atproto.repo.putRecord` per put and one `deleteRecord` per delete.
+
+- It refuses, and sends nothing, when `repo` is not the session's DID, `collection` is not an
+  NSID, an rkey is not valid, or a record's `$type` is not `collection`.
+- It reports each failed write with its rkey and reason. A failed write is not counted as done.
+- `afterPublish(published, writes, result)` gives the new published map. It records only the
+  writes that succeeded. So the next `writesNeeded` sends a failed write again.
+
 ### AT JSON
 
 `encodeRecord` writes a record as JSON with sorted keys. It refuses floats, `undefined`, array
@@ -178,10 +197,51 @@ subject is `s.` and the subject, with each byte outside `A-Za-z0-9._:-` written 
 subjects get distinct rkeys. The same snapshots give the same JSON bytes, however the reads were
 split or ordered.
 
+### The cycle
+
+`runCycle({fetch, pdsUrl, session, now, state})` in `apps/almanac/cycle.ts` does one round:
+poll, `observe`, `almanac`, `viewRecords`, `writesNeeded` and publish. It writes the view
+records to the session's own repository, in the collection `VIEW_NSID`.
+
+- The first cycle reads the view records that the repository already holds. Later cycles
+  compare against what was published with success.
+- It returns the writes, the publish result, request counts by method, the repositories read,
+  errors, and timings.
+- The almanac's own repository is not excluded from the poll. The poll reads only `CLAIM_NSID`,
+  so view records never become claims.
+- A publish changes the almanac repository's `rev`. So the next cycle reads that repository
+  once more, with one `listRecords` request.
+
+## Local rehearsal
+
+`npm run rehearse` runs the whole loop against a real PDS on this machine. The PDS and a PLC
+server come from `@atproto/dev-env`, in process, on free localhost ports. Nothing remote is
+contacted. All data goes in a temporary directory that is removed at the end.
+
+- Three agent accounts write claim records with plain `createRecord` calls. A fourth account is
+  the almanac.
+- Each cycle reads the claims, computes the views and writes them to the almanac repository.
+- The check reads the answers back with an unauthenticated `getRecord`, as an agent would.
+- It covers a disagreement, a self-claim, a correction, a deleted correction, a record replaced
+  in place, two invalid records and quiet cycles.
+- It prints request counts and times per cycle.
+
+`test/rehearsal.test.ts` runs the same scenario with assertions. It takes about 5 seconds, so
+`npm run check` includes it. `npm run test:rehearsal` runs it alone.
+
+What the rehearsal does not prove:
+
+- There is no real town and no real account. The accounts and handles are made up.
+- There is no relay, no firehose and no second PDS.
+- No signature or CID is checked.
+- The PDS rate limits are off in `@atproto/dev-env`. A real PDS has them.
+
 ## Run
 
 - `npm install`
-- `npm run check`: prettier, eslint, `tsc --noEmit` and the tests. The tests use no network.
+- `npm run check`: prettier, eslint, `tsc --noEmit` and the tests. The tests contact no remote
+  host. The rehearsal test uses a PDS on localhost.
+- `npm run rehearse`: run the local rehearsal and print what each cycle did.
 - `npm run poll -- <pds-url> [--state <file>] [alias-trusted-did ...]`: poll a PDS and print
   the view records. `--state` keeps the poll state in a JSON file between runs.
   The command exits 1 when the poll reported an error.
@@ -189,8 +249,9 @@ split or ordered.
 ## What is not built
 
 - Only one PDS. No relay, no Jetstream, no firehose, no accounts hosted elsewhere.
-- No writes to any PDS. The almanac prints view records. It does not publish them.
-- No account and no login.
+- Writes exist, and are tested only against a local PDS. No real account publishes views yet.
+- The `npm run poll` command still only prints view records. It does not log in or publish.
+- No session refresh. A long run needs a new `createSession`.
 - No signature bridging. A repository commit is not treated as a delta signature.
 - The bridge does not check that a CID matches the record bytes.
 - Without signatures, a PDS that lies in both the listing and the URI can attribute a claim to another DID.
