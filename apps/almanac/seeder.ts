@@ -88,7 +88,7 @@ export async function writeSeeds(
   const seeds = parsed.seeds;
   const listed = await listCollection({ fetch, pdsUrl: session.origin, collection }, repo);
   if (listed.error !== undefined) {
-    return { ...out, failed: { code: "adopt_failed" }, pending: seeds.map((s) => s.rkey) };
+    return { ...out, failed: { code: "list_failed" }, pending: seeds.map((s) => s.rkey) };
   }
   const held = new Map<string, { cid: string; value: Record<string, unknown> }>();
   for (const item of listed.items) {

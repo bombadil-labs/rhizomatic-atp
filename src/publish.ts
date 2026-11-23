@@ -1,5 +1,5 @@
 import { encodeRecord, writesNeeded, type AtValue, type Writes } from "./atjson.js";
-import { checkCid, isDid, isHandle, isNsid, isRkey, parseAtUri } from "./lexicon.js";
+import { checkCid, isDid, isHandle, isNsid, isRkey } from "./lexicon.js";
 import { DEADLINE_MS, listCollection, normalizePdsUrl, request } from "./poll.js";
 
 export type HttpLike = (url: string, init?: RequestInit) => Promise<Response>;
@@ -11,6 +11,7 @@ export type FailureCode =
   | "login_network"
   | "login_bad_response"
   | "login_echo"
+  | "login_wrong_did"
   | "write_rejected"
   | "write_network"
   | "write_bad_response"
@@ -23,7 +24,7 @@ export type FailureCode =
   | "write_timeout"
   | "refresh_timeout"
   | "refused"
-  | "adopt_failed";
+  | "list_failed";
 
 export interface Failure {
   readonly code: FailureCode;
@@ -242,7 +243,7 @@ export async function createSession(options: SessionOptions): Promise<SessionRes
   if (pair === "bad") return failed({ code: "login_bad_response" });
   if (pair === "echo") return failed({ code: "login_echo" });
   if (options.identifier.startsWith("did:") && pair.did !== options.identifier) {
-    return failed({ code: "login_bad_response", reason: "the DID is not the identifier" });
+    return failed({ code: "login_wrong_did" });
   }
   const session = new Session(MINT, pair.did, pair.handle, {
     origin,
@@ -334,7 +335,8 @@ export async function call(
   }
 }
 
-export interface PublishResult {
+export interface ReconcileResult {
+  readonly writes: Writes;
   readonly put: readonly string[];
   readonly deleted: readonly string[];
   readonly failed: readonly Failure[];
@@ -342,18 +344,9 @@ export interface PublishResult {
   readonly refused?: Failure;
 }
 
-export interface ReconcileResult extends PublishResult {
-  readonly writes: Writes;
-  readonly adopted?: { readonly records: number; readonly ignored: number };
-}
-
-const EMPTY: Writes = { put: [], delete: [] };
-const NOTHING = { put: [], deleted: [], failed: [], pending: [] } as const;
+const NOTHING = { writes: { put: [], delete: [] }, put: [], deleted: [], failed: [], pending: [] };
 
 export class Publisher {
-  #known: Map<string, string> | undefined;
-  readonly #owned = new Set<string>();
-
   constructor(
     readonly session: Session,
     readonly collection: string,
@@ -361,109 +354,28 @@ export class Publisher {
     if (!isNsid(collection)) throw new Error("refused: the collection is not an NSID");
   }
 
-  get adopted(): boolean {
-    return this.#known !== undefined;
-  }
-
-  async adopt(fetch: HttpLike): Promise<{ records: number; ignored: number } | Failure> {
-    const { did } = this.session;
+  async #held(fetch: HttpLike): Promise<Map<string, { cid: string; json: string }> | undefined> {
+    const prefix = `at://${this.session.did}/${this.collection}/`;
     const listed = await listCollection(
       { fetch, pdsUrl: this.session.origin, collection: this.collection },
-      did,
+      this.session.did,
     );
-    if (listed.error !== undefined) return { code: "adopt_failed" };
-    const known = new Map<string, string>();
-    let ignored = 0;
+    if (listed.error !== undefined) return undefined;
+    const held = new Map<string, { cid: string; json: string }>();
     for (const item of listed.items) {
-      const { uri, value } = (item ?? {}) as Record<string, unknown>;
-      const parsed = typeof uri === "string" ? parseAtUri(uri) : undefined;
-      const rkey = parsed?.ok === true ? parsed.value.rkey : "";
-      const mine =
-        uri === `at://${did}/${this.collection}/${rkey}` && isRkey(rkey) && !known.has(rkey);
-      if (!mine) {
-        ignored++;
-        continue;
-      }
+      const { uri, cid, value } = (item ?? {}) as Record<string, unknown>;
+      const rkey =
+        typeof uri === "string" && uri.startsWith(prefix) ? uri.slice(prefix.length) : "";
+      if (!isRkey(rkey) || typeof cid !== "string" || cid === "" || held.has(rkey)) continue;
       let json: string;
       try {
         json = encodeRecord(value as { [key: string]: AtValue });
       } catch {
         json = "\0unencodable";
       }
-      known.set(rkey, json);
+      held.set(rkey, { cid, json });
     }
-    this.#known = known;
-    for (const rkey of known.keys()) this.#owned.add(rkey);
-    return { records: known.size, ignored };
-  }
-
-  refusal(writes: Writes): string | undefined {
-    if (this.session.expired) return "session_expired";
-    const rkeys = [...writes.put.map((w) => w.rkey), ...writes.delete];
-    if (new Set(rkeys).size !== rkeys.length) return "duplicate rkey in one batch";
-    if (!rkeys.every(isRkey)) return "an rkey is not valid";
-    if (!writes.delete.every((k) => this.#owned.has(k))) {
-      return "a delete names an rkey this publisher does not own";
-    }
-    for (const w of writes.put) {
-      let value: unknown;
-      try {
-        value = JSON.parse(w.json);
-      } catch {
-        return "a record is not JSON";
-      }
-      if ((value as { $type?: unknown } | null)?.$type !== this.collection) {
-        return "a record's $type is not the publisher's collection";
-      }
-    }
-    return undefined;
-  }
-
-  async publish(fetch: HttpLike, writes: Writes): Promise<PublishResult> {
-    const reason = this.refusal(writes);
-    if (reason !== undefined) {
-      const code = reason === "session_expired" ? "session_expired" : "refused";
-      return { ...NOTHING, refused: { code, reason } };
-    }
-    const repo = this.session.did;
-    const collection = this.collection;
-    const put: string[] = [];
-    const deleted: string[] = [];
-    const failures: Failure[] = [];
-    const ops = [
-      ...writes.put.map((w) => ({ op: "put" as const, rkey: w.rkey, json: w.json })),
-      ...writes.delete.map((rkey) => ({ op: "delete" as const, rkey, json: "" })),
-    ];
-    let limited = false;
-    for (let i = 0; i < ops.length; i++) {
-      const { op, rkey, json } = ops[i] as (typeof ops)[number];
-      if (this.session.expired || limited) {
-        return { put, deleted, failed: failures, pending: ops.slice(i).map((o) => o.rkey) };
-      }
-      const body =
-        op === "put"
-          ? { repo, collection, rkey, record: JSON.parse(json) as unknown }
-          : { repo, collection, rkey };
-      const method = op === "put" ? "putRecord" : "deleteRecord";
-      const r = await call(this.session, fetch, `com.atproto.repo.${method}`, body);
-      if (!r.ok) {
-        limited = r.failure.status === 429;
-        failures.push({ ...r.failure, op, rkey });
-        continue;
-      }
-      if (op === "put") {
-        if (r.value.uri !== `at://${repo}/${collection}/${rkey}` || !checkCid(r.value.cid).ok) {
-          failures.push({ code: "write_bad_response", op, rkey });
-          continue;
-        }
-        put.push(rkey);
-        this.#owned.add(rkey);
-      } else {
-        deleted.push(rkey);
-        this.#owned.delete(rkey);
-      }
-    }
-    return { put, deleted, failed: failures, pending: [] };
+    return held;
   }
 
   async reconcile(
@@ -471,32 +383,65 @@ export class Publisher {
     next: ReadonlyMap<string, string>,
     keep: ReadonlySet<string> = new Set(),
   ): Promise<ReconcileResult> {
-    if (this.session.expired) {
-      return { writes: EMPTY, ...NOTHING, refused: { code: "session_expired" } };
+    if (this.session.expired) return { ...NOTHING, refused: { code: "session_expired" } };
+    for (const [rkey, json] of next) {
+      let type: unknown;
+      try {
+        type = (JSON.parse(json) as { $type?: unknown } | null)?.$type;
+      } catch {
+        type = undefined;
+      }
+      if (!isRkey(rkey) || type !== this.collection) {
+        return {
+          ...NOTHING,
+          refused: { code: "refused", reason: "a record is not of this collection" },
+        };
+      }
     }
-    let adopted: { records: number; ignored: number } | undefined;
-    if (this.#known === undefined) {
-      const a = await this.adopt(fetch);
-      if ("code" in a) return { writes: EMPTY, ...NOTHING, refused: a };
-      adopted = a;
-    }
-    const known = this.#known as Map<string, string>;
-    const all = writesNeeded(known, next);
+    const held = await this.#held(fetch);
+    if (held === undefined) return { ...NOTHING, refused: { code: "list_failed" } };
+    const all = writesNeeded(new Map([...held].map(([k, v]) => [k, v.json])), next);
     const writes = {
       put: all.put.filter((w) => !keep.has(w.rkey)),
       delete: all.delete.filter((k) => !keep.has(k)),
     };
-    const extra = adopted === undefined ? {} : { adopted };
-    if (writes.put.length === 0 && writes.delete.length === 0) {
-      return { writes, ...NOTHING, ...extra };
+    const repo = this.session.did;
+    const collection = this.collection;
+    const ops = [
+      ...writes.put.map((w) => ({ op: "put" as const, rkey: w.rkey, json: w.json })),
+      ...writes.delete.map((rkey) => ({ op: "delete" as const, rkey, json: "" })),
+    ];
+    const put: string[] = [];
+    const deleted: string[] = [];
+    for (const [i, { op, rkey, json }] of ops.entries()) {
+      const swapRecord = held.get(rkey)?.cid ?? null;
+      const r =
+        op === "put"
+          ? await call(this.session, fetch, "com.atproto.repo.putRecord", {
+              repo,
+              collection,
+              rkey,
+              record: JSON.parse(json) as unknown,
+              swapRecord,
+            })
+          : await call(this.session, fetch, "com.atproto.repo.deleteRecord", {
+              repo,
+              collection,
+              rkey,
+              swapRecord,
+            });
+      const failure: Failure | undefined = !r.ok
+        ? r.failure
+        : op === "put" &&
+            (r.value.uri !== `at://${repo}/${collection}/${rkey}` || !checkCid(r.value.cid).ok)
+          ? { code: "write_bad_response" }
+          : undefined;
+      if (failure !== undefined) {
+        const pending = ops.slice(i + 1).map((o) => o.rkey);
+        return { writes, put, deleted, failed: [{ ...failure, op, rkey }], pending };
+      }
+      (op === "put" ? put : deleted).push(rkey);
     }
-    const result = await this.publish(fetch, writes);
-    if (result.refused !== undefined || result.failed.length > 0 || result.pending.length > 0) {
-      this.#known = undefined;
-    } else {
-      for (const w of writes.put) known.set(w.rkey, w.json);
-      for (const rkey of writes.delete) known.delete(rkey);
-    }
-    return { writes, ...result, ...extra };
+    return { writes, put, deleted, failed: [], pending: [] };
   }
 }

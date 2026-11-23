@@ -70,9 +70,8 @@ describe("the rehearsal against a local PDS", () => {
     }
   });
 
-  it("cycle 1 adopts the existing view, deletes the stale one, and leaves the other collection alone", () => {
+  it("cycle 1 lists the existing view, deletes the stale one, and leaves the other collection alone", () => {
     const s = step("cycle 1");
-    expect(s.cycle.publish?.adopted).toEqual({ records: 1, ignored: 0 });
     expect(deletes(s)).toEqual([rkeyFor(SUBJECTS.ghost)]);
     expect(r.fetched.ghostAfter1?.status).toBe(400);
     expect(r.fetched.ghostAfter1?.error).toBe("RecordNotFound");
@@ -136,15 +135,16 @@ describe("the rehearsal against a local PDS", () => {
     expect(keyOf(r.views["river 1"], "depth").latest?.value).toBe("3 m");
   });
 
-  it("cycle 2 after a publish writes nothing and reads only the almanac's own repository", () => {
+  it("cycle 2 after a publish writes nothing and reads only the almanac's own repository: its claims once, its views in two pages", () => {
     const c = step("cycle 2").cycle;
     expect(c.publish?.writes).toEqual({ put: [], delete: [] });
-    expect(c.requests).toEqual({ [LIST_REPOS]: 2, [LIST_RECORDS]: 1 });
-    expect(c.reads).toEqual([`${r.dids.almanac} ${CLAIM_NSID}`]);
+    expect(c.requests).toEqual({ [LIST_REPOS]: 2, [LIST_RECORDS]: 3 });
+    const own = `${r.dids.almanac} ${VIEW_NSID}`;
+    expect(c.reads).toEqual([`${r.dids.almanac} ${CLAIM_NSID}`, own, own]);
   });
 
-  it("cycle 2b writes nothing and costs exactly the two listRepos pages", () => {
-    expect(step("cycle 2b").cycle.requests).toEqual({ [LIST_REPOS]: 2 });
+  it("cycle 2b writes nothing and costs exactly the two listRepos pages and the two pages of its own views", () => {
+    expect(step("cycle 2b").cycle.requests).toEqual({ [LIST_REPOS]: 2, [LIST_RECORDS]: 2 });
     expect(step("cycle 2b").cycle.publish?.writes).toEqual({ put: [], delete: [] });
   });
 
@@ -240,13 +240,13 @@ describe("the rehearsal against a local PDS", () => {
 
   it("the cycle after a publish reads the almanac's own repository once and writes nothing", () => {
     const c = step("cycle 11").cycle;
-    expect(c.requests).toEqual({ [LIST_REPOS]: 2, [LIST_RECORDS]: 1 });
+    expect(c.requests).toEqual({ [LIST_REPOS]: 2, [LIST_RECORDS]: 3 });
     expect(c.publish?.writes).toEqual({ put: [], delete: [] });
   });
 
-  it("the last quiet cycle writes nothing and costs exactly the two listRepos pages", () => {
+  it("the last quiet cycle writes nothing and costs exactly the two listRepos pages and the two pages of its own views", () => {
     const c = step("cycle 12").cycle;
-    expect(c.requests).toEqual({ [LIST_REPOS]: 2 });
+    expect(c.requests).toEqual({ [LIST_REPOS]: 2, [LIST_RECORDS]: 2 });
     expect(c.publish?.writes).toEqual({ put: [], delete: [] });
     expect(c.publish?.put).toEqual([]);
   });
@@ -290,12 +290,13 @@ describe("the rehearsal against a local PDS", () => {
       }
     });
 
-    it("the loop publishes once, then writes zero records; the quiet cycle costs only listRepos", () => {
+    it("the loop publishes once, then writes zero records; the quiet cycle reads only listRepos and its own views", () => {
       const puts = v.first.map((c) => c.result?.publish?.writes.put.length);
       expect(puts[0]).toBeGreaterThan(2);
       expect(puts.slice(1)).toEqual([0, 0]);
       expect(v.first.map((c) => c.result?.publish?.writes.delete.length)).toEqual([0, 0, 0]);
-      expect(Object.keys(v.first[2]?.result?.requests ?? {})).toEqual([LIST_REPOS]);
+      expect(Object.keys(v.first[2]?.result?.requests ?? {})).toEqual([LIST_REPOS, LIST_RECORDS]);
+      expect(v.first[2]?.result?.reads.every((x) => x === `${v.keeper} ${VIEW_NSID}`)).toBe(true);
       expect(v.first.map((c) => c.code)).toEqual([undefined, undefined, undefined]);
     });
 

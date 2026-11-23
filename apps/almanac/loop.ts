@@ -71,6 +71,11 @@ export function loadState(path: string): PollState | undefined {
     throw new Error("state_unreadable");
   }
   if (!isPollState(s)) throw new Error("state_unreadable");
+  try {
+    JSON.stringify(s);
+  } catch {
+    throw new Error("state_unreadable");
+  }
   return s;
 }
 
@@ -143,7 +148,12 @@ export async function serveLoop(o: LoopOptions): Promise<string | undefined> {
     rejections: new Map(),
     ...(o.poll === undefined ? {} : { poll: o.poll }),
   };
-  let saved = JSON.stringify(o.poll);
+  let saved: string | undefined;
+  try {
+    saved = JSON.stringify(o.poll);
+  } catch {
+    saved = undefined;
+  }
   let saveFailed = false;
   let session: Session | undefined;
   let first: Session | undefined;
@@ -171,6 +181,7 @@ export async function serveLoop(o: LoopOptions): Promise<string | undefined> {
       first ??= session;
       if (
         r === "login_changed" ||
+        (!r.ok && r.failure.code === "login_wrong_did") ||
         (session !== undefined &&
           `${session.origin} ${session.did}` !== `${first?.origin} ${first?.did}`)
       ) {

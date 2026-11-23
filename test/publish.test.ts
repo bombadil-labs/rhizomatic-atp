@@ -12,7 +12,6 @@ import {
   refreshSession,
   type HttpLike,
   type Session,
-  type Writes,
 } from "../src/index.js";
 import { runCycle, type CycleResult } from "../apps/almanac/cycle.js";
 
@@ -98,6 +97,15 @@ const viewItem = (rkey: string, n: number, did = DID, collection = VIEW_NSID) =>
   value: { $type: collection, n },
 });
 
+const writeViews = (s: Session, fetch: HttpLike, ...rkeys: string[]) =>
+  new Publisher(s, VIEW_NSID).reconcile(
+    (u, i) =>
+      u.includes("com.atproto.repo.listRecords")
+        ? Promise.resolve(json(200, { records: [] }))
+        : fetch(u, i),
+    new Map(rkeys.map((k, n) => [k, view(n + 1)])),
+  );
+
 describe("origins", () => {
   it("https is accepted; http only on a loopback host; a URL with credentials is refused", () => {
     expect(checkOrigin("https://pds.example/")).toBe("https://pds.example");
@@ -142,9 +150,7 @@ describe("redirects", () => {
   it("every credential-bearing request asks fetch not to follow redirects", async () => {
     const { fetch, sent } = fake(login, listing(VIEW_NSID, []), putOk, deleteOk);
     const s = await session(fetch);
-    const p = new Publisher(s, VIEW_NSID);
-    await p.adopt(fetch);
-    await p.publish(fetch, { put: [{ rkey: "a", json: view(1) }], delete: [] });
+    await writeViews(s, fetch, "a");
     const credentialed = sent.filter((x) => x.method === "POST");
     expect(credentialed.length).toBe(2);
     for (const x of credentialed) expect(x.redirect).toBe("manual");
@@ -191,10 +197,7 @@ describe("redirects", () => {
         ? new Response(null, { status: 308, headers: { location: "https://evil.example/" } })
         : undefined,
     );
-    const r = await new Publisher(s, VIEW_NSID).publish(fetch, {
-      put: [{ rkey: "a", json: view(1) }],
-      delete: [],
-    });
+    const r = await writeViews(s, fetch, "a");
     expect(r.put).toEqual([]);
     expect(r.failed).toEqual([{ code: "redirect_refused", status: 308, op: "put", rkey: "a" }]);
   });
@@ -214,10 +217,7 @@ describe("redirects", () => {
     });
     expect(!s.ok && s.failure).toEqual({ code: "redirect_refused" });
     const live = await session();
-    const r = await new Publisher(live, VIEW_NSID).publish(async () => opaque(), {
-      put: [{ rkey: "a", json: view(1) }],
-      delete: [],
-    });
+    const r = await writeViews(live, async () => opaque(), "a");
     expect(r.failed).toEqual([{ code: "redirect_refused", op: "put", rkey: "a" }]);
   });
 });
@@ -339,48 +339,16 @@ describe("the publisher", () => {
 
   it("refuses, before any request, a record of another collection", async () => {
     const s = await session();
-    const { fetch, sent } = fake(putOk);
-    const r = await new Publisher(s, VIEW_NSID).publish(fetch, {
-      put: [{ rkey: "a", json: JSON.stringify({ $type: OTHER }) }],
-      delete: [],
-    });
+    const { fetch, sent } = fake(listing(VIEW_NSID, []), putOk);
+    const r = await new Publisher(s, VIEW_NSID).reconcile(
+      fetch,
+      new Map([["a", JSON.stringify({ $type: OTHER })]]),
+    );
     expect(r.refused?.code).toBe("refused");
     expect(sent).toEqual([]);
   });
 
-  it("refuses, before any request, a delete of an rkey it neither adopted nor wrote", async () => {
-    const s = await session();
-    const { fetch, sent } = fake(deleteOk);
-    const r = await new Publisher(s, VIEW_NSID).publish(fetch, {
-      put: [],
-      delete: ["someone-elses"],
-    });
-    expect(r.refused?.reason).toMatch(/does not own/);
-    expect(sent).toEqual([]);
-  });
-
-  it("refuses, before any request, a batch that names one rkey twice", async () => {
-    const s = await session();
-    const { fetch, sent } = fake(listing(VIEW_NSID, [viewItem("a", 0)]), putOk, deleteOk);
-    const p = new Publisher(s, VIEW_NSID);
-    await p.adopt(fetch);
-    sent.length = 0;
-    for (const w of [
-      {
-        put: [
-          { rkey: "a", json: view(1) },
-          { rkey: "a", json: view(2) },
-        ],
-        delete: [],
-      },
-      { put: [{ rkey: "a", json: view(1) }], delete: ["a"] },
-    ] as Writes[]) {
-      expect((await p.publish(fetch, w)).refused?.reason).toMatch(/duplicate/);
-    }
-    expect(sent).toEqual([]);
-  });
-
-  it("adopts only records whose uri is exactly its own repo, collection and a valid rkey", async () => {
+  it("holds only listed records whose uri is exactly its own repo, collection and a valid rkey; it deletes only those", async () => {
     const s = await session();
     const items = [
       viewItem("mine", 1),
@@ -392,24 +360,23 @@ describe("the publisher", () => {
     ];
     const { fetch, sent } = fake(listing(VIEW_NSID, items), putOk, deleteOk);
     const r = await new Publisher(s, VIEW_NSID).reconcile(fetch, new Map());
-    expect(r.adopted).toEqual({ records: 1, ignored: 5 });
     expect(r.deleted).toEqual(["mine"]);
     const deletes = sent.filter((x) => is(x, "com.atproto.repo.deleteRecord"));
     expect(deletes.map((x) => x.body.rkey)).toEqual(["mine"]);
   });
 
-  it("a failed adoption listing publishes nothing", async () => {
+  it("a failed listing of its own collection publishes nothing", async () => {
     const s = await session();
     const { fetch, sent } = fake(
       (x) => (is(x, "com.atproto.repo.listRecords") ? json(500, {}) : undefined),
       putOk,
     );
     const r = await new Publisher(s, VIEW_NSID).reconcile(fetch, new Map([["a", view(1)]]));
-    expect(r.refused?.code).toBe("adopt_failed");
+    expect(r.refused?.code).toBe("list_failed");
     expect(sent.filter((x) => x.method === "POST")).toEqual([]);
   });
 
-  it("a failed put is reported, and the next reconcile reads the repository again and retries it", async () => {
+  it("a failed put stops the batch; the next reconcile lists the repository again and retries", async () => {
     const s = await session();
     let fail = true;
     const { fetch, sent } = fake(
@@ -427,34 +394,35 @@ describe("the publisher", () => {
       ["b", view(2)],
     ]);
     const first = await p.reconcile(fetch, next);
-    expect(first.put).toEqual(["b"]);
+    expect([first.put, first.pending]).toEqual([[], ["b"]]);
     expect(first.failed).toEqual([
       { code: "write_rejected", status: 500, name: "InternalServerError", op: "put", rkey: "a" },
     ]);
-    expect(p.adopted).toBe(false);
     sent.length = 0;
     const second = await p.reconcile(fetch, next);
     expect(sent[0]?.url.pathname).toBe("/xrpc/com.atproto.repo.listRecords");
     expect(second.put).toEqual(["a", "b"]);
   });
 
-  it("after a successful publish the next reconcile diffs in memory and writes nothing", async () => {
+  it("each reconcile lists the repository and writes nothing when it already holds the records", async () => {
     const s = await session();
-    const { fetch, sent } = fake(listing(VIEW_NSID, []), putOk);
-    const p = new Publisher(s, VIEW_NSID);
-    const next = new Map([["a", view(1)]]);
-    await p.reconcile(fetch, next);
-    sent.length = 0;
-    const again = await p.reconcile(fetch, next);
+    const { fetch, sent } = fake(listing(VIEW_NSID, [viewItem("a", 1)]), putOk);
+    const again = await new Publisher(s, VIEW_NSID).reconcile(
+      fetch,
+      new Map([["a", JSON.stringify({ $type: VIEW_NSID, n: 1 })]]),
+    );
     expect(again.writes).toEqual({ put: [], delete: [] });
-    expect(sent).toEqual([]);
+    expect(sent.map((x) => x.url.pathname)).toEqual(["/xrpc/com.atproto.repo.listRecords"]);
   });
 
-  it("a new publisher, as after a restart, reads what the repository holds and repairs it", async () => {
+  it("a record that differs on the PDS is repaired, with the listed cid as its swap", async () => {
     const s = await session();
-    const { fetch } = fake(listing(VIEW_NSID, [viewItem("a", 9)]), putOk);
+    const { fetch, sent } = fake(listing(VIEW_NSID, [viewItem("a", 9)]), putOk);
     const r = await new Publisher(s, VIEW_NSID).reconcile(fetch, new Map([["a", view(1)]]));
     expect(r.writes.put.map((w) => w.rkey)).toEqual(["a"]);
+    expect(sent.find((x) => is(x, "com.atproto.repo.putRecord"))?.body.swapRecord).toBe(
+      "bafyreifakecid",
+    );
   });
 
   it("an expired token whose refresh fails stops the batch, leaves the rest pending, and refuses later batches", async () => {
@@ -503,13 +471,7 @@ describe("the publisher", () => {
       ).fetch;
       const logged = await createSession({ fetch, pdsUrl: PDS, identifier: HANDLE, password });
       if (!logged.ok) throw new Error(logged.message);
-      const r = await new Publisher(logged.session, VIEW_NSID).publish(fetch, {
-        put: [
-          { rkey: "a", json: view(1) },
-          { rkey: "b", json: view(2) },
-        ],
-        delete: [],
-      });
+      const r = await writeViews(logged.session, fetch, "a", "b");
       expect(r.failed).toEqual([
         {
           code: "session_expired",
@@ -529,10 +491,7 @@ describe("the publisher", () => {
     const { fetch } = fake((x) =>
       is(x, "com.atproto.repo.putRecord") ? json(401, { error: "AuthRequired" }) : undefined,
     );
-    const r = await new Publisher(s, VIEW_NSID).publish(fetch, {
-      put: [{ rkey: "a", json: view(1) }],
-      delete: [],
-    });
+    const r = await writeViews(s, fetch, "a");
     expect(r.failed[0]?.code).toBe("session_expired");
     expect(s.expired).toBe(true);
   });
@@ -544,10 +503,7 @@ describe("the publisher", () => {
       { uri: `at://${DID}/${VIEW_NSID}/a`, cid: "not a cid" },
     ]) {
       const { fetch } = fake(() => json(200, body));
-      const r = await new Publisher(s, VIEW_NSID).publish(fetch, {
-        put: [{ rkey: "a", json: view(1) }],
-        delete: [],
-      });
+      const r = await writeViews(s, fetch, "a");
       expect(r.failed).toEqual([{ code: "write_bad_response", op: "put", rkey: "a" }]);
     }
   });
@@ -737,11 +693,8 @@ describe("session refresh", () => {
   it("an expired access token is refreshed once at the session origin and the request is retried once with the new token", async () => {
     const s = await session();
     const { fetch, sent } = fake(renewing(CHAIN), acceptOnly(ACCESS2));
-    const r = await new Publisher(s, VIEW_NSID).publish(fetch, {
-      put: [{ rkey: "a", json: view(1) }],
-      delete: [],
-    });
-    expect(r).toEqual({ put: ["a"], deleted: [], failed: [], pending: [] });
+    const r = await writeViews(s, fetch, "a");
+    expect(r).toMatchObject({ put: ["a"], deleted: [], failed: [], pending: [] });
     expect(sent.map((x) => x.url.pathname)).toEqual([
       `/xrpc/${PUT}`,
       `/xrpc/${REFRESH_METHOD}`,
@@ -837,13 +790,7 @@ describe("session refresh", () => {
         (x) => (is(x, REFRESH_METHOD) ? answer() : undefined),
         acceptOnly(),
       );
-      const r = await new Publisher(s, VIEW_NSID).publish(fetch, {
-        put: [
-          { rkey: "a", json: view(1) },
-          { rkey: "b", json: view(2) },
-        ],
-        delete: [],
-      });
+      const r = await writeViews(s, fetch, "a", "b");
       expect(r.failed).toEqual([
         {
           code: "session_expired",
@@ -911,13 +858,7 @@ describe("session refresh", () => {
     const { fetch, sent } = fake((x) =>
       is(x, PUT) ? json(429, { error: "RateLimitExceeded" }, { "retry-after": "30" }) : undefined,
     );
-    const r = await new Publisher(s, VIEW_NSID).publish(fetch, {
-      put: [
-        { rkey: "a", json: view(1) },
-        { rkey: "b", json: view(2) },
-      ],
-      delete: [],
-    });
+    const r = await writeViews(s, fetch, "a", "b");
     expect(r.failed).toEqual([
       { code: "write_rejected", status: 429, name: "RateLimitExceeded", op: "put", rkey: "a" },
     ]);
@@ -1014,13 +955,7 @@ describe("session refresh, keyed on a generation", () => {
     const { fetch, sent } = fake((x) =>
       is(x, PUT) ? json(429, { error: "ExpiredToken" }) : undefined,
     );
-    const r = await new Publisher(s, VIEW_NSID).publish(fetch, {
-      put: [
-        { rkey: "a", json: view(1) },
-        { rkey: "b", json: view(2) },
-      ],
-      delete: [],
-    });
+    const r = await writeViews(s, fetch, "a", "b");
     expect(r.failed).toEqual([
       { code: "write_rejected", status: 429, name: "ExpiredToken", op: "put", rkey: "a" },
     ]);

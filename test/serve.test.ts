@@ -9,7 +9,9 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { spawnSync, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { getEventListeners } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +20,7 @@ import {
   CLAIM_NSID,
   VIEW_NSID,
   MAX_FAILURES,
+  call,
   createSession,
   describeFailure,
   pollRepos,
@@ -154,6 +157,13 @@ class FakePds {
     const rkey = body?.rkey as string;
     const key = `${collection}/${rkey}`;
     const current = this.repos.get(repo as string)?.get(key);
+    if (
+      body !== undefined &&
+      "swapRecord" in body &&
+      (body.swapRecord ?? undefined) !== current?.cid
+    ) {
+      return reply(400, { error: "InvalidSwap" });
+    }
     if (write === "deleteRecord") {
       this.repos.get(repo as string)?.delete(key);
       this.revs.set(repo as string, ++this.n);
@@ -161,13 +171,6 @@ class FakePds {
     }
     if (write === "createRecord" && current !== undefined)
       return reply(400, { error: "RecordExists" });
-    if (
-      write === "putRecord" &&
-      "swapRecord" in (body ?? {}) &&
-      body?.swapRecord !== current?.cid
-    ) {
-      return reply(400, { error: "InvalidSwap" });
-    }
     const held = this.put(
       repo as string,
       collection as string,
@@ -387,16 +390,19 @@ async function loop(
 }
 
 describe("the serve loop", () => {
-  it("publishes, then a quiet cycle writes zero records and costs only listRepos; one line per cycle", async () => {
+  it("publishes, then a quiet cycle writes zero records and costs listRepos and one listing of its own views; one line per cycle", async () => {
     const pds = new FakePds();
     pds.claim("did:plc:aaa", "r1", "topic:x", "v");
     const run = await loop(pds, 3);
     const writes = run.cycles.map((c) => c.result?.publish?.writes.put.length);
     expect(writes).toEqual([2, 0, 0]);
-    expect(run.cycles[2]?.result?.requests).toEqual({ "com.atproto.sync.listRepos": 1 });
+    expect(run.cycles[2]?.result?.requests).toEqual({
+      "com.atproto.sync.listRepos": 1,
+      "com.atproto.repo.listRecords": 1,
+    });
     expect(run.lines.length).toBe(3);
     expect(run.lines[2]).toMatch(
-      /^2026-06-01T\S+Z cycle ok requests listRepos=1 puts=0 deletes=0 stale=0 errors=0 ms=0 next=60000$/,
+      /^2026-06-01T\S+Z cycle ok requests listRepos=1,listRecords=1 puts=0 deletes=0 stale=0 errors=0 ms=0 next=60000$/,
     );
     expect(run.logins).toBe(1);
   });
@@ -737,7 +743,6 @@ describe("round 1: the cycle and the poller", () => {
       state: first.state,
     });
     expect(second.publish).toBeUndefined();
-    expect(second.state.publisher).toBeUndefined();
     expect(other.sent.filter((x) => x.body !== undefined)).toEqual([]);
   });
 
@@ -1773,5 +1778,359 @@ describe("round 3", () => {
     expect(
       [undefined, "state_save_failed", "login_rejected", "login_changed"].map(exitCode),
     ).toEqual([0, 1, 1, 1]);
+  });
+});
+
+describe("round 4", () => {
+  const stalled = (status: number) =>
+    new Response(new ReadableStream({ start() {} }), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  const quick = async (fetch: HttpLike) => {
+    const s = await createSession({
+      fetch,
+      pdsUrl: PDS,
+      identifier: ME,
+      password: PASSWORD,
+      deadlineMs: 20,
+    });
+    if (!s.ok) throw new Error(s.message);
+    return s.session;
+  };
+  const viewOf = (pds: FakePds, subject: string) =>
+    pds.repos.get(ME)?.get(`${VIEW_NSID}/${subject}`)?.value as
+      { keys: { latest?: { value: string } }[] } | undefined;
+  const hold = (pds: FakePds, method: string) => {
+    const held: [string, RequestInit | undefined][] = [];
+    let armed = false;
+    const fetch: HttpLike = (url, init) => {
+      if (armed && url.endsWith(method)) {
+        armed = false;
+        held.push([url, init]);
+        return new Promise(() => {});
+      }
+      return pds.fetch(url, init);
+    };
+    return { fetch, held, arm: () => (armed = true) };
+  };
+
+  it("a delete that timed out cannot commit late over a view rewritten since; the next cycle writes nothing", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    const h = hold(pds, "deleteRecord");
+    const session = await quick(h.fetch);
+    let state = (await runCycle({ fetch: h.fetch, session, now: NOW })).state;
+    pds.repos.get(A)?.delete(`${CLAIM_NSID}/r1`);
+    pds.revs.set(A, 900);
+    h.arm();
+    state = (await runCycle({ fetch: h.fetch, session, now: NOW, state })).state;
+    expect(h.held.length).toBe(1);
+    pds.claim(A, "r2", "topic:x", "back");
+    state = (await runCycle({ fetch: h.fetch, session, now: NOW, state })).state;
+    expect(viewOf(pds, "s.topic:x")?.keys[0]?.latest?.value).toBe("back");
+    const [url, init] = h.held[0] as [string, RequestInit];
+    expect((await pds.fetch(url, init)).status).toBe(400);
+    expect(viewOf(pds, "s.topic:x")?.keys[0]?.latest?.value).toBe("back");
+    const quiet = await runCycle({ fetch: h.fetch, session, now: NOW, state });
+    expect(quiet.publish?.writes).toEqual({ put: [], delete: [] });
+  });
+
+  it("a late put carries the cid it saw, so it cannot overwrite newer content", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v1");
+    const h = hold(pds, "putRecord");
+    const session = await quick(h.fetch);
+    let state = (await runCycle({ fetch: h.fetch, session, now: NOW })).state;
+    pds.claim(A, "r1", "topic:x", "v2");
+    h.arm();
+    state = (await runCycle({ fetch: h.fetch, session, now: NOW, state })).state;
+    pds.claim(A, "r1", "topic:x", "v3");
+    await runCycle({ fetch: h.fetch, session, now: NOW, state });
+    expect(viewOf(pds, "s.topic:x")?.keys[0]?.latest?.value).toBe("v3");
+    const [url, init] = h.held[0] as [string, RequestInit];
+    const late = await pds.fetch(url, init);
+    expect(late.status).toBe(400);
+    expect(viewOf(pds, "s.topic:x")?.keys[0]?.latest?.value).toBe("v3");
+  });
+
+  it("a view removed from the PDS behind the publisher's back is restored on the next cycle", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    const session = await login(pds);
+    const first = await runCycle({ fetch: pds.fetch, session, now: NOW });
+    pds.repos.get(ME)?.delete(`${VIEW_NSID}/s.topic:x`);
+    const next = await runCycle({ fetch: pds.fetch, session, now: NOW, state: first.state });
+    expect(next.publish?.put).toEqual(["s.topic:x"]);
+    expect(viewOf(pds, "s.topic:x")?.keys[0]?.latest?.value).toBe("v");
+  });
+
+  it("every write is conditional: a new rkey must not exist, a replaced or deleted one must hold the listed cid", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    pds.claim(B, "r1", "topic:y", "w");
+    const session = await login(pds);
+    const first = await runCycle({ fetch: pds.fetch, session, now: NOW });
+    const puts = () => pds.sent.filter((x) => x.method.endsWith("putRecord"));
+    expect(puts().every((x) => x.body?.swapRecord === null)).toBe(true);
+    const cid = pds.repos.get(ME)?.get(`${VIEW_NSID}/s.topic:x`)?.cid;
+    const ycid = pds.repos.get(ME)?.get(`${VIEW_NSID}/s.topic:y`)?.cid;
+    pds.claim(A, "r1", "topic:x", "v2");
+    pds.repos.get(B)?.delete(`${CLAIM_NSID}/r1`);
+    pds.revs.set(B, 999);
+    pds.sent.length = 0;
+    await runCycle({ fetch: pds.fetch, session, now: NOW, state: first.state });
+    expect(puts().find((x) => x.body?.rkey === "s.topic:x")?.body?.swapRecord).toBe(cid);
+    const del = pds.sent.find((x) => x.method.endsWith("deleteRecord"));
+    expect(del?.body?.swapRecord).toBe(ycid);
+  });
+
+  it("a 401 on login whose body stalls is still login_rejected, and the loop stops", async () => {
+    const pds = new FakePds();
+    const fetch: HttpLike = (url, init) =>
+      url.endsWith("createSession") ? Promise.resolve(stalled(401)) : pds.fetch(url, init);
+    const run = await loop(pds, 3, {
+      fetch,
+      login: (f) =>
+        createSession({
+          fetch: f,
+          pdsUrl: PDS,
+          identifier: ME,
+          password: PASSWORD,
+          deadlineMs: 20,
+        }),
+    });
+    expect(run.result).toBe("login_rejected");
+  });
+
+  it("a 429 on a write whose body stalls stops the batch", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    const fetch: HttpLike = (url, init) =>
+      url.endsWith("putRecord") ? Promise.resolve(stalled(429)) : pds.fetch(url, init);
+    const session = await quick(fetch);
+    const r = await runCycle({ fetch, session, now: NOW });
+    expect(r.publish?.failed.map((f) => f.status)).toEqual([429]);
+    expect(r.publish?.pending.length).toBe(1);
+  });
+
+  it("a 429 on a read whose body stalls halts the poll", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    const fetch: HttpLike = (url, init) =>
+      url.includes("listRecords") ? Promise.resolve(stalled(429)) : pds.fetch(url, init);
+    const r = await pollRepos({ fetch, pdsUrl: PDS, collection: CLAIM_NSID, deadlineMs: 20 });
+    expect(r.halted).toBe("rate_limited");
+  });
+
+  it("a record with a legal 512-character key is a valid envelope: the read succeeds and a withdrawn negation stops counting", async () => {
+    const pds = new FakePds();
+    const wrong = pds.claim(A, "r1", "topic:x", "first");
+    pds.claim(B, "r1", "topic:x", "second", {
+      negates: { uri: `at://${A}/${CLAIM_NSID}/r1`, cid: wrong.cid },
+      createdAt: "2026-01-02T00:00:00Z",
+    });
+    const session = await login(pds);
+    const first = await runCycle({ fetch: pds.fetch, session, now: NOW });
+    expect(viewOf(pds, "s.topic:x")?.keys[0]?.latest?.value).toBe("second");
+    pds.repos.get(B)?.delete(`${CLAIM_NSID}/r1`);
+    pds.claim(B, "k".repeat(512), "topic:z", "long key");
+    const next = await runCycle({ fetch: pds.fetch, session, now: NOW, state: first.state });
+    expect(next.stale).toEqual([]);
+    expect(viewOf(pds, "s.topic:x")?.keys[0]?.latest?.value).toBe("first");
+  });
+
+  it("a page with one valid and one unusable entry fails the whole read and adds no record", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    pds.fault = (m) =>
+      m.endsWith("listRecords")
+        ? reply(200, {
+            records: [
+              ...pds.records(A, CLAIM_NSID),
+              { uri: `at://${A}/${CLAIM_NSID}/r2`, cid: "", value: {} },
+            ],
+          })
+        : undefined;
+    const r = await pollRepos({ fetch: pds.fetch, pdsUrl: PDS, collection: CLAIM_NSID });
+    expect([r.records, r.stale, r.state.repos]).toEqual([[], [A], {}]);
+  });
+
+  it("a state file that parses but cannot be serialized again is refused", () => {
+    const path = join(tempDir(), "state.json");
+    const deep = "[".repeat(200_000) + "]".repeat(200_000);
+    writeFileSync(
+      path,
+      `{"pdsUrl":"${PDS}","collection":"${CLAIM_NSID}","failures":{},"repos":{"${A}":{"rev":"r","records":[{"uri":"at://${A}/${CLAIM_NSID}/r1","cid":"bafyx","value":${deep}}]}}}`,
+    );
+    expect(() => loadState(path)).toThrow("state_unreadable");
+  });
+
+  it("an initial poll state that cannot be serialized does not crash the loop", async () => {
+    const pds = new FakePds();
+    const poll = {
+      pdsUrl: PDS,
+      collection: CLAIM_NSID,
+      repos: {},
+      failures: {},
+      toJSON() {
+        throw new Error("no");
+      },
+    } as PollState;
+    const run = await loop(pds, 1, { publish: false, poll, save: () => {} });
+    expect(run.cycles.length).toBe(1);
+  });
+
+  it("a login by DID that returns another DID stops the loop with login_changed", async () => {
+    const pds = new FakePds();
+    pds.did = "did:plc:someoneelse";
+    const run = await loop(pds, 3);
+    expect(run.result).toBe("login_changed");
+  });
+
+  it("a waiter that did not start the refresh is also released when the refresh times out", async () => {
+    const pds = new FakePds();
+    let first = true;
+    const fetch: HttpLike = (url, init) => {
+      if (url.endsWith("refreshSession")) return new Promise(() => {});
+      if (url.endsWith("putRecord") && first) {
+        first = false;
+        return Promise.resolve(reply(401, {}));
+      }
+      return pds.fetch(url, init);
+    };
+    const session = await quick(fetch);
+    const starter = call(session, fetch, "com.atproto.repo.putRecord", { repo: ME });
+    await new Promise((ok) => setTimeout(ok, 5));
+    const waiter = call(session, fetch, "com.atproto.repo.putRecord", { repo: ME });
+    const [a, b] = await Promise.all([starter, waiter]);
+    expect([a.ok, b.ok]).toEqual([false, false]);
+    expect(!b.ok && b.failure.code).toBe("session_expired");
+  });
+
+  it("refuses an empty collection up front", async () => {
+    await expect(
+      pollRepos({ fetch: new FakePds().fetch, pdsUrl: PDS, collection: "" }),
+    ).rejects.toThrow();
+  });
+});
+
+describe("round 4: the CLIs against a loopback server", () => {
+  const serveOver = async (pds: FakePds) => {
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", async () => {
+        const body = Buffer.concat(chunks).toString();
+        const r = await pds.fetch(`${PDS}${req.url}`, {
+          method: req.method ?? "GET",
+          headers: req.headers as Record<string, string>,
+          ...(body === "" ? {} : { body }),
+        });
+        res.writeHead(r.status, { "content-type": "application/json" });
+        res.end(await r.text());
+      });
+    });
+    await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+    return { server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+  };
+  const runAsync = (file: string, ...args: string[]) =>
+    new Promise<{ status: number | null; stdout: string }>((ok) => {
+      const child = spawn(process.execPath, ["--import", "tsx", file, ...args], { cwd: root });
+      let stdout = "";
+      child.stdout.on("data", (c: Buffer) => (stdout += c.toString()));
+      const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
+      child.on("exit", (status) => {
+        clearTimeout(timer);
+        ok({ status, stdout });
+      });
+    });
+
+  it("serve exits 1 when its login is rejected", async () => {
+    const pds = new FakePds();
+    pds.fault = (m) =>
+      m.endsWith("createSession") ? reply(401, { error: "AuthenticationRequired" }) : undefined;
+    const { server, url } = await serveOver(pds);
+    try {
+      const env = join(tempDir(), "almanac.env");
+      writeFileSync(
+        env,
+        `ATP_IDENTIFIER=${ME}\nATP_APP_PASSWORD=${PASSWORD}\nATP_PDS_URL=${url}\n`,
+        { mode: 0o600 },
+      );
+      const r = await runAsync("apps/almanac/serve.ts", "--env", env);
+      expect(r.status).toBe(1);
+      expect(r.stdout).toContain("stopped login_rejected");
+    } finally {
+      server.close();
+    }
+  });
+
+  it("npm run poll primes its reader from the saved snapshot, so a stale repository's negation holds", async () => {
+    const pds = new FakePds();
+    const wrong = pds.claim(A, "r1", "topic:x", "wrong");
+    pds.claim(B, "r1", "topic:x", "right", {
+      negates: { uri: `at://${A}/${CLAIM_NSID}/r1`, cid: wrong.cid },
+      createdAt: "2026-01-02T00:00:00Z",
+    });
+    const { server, url } = await serveOver(pds);
+    try {
+      const statePath = join(tempDir(), "state.json");
+      expect((await runAsync("apps/almanac/run.ts", url, "--state", statePath)).status).toBe(0);
+      pds.claim(B, "r2", "topic:y", "more");
+      pds.fault = (m, u) =>
+        m.endsWith("listRecords") && u.searchParams.get("repo") === B ? reply(500, {}) : undefined;
+      const r = await runAsync("apps/almanac/run.ts", url, "--state", statePath);
+      const line = r.stdout.split("\n").find((l) => l.startsWith("s.topic:x\t")) ?? "";
+      expect(line).not.toBe("");
+      expect(JSON.parse(line.split("\t")[1] as string).keys[0].latest?.value).not.toBe("wrong");
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe("round 4: Neon", () => {
+  it("a TID-keyed record in a repository whose did:web makes the URI longer than 512 bytes reads fine", async () => {
+    const pds = new FakePds();
+    const long = `did:web:${"a".repeat(480)}.example`;
+    pds.claim(long, "3kabcdefghijk", "topic:x", "v");
+    const r = await pollRepos({ fetch: pds.fetch, pdsUrl: PDS, collection: CLAIM_NSID });
+    expect([r.stale, r.fresh]).toEqual([[], [long]]);
+    expect(r.records.length).toBe(1);
+  });
+
+  it("the deadline aborts the signal that reaches the injected fetch", async () => {
+    let aborted = false;
+    const r = await pollRepos({
+      fetch: (_, init) =>
+        new Promise((done) =>
+          init?.signal?.addEventListener("abort", () => {
+            aborted = true;
+            done(new Response("{}"));
+          }),
+        ),
+      pdsUrl: PDS,
+      collection: CLAIM_NSID,
+      deadlineMs: 10,
+    });
+    expect(aborted).toBe(true);
+    expect(r.errors.map((e) => e.message)).toEqual(["timeout"]);
+  });
+
+  it.each([
+    ["a failure count of 0", { failures: { [A]: { rev: "r", failures: 0, wait: 0 } } }],
+    ["a repos key that is not a DID", { repos: { nope: { rev: "r", records: [] } } }],
+    [
+      "a failures key that is not a DID",
+      { failures: { nope: { rev: "r", failures: 1, wait: 0 } } },
+    ],
+  ])("refuses a state file with %s", (_, part) => {
+    const path = join(tempDir(), "state.json");
+    writeFileSync(
+      path,
+      JSON.stringify({ pdsUrl: PDS, collection: CLAIM_NSID, repos: {}, failures: {}, ...part }),
+    );
+    expect(() => loadState(path)).toThrow("state_unreadable");
   });
 });

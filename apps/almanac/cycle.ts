@@ -21,7 +21,6 @@ import { almanac, buildViewRecords, withheldCount } from "./almanac.js";
 export interface CycleState {
   readonly reader: AtReader;
   readonly poll?: PollState;
-  readonly publisher?: Publisher;
   readonly rejections: ReadonlyMap<string, number>;
   readonly planned?: ReadonlyMap<string, string>;
 }
@@ -53,7 +52,7 @@ export interface CycleResult {
   readonly ms: { readonly poll: number; readonly compute: number; readonly publish: number };
 }
 
-function primed(poll: PollState | undefined, pdsUrl: string): AtReader {
+export function primed(poll: PollState | undefined, pdsUrl: string): AtReader {
   const reader = new AtReader();
   if (poll?.pdsUrl === normalizePdsUrl(pdsUrl) && poll.collection === CLAIM_NSID) {
     reader.observe(
@@ -81,13 +80,7 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
   const pdsUrl = session?.origin ?? options.pdsUrl;
   if (pdsUrl === undefined) throw new Error("refused: a cycle needs a session or a PDS URL");
   const reader = options.state?.reader ?? primed(options.state?.poll, pdsUrl);
-  const kept = options.state?.publisher;
-  const publisher =
-    session === undefined
-      ? undefined
-      : kept?.session === session
-        ? kept
-        : new Publisher(session, VIEW_NSID);
+  const publisher = session === undefined ? undefined : new Publisher(session, VIEW_NSID);
   const rejections = new Map(options.state?.rejections ?? []);
   const errors: string[] = [];
   const t0 = performance.now();
@@ -158,7 +151,6 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
       reader,
       poll: polled.state,
       rejections,
-      ...(publisher === undefined ? {} : { publisher }),
       ...(plannedMap === undefined ? {} : { planned: plannedMap }),
     },
     requests,

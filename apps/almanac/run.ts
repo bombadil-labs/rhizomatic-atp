@@ -1,5 +1,6 @@
-import { AtReader, CLAIM_NSID, pollRepos, type PollState } from "../../src/index.js";
+import { CLAIM_NSID, pollRepos, type PollState } from "../../src/index.js";
 import { almanac, viewRecords } from "./almanac.js";
+import { primed } from "./cycle.js";
 import { loadState, saveState } from "./loop.js";
 
 const args = process.argv.slice(2);
@@ -28,7 +29,7 @@ const polled = await pollRepos({
 });
 if (statePath !== undefined) saveState(statePath, polled.state);
 for (const e of polled.errors) process.stderr.write(`poll error (${e.stage}): ${e.message}\n`);
-const reader = new AtReader();
+const reader = primed(state, pdsUrl);
 const report = reader.observe(polled.records, {
   complete: polled.complete,
   fresh: polled.fresh,
