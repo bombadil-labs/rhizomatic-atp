@@ -79,7 +79,7 @@ describe("the almanac's three policies", () => {
 
   it("self-first answers the subject's own claim about itself while latest answers the later other author", () => {
     const k = keyOf(read(FIRST_SNAPSHOT), AGENT, "model");
-    expect(OTHER_MODEL.value).toMatchObject({ createdAt: 6_000 });
+    expect(OTHER_MODEL.value).toMatchObject({ createdAt: "1970-01-01T00:00:06.000Z" });
     expect(k.latest).toEqual({ value: "m-small", uri: OTHER_MODEL.uri });
     expect(k.selfFirst).toEqual({ value: "m-large", uri: SELF_MODEL.uri });
     expect(k.conflict).toBe(true);
@@ -238,7 +238,8 @@ describe("view records", () => {
     );
     const agent = JSON.parse(records.get(rkeyFor(AGENT)) ?? "{}");
     expect(agent.keys[0].latest.value).toBe("m-small");
-    for (const json of records.values()) expect(json).not.toMatch(/\d\.\d|undefined/);
+    for (const json of records.values())
+      expect(json).not.toMatch(/":-?\d+\.\d|[,[]-?\d+\.\d|undefined/);
   });
 
   it("a quiet cycle needs no writes and a changed cycle writes only the changed subjects", () => {
@@ -507,5 +508,148 @@ describe("review round 1", () => {
       [BLOB_SMALL.uri, "live"],
       [BLOB_LARGE.uri, "stale"],
     ]);
+  });
+
+  describe("a stale correcting repository", () => {
+    const u1 = claim(FERN, "3lbridge", cidFor(1), {
+      subject: "topic:bridge",
+      key: "state",
+      value: "open",
+      createdAt: 100,
+    });
+    const bystander = claim(FERN, "3lbridgelen", cidFor(2), {
+      subject: "topic:bridge",
+      key: "length_m",
+      value: "40",
+      createdAt: 100,
+    });
+    const u2 = claim(
+      GROVE,
+      "3lbridgefix",
+      cidFor(3),
+      { subject: "topic:bridge", key: "state", value: "closed", createdAt: 200 },
+      { negates: { uri: u1.uri, cid: u1.cid } },
+    );
+    const state = (reader: AtReader) => keyOf(reader, "topic:bridge", "state");
+
+    it("(a) keeps its negation in force while its own claim gives no answer, and a bystander answers", () => {
+      const reader = read([u1, bystander, u2]);
+      reader.observe([u1, bystander], { complete: true, stale: [GROVE] });
+      expect(state(reader).latest).toBeUndefined();
+      expect(state(reader).claims.map((c) => [c.value, c.negated, c.source])).toEqual([
+        ["open", true, "live"],
+        ["closed", false, "stale"],
+      ]);
+      expect(keyOf(reader, "topic:bridge", "length_m").latest?.value).toBe("40");
+      expect(reader.set.has(idOf(u1))).toBe(true);
+    });
+
+    it("(b) answers as before when the repository comes back unchanged", () => {
+      const reader = read([u1, bystander, u2]);
+      reader.observe([u1, bystander], { complete: true, stale: [GROVE] });
+      reader.observe([u1, bystander, u2], { complete: true });
+      expect(state(reader).latest).toEqual({ value: "closed", uri: u2.uri });
+      expect(state(reader).keepAll.map((a) => a.value)).toEqual(["closed"]);
+    });
+
+    it("(c) lets the first claim answer again when the repository comes back without the correction", () => {
+      const reader = read([u1, bystander, u2]);
+      reader.observe([u1, bystander], { complete: true, stale: [GROVE] });
+      reader.observe([u1, bystander], { complete: true });
+      expect(state(reader).latest).toEqual({ value: "open", uri: u1.uri });
+      expect(keyOf(reader, "topic:bridge", "length_m").latest?.value).toBe("40");
+    });
+
+    it("a replaced correction must keep negating the original claim; negating only its own old version withdraws it", () => {
+      const keeps = claim(
+        GROVE,
+        "3lbridgefix",
+        cidFor(4),
+        { subject: "topic:bridge", key: "state", value: "closed for repair", createdAt: 300 },
+        { negates: { uri: u1.uri, cid: u1.cid } },
+      );
+      const withdraws = claim(
+        GROVE,
+        "3lbridgefix",
+        cidFor(5),
+        { subject: "topic:bridge", key: "state", value: "closed for repair", createdAt: 300 },
+        { negates: { uri: u2.uri, cid: u2.cid } },
+      );
+      const kept = read([u1, bystander, u2], [u1, bystander, keeps]);
+      expect(state(kept).keepAll.map((a) => a.value)).toEqual(["closed for repair"]);
+      const withdrawn = read([u1, bystander, u2], [u1, bystander, withdraws]);
+      expect(state(withdrawn).keepAll.map((a) => a.value)).toEqual(["open", "closed for repair"]);
+      expect(state(withdrawn).conflict).toBe(true);
+    });
+  });
+
+  describe("alias keys are named only by current claims", () => {
+    const alias = (rkey: string, n: number, subject: string, value: string) =>
+      claim(HERON, rkey, cidFor(n), { subject, key: "alias", value, createdAt: 1 });
+    const A = claim(FERN, "3lpa", cidFor(10), {
+      subject: "topic:p",
+      key: "a",
+      value: "va",
+      createdAt: 10,
+    });
+    const bNegatesA = claim(
+      GROVE,
+      "3lpb",
+      cidFor(11),
+      { subject: "topic:p", key: "b", value: "vb", createdAt: 20 },
+      { negates: { uri: A.uri, cid: A.cid } },
+    );
+    const C = claim(WREN, "3lpc", cidFor(12), {
+      subject: "topic:p",
+      key: "c",
+      value: "vc",
+      createdAt: 30,
+    });
+    const strikeA = claim(
+      WREN,
+      "3lstrikea",
+      cidFor(13),
+      { subject: "topic:other", key: "note", value: "a is wrong", createdAt: 40 },
+      { negates: { uri: A.uri, cid: A.cid } },
+    );
+    const opts = { aliasTrust: [HERON] };
+    const ab = [alias("3lab1", 1, "topic:k", "a"), alias("3lab2", 2, "topic:k", "b")];
+    const bc = [alias("3lbc1", 3, "topic:k2", "b"), alias("3lbc2", 4, "topic:k2", "c")];
+
+    it("a negated claim does not name the key; the current spelling does", () => {
+      const view = keyOf(read([...ab, A, bNegatesA]), "topic:p", "b", opts);
+      expect([view.spellings, view.latest?.value]).toEqual([["a", "b"], "vb"]);
+      expect(keys(read([...ab, A, bNegatesA]), "topic:p", opts)).toEqual(["b"]);
+    });
+
+    it("with two overlapping alias topics a negated spelling spawns no duplicate key", () => {
+      const reader = read([...ab, ...bc, A, bNegatesA, C]);
+      expect(keys(reader, "topic:p", opts)).toEqual(["b"]);
+      const k = keyOf(reader, "topic:p", "b", opts);
+      expect([k.spellings, k.keepAll.map((x) => x.value)]).toEqual([
+        ["a", "b", "c"],
+        ["vb", "vc"],
+      ]);
+    });
+
+    it("a spelling whose only claim is deleted is not merged by a negated spelling", () => {
+      const reader = read([...ab, A, bNegatesA, strikeA], [...ab, A, strikeA]);
+      expect(keys(reader, "topic:p", opts)).toEqual(["a", "b"]);
+    });
+  });
+
+  it("a subject whose only claims are dated after now has no view and no index entry", () => {
+    const future = claim(FERN, "3lfut", cidFor(25), {
+      subject: "topic:future",
+      key: "k",
+      value: "v",
+      createdAt: NOW + 1_000,
+    });
+    const reader = read([...FIRST_SNAPSHOT, future]);
+    expect(reader.set.has(idOf(future))).toBe(true);
+    expect(almanac(reader, { now: NOW }).map((v) => v.subject)).not.toContain("topic:future");
+    const index = JSON.parse(viewRecords(almanac(reader, { now: NOW })).get("index") ?? "{}");
+    expect(index.subjects).toHaveLength(5);
+    expect(almanac(reader, { now: NOW + 1_000 }).map((v) => v.subject)).toContain("topic:future");
   });
 });

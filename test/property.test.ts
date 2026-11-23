@@ -4,24 +4,34 @@ import { AtReader, CLAIM_NSID, type FetchedRecord } from "../src/index.js";
 import { almanac, viewRecords, type SubjectView } from "../apps/almanac/almanac.js";
 
 const DIDS = ["did:plc:propa", "did:plc:propb", "did:plc:propc", "did:plc:propd"];
-const NOW = 15;
+const NOW = 1_500;
 const LETTERS = "abcdefghijklmnop";
-const OPTIONS = { now: NOW, aliasTrust: [DIDS[0] as string] };
+const ALIAS = { now: NOW, aliasTrust: [DIDS[0] as string] };
+const PLAIN = { now: NOW };
+const RUNS = { numRuns: 1000 };
 
 interface Content {
   subject: string;
   key: string;
   value: string;
-  createdAt: number;
+  base: number;
   negates?: { slot: number; version: number };
   invalid: boolean;
+}
+
+interface Step {
+  versions: (number | null)[];
+  stale: boolean[];
+  mutate: boolean[];
 }
 
 interface World {
   dids: number;
   slots: { did: number; versions: Content[] }[];
-  snapshots: (number | null)[][];
+  steps: Step[];
 }
+
+const oneIn = (n: number) => fc.integer({ min: 1, max: n }).map((x) => x === 1);
 
 const content = (slots: number): fc.Arbitrary<Content> =>
   fc
@@ -30,7 +40,7 @@ const content = (slots: number): fc.Arbitrary<Content> =>
       subject: fc.constantFrom("topic:p", "topic:q", DIDS[0] as string),
       key: fc.constantFrom("a", "b"),
       value: fc.constantFrom("x", "y"),
-      createdAt: fc.integer({ min: 0, max: 20 }),
+      base: fc.integer({ min: 0, max: 20 }),
       negates: fc.option(
         fc.record({
           slot: fc.integer({ min: 0, max: slots - 1 }),
@@ -38,15 +48,15 @@ const content = (slots: number): fc.Arbitrary<Content> =>
         }),
         { nil: undefined },
       ),
-      bad: fc.integer({ min: 0, max: 9 }),
+      invalid: oneIn(10),
     })
-    .map(({ kind, subject, key, value, createdAt, negates, bad }) => ({
+    .map(({ kind, subject, key, value, base, negates, invalid }) => ({
       subject: kind === "alias" ? "topic:k" : subject,
       key: kind === "alias" ? "alias" : key,
       value: kind === "alias" ? (value === "x" ? "a" : "b") : value,
-      createdAt,
+      base,
       ...(negates === undefined ? {} : { negates }),
-      invalid: bad === 0,
+      invalid,
     }));
 
 const world: fc.Arbitrary<World> = fc
@@ -61,32 +71,46 @@ const world: fc.Arbitrary<World> = fc
         }),
         { minLength: slotCount, maxLength: slotCount },
       ),
-      snapshots: fc.array(
-        fc.array(fc.option(fc.constantFrom(0, 0, 0, 1, 2), { nil: null, freq: 4 }), {
-          minLength: slotCount,
-          maxLength: slotCount,
+      steps: fc.array(
+        fc.record({
+          versions: fc.array(fc.option(fc.constantFrom(0, 0, 0, 1, 2), { nil: null, freq: 4 }), {
+            minLength: slotCount,
+            maxLength: slotCount,
+          }),
+          stale: fc.array(oneIn(6), { minLength: dids, maxLength: dids }),
+          mutate: fc.array(oneIn(20), { minLength: slotCount, maxLength: slotCount }),
         }),
         { minLength: 1, maxLength: 4 },
       ),
     }),
   );
 
+const didOfSlot = (w: World, slot: number): string => DIDS[w.slots[slot]?.did ?? 0] as string;
 const uriOf = (w: World, slot: number): string =>
-  `at://${DIDS[w.slots[slot]?.did ?? 0]}/${CLAIM_NSID}/r${slot}`;
+  `at://${didOfSlot(w, slot)}/${CLAIM_NSID}/r${slot}`;
 const cidOf = (slot: number, version: number): string =>
   `bafyprop${LETTERS[slot]}${LETTERS[version]}`;
+const timeOf = (c: Content, slot: number, version: number): number =>
+  c.base * 100 + slot * 4 + version;
 
-function snapshot(w: World, n: number): FetchedRecord[] {
-  const out: FetchedRecord[] = [];
-  (w.snapshots[n] ?? []).forEach((version, slot) => {
+interface Cycle {
+  records: FetchedRecord[];
+  stale: string[];
+}
+
+function cycle(w: World, n: number): Cycle {
+  const step = w.steps[n] as Step;
+  const stale = DIDS.slice(0, w.dids).filter((_, d) => step.stale[d]);
+  const records: FetchedRecord[] = [];
+  step.versions.forEach((version, slot) => {
     const c = version === null ? undefined : w.slots[slot]?.versions[version];
-    if (version === null || c === undefined) return;
+    if (version === null || c === undefined || stale.includes(didOfSlot(w, slot))) return;
     const value: Record<string, unknown> = {
       $type: CLAIM_NSID,
       subject: c.subject,
       key: c.key,
-      value: c.value,
-      createdAt: c.invalid ? -1 : c.createdAt,
+      value: step.mutate[slot] ? "z" : c.value,
+      createdAt: c.invalid ? "not a datetime" : new Date(timeOf(c, slot, version)).toISOString(),
     };
     if (c.negates !== undefined) {
       value.negates = {
@@ -94,12 +118,12 @@ function snapshot(w: World, n: number): FetchedRecord[] {
         cid: cidOf(c.negates.slot, c.negates.version),
       };
     }
-    out.push({ uri: uriOf(w, slot), cid: cidOf(slot, version), value });
+    records.push({ uri: uriOf(w, slot), cid: cidOf(slot, version), value });
   });
-  return out;
+  return { records, stale };
 }
 
-const didOf = (r: FetchedRecord): string => r.uri.split("/")[2] ?? "";
+const didOf = (r: { uri: string }): string => r.uri.split("/")[2] ?? "";
 
 function shuffled<T>(items: readonly T[], seed: number): T[] {
   const out = [...items];
@@ -116,35 +140,162 @@ const records = (views: SubjectView[]): [string, string][] => [...viewRecords(vi
 
 function sequence(w: World): AtReader {
   const reader = new AtReader();
-  w.snapshots.forEach((_, n) => reader.observe(snapshot(w, n), { complete: true }));
+  w.steps.forEach((_, n) => {
+    const { records: rs, stale } = cycle(w, n);
+    reader.observe(rs, { complete: true, stale });
+  });
   return reader;
 }
 
-function current(views: SubjectView[]): unknown[] {
+type Answer = [string, string, unknown, unknown, unknown, boolean];
+
+function current(views: SubjectView[]): Answer[] {
   return views.flatMap((v) =>
     v.keys
-      .filter((k) => k.keepAll.length > 0 || k.latest !== undefined)
-      .map((k) => [v.subject, k.key, k.latest, k.selfFirst, k.keepAll, k.conflict]),
+      .filter((k) => k.latest !== undefined)
+      .map((k): Answer => [v.subject, k.key, k.latest, k.selfFirst, k.keepAll, k.conflict]),
   );
 }
 
-const RUNS = { numRuns: 1000 };
+interface ModelRecord {
+  uri: string;
+  cid: string;
+  did: string;
+  subject: string;
+  key: string;
+  value: string;
+  at: number;
+  negates?: { uri: string; cid: string };
+}
+
+function model(w: World): Answer[] {
+  const admitted = new Map<string, { record: ModelRecord; raw: string }>();
+  let status = new Map<string, { cid: string | null; stale: boolean }>();
+  w.steps.forEach((_, n) => {
+    const { records: rs, stale } = cycle(w, n);
+    const next = new Map<string, { cid: string | null; stale: boolean }>();
+    for (const [uri, s] of status) {
+      if (stale.includes(didOf({ uri }))) next.set(uri, { cid: s.cid, stale: true });
+    }
+    for (const r of rs) {
+      const v = r.value as Record<string, unknown>;
+      const raw = JSON.stringify(v);
+      const key = `${r.uri} ${r.cid}`;
+      const known = admitted.get(key);
+      if (known !== undefined && known.raw !== raw) {
+        next.set(r.uri, { cid: null, stale: false });
+        continue;
+      }
+      next.set(r.uri, { cid: r.cid, stale: false });
+      const at = Date.parse(String(v.createdAt));
+      const negates = v.negates as { uri: string; cid: string } | undefined;
+      const self = negates?.uri === r.uri && negates.cid === r.cid;
+      if (known === undefined && Number.isFinite(at) && !self) {
+        admitted.set(key, {
+          raw,
+          record: {
+            uri: r.uri,
+            cid: r.cid,
+            did: didOf(r),
+            subject: String(v.subject),
+            key: String(v.key),
+            value: String(v.value),
+            at,
+            ...(negates === undefined ? {} : { negates }),
+          },
+        });
+      }
+    }
+    status = next;
+  });
+  const all = [...admitted.values()].map((a) => a.record);
+  const statusOf = (r: ModelRecord) => {
+    const s = status.get(r.uri);
+    if (s === undefined || s.cid !== r.cid) return "other";
+    return s.stale ? "stale" : "live";
+  };
+  const negating = (r: ModelRecord) => statusOf(r) !== "other";
+  const targetOf = (r: ModelRecord) =>
+    r.negates === undefined
+      ? undefined
+      : all.find((t) => t.uri === r.negates?.uri && t.cid === r.negates.cid);
+  const blocked = (r: ModelRecord): boolean => {
+    const path: ModelRecord[] = [];
+    for (let at: ModelRecord | undefined = r; at !== undefined && negating(at);) {
+      if (path.includes(at) || path.length > 32) return true;
+      path.push(at);
+      at = targetOf(at);
+    }
+    return false;
+  };
+  const negator = (m: ModelRecord) =>
+    negating(m) && m.at <= NOW && targetOf(m) !== undefined && !blocked(m);
+  const memo = new Map<ModelRecord, boolean>();
+  const alive = (m: ModelRecord): boolean => {
+    const known = memo.get(m);
+    if (known !== undefined) return known;
+    const result = negator(m) && !all.some((o) => targetOf(o) === m && alive(o));
+    memo.set(m, result);
+    return result;
+  };
+  const hidden = (t: ModelRecord) => all.some((m) => targetOf(m) === t && alive(m));
+  const shown = all.filter((r) => statusOf(r) === "live" && r.at <= NOW && !hidden(r));
+  const groups = new Map<string, ModelRecord[]>();
+  for (const r of shown) {
+    const k = JSON.stringify([r.subject, r.key]);
+    groups.set(k, [...(groups.get(k) ?? []), r]);
+  }
+  const newest = (rs: ModelRecord[]) =>
+    rs.reduce((a, b) => (b.at > a.at ? b : a), rs[0] as ModelRecord);
+  const out: Answer[] = [];
+  for (const [k, rs] of groups) {
+    const [subject, key] = JSON.parse(k) as [string, string];
+    const latest = newest(rs);
+    const own = rs.filter((r) => r.did === subject);
+    const self = own.length > 0 ? newest(own) : latest;
+    const authors = [...new Set(rs.map((r) => r.did))].sort();
+    const keepAll = authors.map((did) => {
+      const n = newest(rs.filter((r) => r.did === did));
+      return { author: did, value: n.value, uri: n.uri };
+    });
+    out.push([
+      subject,
+      key,
+      { value: latest.value, uri: latest.uri },
+      { value: self.value, uri: self.uri },
+      keepAll,
+      new Set(keepAll.map((a) => a.value)).size > 1,
+    ]);
+  }
+  const order = (a: Answer) => JSON.stringify([a[0], a[1]]);
+  return out.sort((a, b) => (order(a) < order(b) ? -1 : 1));
+}
 
 describe("reading is a function of the records, not of how they arrive", () => {
+  it("property M: the current answers equal a naive reference model of the final state (no aliases)", () => {
+    fc.assert(
+      fc.property(world, (w) => {
+        expect(current(almanac(sequence(w), PLAIN))).toEqual(model(w));
+      }),
+      RUNS,
+    );
+  });
+
   it("property A': chunks read as partial snapshots before each complete snapshot change nothing", () => {
     fc.assert(
       fc.property(world, fc.integer({ min: 1, max: 1_000_000 }), (w, seed) => {
         const split = new AtReader();
-        w.snapshots.forEach((_, n) => {
-          const all = shuffled(snapshot(w, n), seed + n);
+        w.steps.forEach((_, n) => {
+          const { records: rs, stale } = cycle(w, n);
+          const all = shuffled(rs, seed + n);
           const cut = seed % (all.length + 1);
           const cut2 = (seed >> 3) % (cut + 1);
           split.observe(all.slice(0, cut2), { complete: false });
           split.observe(all.slice(cut2, cut), { complete: false });
           split.observe(all.slice(cut), { complete: false });
-          split.observe(shuffled(all, seed * 7 + n), { complete: true });
+          split.observe(shuffled(all, seed * 7 + n), { complete: true, stale });
         });
-        expect(records(almanac(split, OPTIONS))).toEqual(records(almanac(sequence(w), OPTIONS)));
+        expect(records(almanac(split, ALIAS))).toEqual(records(almanac(sequence(w), ALIAS)));
       }),
       RUNS,
     );
@@ -154,10 +305,15 @@ describe("reading is a function of the records, not of how they arrive", () => {
     fc.assert(
       fc.property(world, fc.integer({ min: 1, max: 1_000_000 }), (w, seed) => {
         const split = new AtReader();
-        w.snapshots.forEach((_, n) => {
-          const all = shuffled(snapshot(w, n), seed + n);
-          const dids = shuffled(DIDS.slice(0, w.dids), seed + 31 * n);
+        w.steps.forEach((_, n) => {
+          const { records: rs, stale } = cycle(w, n);
+          const all = shuffled(rs, seed + n);
+          const dids = shuffled(
+            DIDS.slice(0, w.dids).filter((d) => !stale.includes(d)),
+            seed + 31 * n,
+          );
           const cut = seed % (dids.length + 1);
+          split.observe([], { complete: false, stale });
           for (const part of [dids.slice(0, cut), dids.slice(cut)]) {
             split.observe(
               all.filter((r) => part.includes(didOf(r))),
@@ -165,20 +321,21 @@ describe("reading is a function of the records, not of how they arrive", () => {
             );
           }
         });
-        expect(records(almanac(split, OPTIONS))).toEqual(records(almanac(sequence(w), OPTIONS)));
+        expect(records(almanac(split, ALIAS))).toEqual(records(almanac(sequence(w), ALIAS)));
       }),
       RUNS,
     );
   });
 
-  it("property B: a fresh reader of the final snapshot gives the same current answers", () => {
+  it("property B: on complete fresh snapshots, a fresh reader of the final one gives the same current answers", () => {
     fc.assert(
       fc.property(world, (w) => {
+        fc.pre(w.steps.every((s) => s.stale.every((b) => !b) && s.mutate.every((b) => !b)));
         const fresh = new AtReader();
-        fresh.observe(snapshot(w, w.snapshots.length - 1), { complete: true });
-        expect(current(almanac(fresh, OPTIONS))).toEqual(current(almanac(sequence(w), OPTIONS)));
+        fresh.observe(cycle(w, w.steps.length - 1).records, { complete: true });
+        expect(current(almanac(fresh, ALIAS))).toEqual(current(almanac(sequence(w), ALIAS)));
       }),
-      RUNS,
+      { ...RUNS, maxSkipsPerRun: 1000 },
     );
   });
 });

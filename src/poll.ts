@@ -13,11 +13,20 @@ export interface RepoSnapshot {
   readonly records: readonly FetchedRecord[];
 }
 
+export interface RepoFailure {
+  readonly rev: string;
+  readonly failures: number;
+  readonly wait: number;
+}
+
 export interface PollState {
   readonly pdsUrl: string;
   readonly collection: string;
   readonly repos: { readonly [did: string]: RepoSnapshot };
+  readonly failures: { readonly [did: string]: RepoFailure };
 }
+
+export const MAX_BACKOFF_CYCLES = 32;
 
 export interface PollResult {
   readonly records: readonly FetchedRecord[];
@@ -170,6 +179,8 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
     });
   }
   const previous = new Map(bound ? Object.entries(options.state?.repos ?? {}) : []);
+  const failedBefore = new Map(bound ? Object.entries(options.state?.failures ?? {}) : []);
+  const failures = new Map<string, RepoFailure>();
   const listed = await listAll(
     options,
     "com.atproto.sync.listRepos",
@@ -221,6 +232,19 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
       fresh.add(did);
       continue;
     }
+    const failed = failedBefore.get(did);
+    const again = failed !== undefined && failed.rev === rev;
+    if (again && failed.wait > 0) {
+      errors.push({
+        stage: "listRecords",
+        did,
+        message: `skipped: rev ${failed.rev} failed ${failed.failures} times; next read in ${failed.wait} cycles`,
+      });
+      stale.add(did);
+      failures.set(did, { ...failed, wait: failed.wait - 1 });
+      if (kept !== undefined) repos.set(did, kept);
+      continue;
+    }
     const read =
       typeof rev === "string" && rev !== ""
         ? await readRepo(options, did)
@@ -229,6 +253,10 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
       errors.push({ stage: "listRecords", did, message: read.error });
       stale.add(did);
       if (kept !== undefined) repos.set(did, kept);
+      if (typeof rev === "string") {
+        const n = again ? failed.failures + 1 : 1;
+        failures.set(did, { rev, failures: n, wait: Math.min(2 ** (n - 1), MAX_BACKOFF_CYCLES) });
+      }
     } else {
       repos.set(did, { rev: rev as string, records: read.records });
       fresh.add(did);
@@ -245,6 +273,7 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
       pdsUrl,
       collection: options.collection,
       repos: Object.fromEntries(dids.map((did) => [did, repos.get(did) as RepoSnapshot])),
+      failures: Object.fromEntries([...failures].sort(([a], [b]) => (a < b ? -1 : 1))),
     },
   };
 }

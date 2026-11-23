@@ -1,4 +1,4 @@
-import { CLAIM_NSID, type FetchedRecord, type StrongRef } from "../../src/index.js";
+import { CLAIM_NSID, msToDatetime, type FetchedRecord, type StrongRef } from "../../src/index.js";
 
 export const AGENT = "did:plc:fixtureagentquill";
 export const FERN = "did:plc:fixtureobserverfern";
@@ -19,7 +19,7 @@ export function claim(
   return {
     uri: `at://${did}/${CLAIM_NSID}/${rkey}`,
     cid,
-    value: { $type: CLAIM_NSID, ...fields, ...extra },
+    value: { $type: CLAIM_NSID, ...fields, createdAt: msToDatetime(fields.createdAt), ...extra },
   };
 }
 

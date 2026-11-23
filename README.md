@@ -4,6 +4,13 @@ A bridge from the AT Protocol to [rhizomatic](https://www.npmjs.com/package/@bom
 It reads small claim records from AT repositories and turns each record into a rhizomatic delta.
 It depends on the published package `@bombadil/rhizomatic@next` and uses only its public exports.
 
+Scope of this version:
+
+- It reads ONE PDS. It polls that PDS with `com.atproto.sync.listRepos` and
+  `com.atproto.repo.listRecords`.
+- It does not use a relay, Jetstream or the firehose.
+- It does not read accounts that are hosted on another PDS.
+
 The package has two layers:
 
 - `src/` is the bridge. It knows records, deltas and AT JSON. It knows no application.
@@ -17,15 +24,15 @@ The package has two layers:
 The Lexicon draft is `src/claim.lexicon.json`. The NSID is a placeholder: `example.rhizomatic.claim`.
 The constants `CLAIM_NSID` and `VIEW_NSID` hold the two NSIDs.
 
-| Field       | Type       | Rule                                                                               |
-| ----------- | ---------- | ---------------------------------------------------------------------------------- |
-| `$type`     | string     | Must be `CLAIM_NSID`.                                                              |
-| `subject`   | string     | At most 128 UTF-8 bytes. Starts with `topic:`, `tool:`, `pds:` or `did:`.          |
-| `key`       | string     | At most 64 UTF-8 bytes. Not empty.                                                 |
-| `value`     | string     | At most 1024 UTF-8 bytes. Not empty.                                               |
-| `negates`   | strong ref | Optional. `{uri, cid}` of another claim record.                                    |
-| `source`    | string     | Optional. At most 2048 UTF-8 bytes. An `https://`, `http://` or `at://` reference. |
-| `createdAt` | integer    | Milliseconds since the Unix epoch. Not negative.                                   |
+| Field       | Type       | Rule                                                                                    |
+| ----------- | ---------- | --------------------------------------------------------------------------------------- |
+| `$type`     | string     | Must be `CLAIM_NSID`.                                                                   |
+| `subject`   | string     | At most 128 UTF-8 bytes. Starts with `topic:`, `tool:`, `pds:` or `did:`.               |
+| `key`       | string     | At most 64 UTF-8 bytes. Not empty.                                                      |
+| `value`     | string     | At most 1024 UTF-8 bytes. Not empty.                                                    |
+| `negates`   | strong ref | Optional. `{uri, cid}` of another claim record.                                         |
+| `source`    | string     | Optional. At most 2048 UTF-8 bytes. An `https://`, `http://` or `at://` reference.      |
+| `createdAt` | datetime   | An AT Protocol datetime string, such as `2026-11-22T10:00:00Z`. A timezone is required. |
 
 Validation is strict. An unknown field, a wrong type, a long string or malformed Unicode is
 rejected with a reason. Nothing is coerced.
@@ -35,7 +42,10 @@ rejected with a reason. Nothing is coerced.
 `mapRecord({uri, cid, value})` is pure. The same input always gives the same delta id.
 
 - The author is the repository DID from the AT URI. The delta is unsigned.
-- `timestamp` and `validFrom` are `createdAt`.
+- `timestamp` and `validFrom` are `createdAt` in whole milliseconds. Finer precision is
+  truncated. An offset such as `+02:00` is applied.
+- Only the AT datetime syntax is accepted. A string that `Date.parse` would guess at, a missing
+  timezone, `-00:00` or an impossible date is rejected.
 - A `subject` pointer files the delta at the subject entity, under the context `key`.
 - A `value` pointer holds the value. An optional `source` pointer holds the source.
 - An `at.record` pointer names the record's AT URI. An `at.cid` pointer holds its CID.
@@ -45,15 +55,20 @@ rejected with a reason. Nothing is coerced.
 The reader also makes negation deltas from `negates` refs. Their author is the DID of the
 negating record.
 
-- Only a `live` record makes negation deltas.
-- It negates every delta of a `live` target: the claim and the target's own negations.
+- A `live` or `stale` record makes negation deltas. A stale record was not read this cycle. Its
+  last admitted version still negates, so a failed read never brings a corrected claim back.
+- It negates every delta of a `live` or `stale` target: the claim and the target's own negations.
 - So a record that negates a negating record reinstates the first target (SPEC-2 §4.3).
-- For a target that is not `live`, it negates only the target's claim.
+- For any other target, it negates only the target's claim.
 - The reader needs that exact URI and CID. Otherwise the ref is `dangling`, reason `unseen`.
 - The reader never guesses a target.
-- A chain of refs through `live` records that loops is `cycle`. One longer than 32 is `too deep`.
+- A chain of refs through `live` or `stale` records that loops is `cycle`. A chain of up to 32
+  refs works. One of 33 or more is `too deep`.
   Such a chain makes no negation.
 - A record may negate an earlier CID at its own URI. It may not negate its own URI and CID.
+- To edit a correction in place, keep `negates` on the ORIGINAL claim. A replacement that
+  negates only its own previous version withdraws the correction, and the first claim answers
+  again. This is reinstatement, and it is intended.
 
 Who may negate whom: any author may negate any claim. The almanac applies no negation trust.
 
@@ -71,7 +86,8 @@ A property test checks this with random records.
 - `options.complete: true` says the records are the whole collection. A URI that is missing is
   `gone`.
 - `options.fresh` lists DIDs whose records are complete in this call. Their missing URIs are `gone`.
-- `options.stale` lists DIDs whose read failed. Their URIs are `stale`.
+- `options.stale` lists DIDs whose read failed. Their URIs are `stale`: their claims give no
+  answer, and their negations stay in force.
 - Other missing URIs keep their status.
 - `statusOf(claim)` answers `live`, `replaced`, `gone`, `ambiguous` or `stale`.
 - Claim deltas are never removed. A replaced or deleted record keeps its claim delta.
@@ -97,8 +113,10 @@ A property test checks this with random records.
   so a rollback is kept as the new revision.
 - The result lists `fresh` DIDs (read now or unchanged) and `stale` DIDs (read failed, or listed
   twice with different entries). It returns records for `fresh` DIDs only.
-- A stale repository keeps its old revision and snapshot in `state`, so the next cycle reads it
-  again.
+- A stale repository keeps its old revision and snapshot in `state`.
+- A read that fails on a `rev` is not tried again every cycle. `state.failures` keeps the `rev`
+  and the count. The next read waits 1, 2, 4, ... cycles, at most 32. A new `rev` is read at once.
+  The repository stays `stale` while it waits.
 - A repository listed with `active: false` is not read. It is `fresh` with no records.
 - `complete` is true when the listing was read to the end. Pass `complete`, `fresh` and `stale`
   to the reader.
@@ -123,13 +141,14 @@ The almanac reads claims and builds one view for each subject. Each key gets thr
 - `selfFirst`: a claim whose author is the subject DID wins. Otherwise the latest.
 - `keepAll`: the current value of each author. Many writes by one author count as one observer.
 
-The answers use only deltas from `live` records that are valid at `now`. This covers claims,
-negations and alias mappings. A deleted negation therefore stops suppressing its target. A
-`stale` record gives no answer until its repository is read again.
+The answers use only claims from `live` records, and negations from `live` or `stale` records,
+that are valid at `now`. Alias mappings follow the same rule. A deleted negation stops
+suppressing its target. A `stale` claim gives no answer until its repository is read again.
 
-Each key also lists its claims, from every record ever read, with author, value, URI, CID,
-`createdAt`, negation and source status. `negated` and `negatedBy` count only negations from live
-records that are valid at `now`. `conflict` is true when the current values of two authors differ.
+Each key also lists its claims: every record ever read with `createdAt <= now`. Each line has the
+author, value, URI, CID, `createdAt` (a datetime string), negation and source status. `negated`
+and `negatedBy` count the same negations as the answers. A subject with no claim at `now` has no
+view. `conflict` is true when the current values of two authors differ.
 
 The rhizomatic library computes the answers. A term selects the current claims at the subject.
 A `pick` Policy, applied with `applyPolicy`, gives `latest` and `selfFirst`. The Schema grammar has no
@@ -147,7 +166,7 @@ It also copies each negation of an alias claim onto the mapping delta, with the 
 - So a stranger's negation does not split a trusted mapping.
 - The closures use the same current deltas as the answers. A mapping dated after `now` merges
   nothing.
-- Each spelling with a current claim gives its closure. Spellings whose closures hold the same
+- Each spelling with a current claim that is not negated gives its closure. Spellings whose closures hold the same
   current spellings share one key, named by the first such spelling.
 - A spelling with no current claim and in no such closure gets its own key, for its history.
 - Each claim keeps its own spelling in the result. Without `aliasTrust`, keys stay apart.
@@ -169,6 +188,7 @@ split or ordered.
 
 ## What is not built
 
+- Only one PDS. No relay, no Jetstream, no firehose, no accounts hosted elsewhere.
 - No writes to any PDS. The almanac prints view records. It does not publish them.
 - No account and no login.
 - No signature bridging. A repository commit is not treated as a delta signature.

@@ -24,7 +24,7 @@ export interface ClaimRecord {
   readonly value: string;
   readonly negates?: StrongRef;
   readonly source?: string;
-  readonly createdAt: number;
+  readonly createdAt: string;
 }
 
 export interface FetchedRecord {
@@ -57,6 +57,44 @@ const RECORD_FIELDS = new Set([
 ]);
 const REF_FIELDS = new Set(["$type", "uri", "cid"]);
 const STRONG_REF_TYPE = "com.atproto.repo.strongRef";
+
+const DATETIME =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,20}))?(Z|[+-]\d{2}:\d{2})$/;
+
+export function datetimeMs(s: string): number | undefined {
+  const m = DATETIME.exec(s);
+  if (m === null || s.length > 64 || s.endsWith("-00:00")) return undefined;
+  const [y, mo, d, h, mi, sec] = m.slice(1, 7).map(Number) as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  const ms = Number((m[7] ?? "").padEnd(3, "0").slice(0, 3));
+  const date = new Date(0);
+  date.setUTCFullYear(y, mo - 1, d);
+  date.setUTCHours(h, mi, sec, ms);
+  const exact =
+    date.getUTCFullYear() === y &&
+    date.getUTCMonth() === mo - 1 &&
+    date.getUTCDate() === d &&
+    date.getUTCHours() === h &&
+    date.getUTCMinutes() === mi &&
+    date.getUTCSeconds() === sec;
+  if (!exact) return undefined;
+  const zone = m[8] ?? "Z";
+  const offset =
+    zone === "Z"
+      ? 0
+      : (zone[0] === "-" ? -1 : 1) * (Number(zone.slice(1, 3)) * 60 + Number(zone.slice(4, 6)));
+  if (zone !== "Z" && (Number(zone.slice(1, 3)) > 23 || Number(zone.slice(4, 6)) > 59))
+    return undefined;
+  return date.getTime() - offset * 60_000;
+}
+
+export const msToDatetime = (ms: number): string => new Date(ms).toISOString();
 
 const utf8Length = (s: string): number => new TextEncoder().encode(s).length;
 const fail = (reason: string): { ok: false; reason: string } => ({ ok: false, reason });
@@ -126,8 +164,8 @@ export function validateClaim(value: unknown): Checked<ClaimRecord> {
   const val = boundedString(value.value, "value", LIMITS.value);
   if (typeof val !== "string") return fail(val.reason);
   const createdAt = value.createdAt;
-  if (typeof createdAt !== "number" || !Number.isSafeInteger(createdAt) || createdAt < 0) {
-    return fail("createdAt must be a non-negative integer of milliseconds");
+  if (typeof createdAt !== "string" || datetimeMs(createdAt) === undefined) {
+    return fail("createdAt must be an AT Protocol datetime string, such as 2026-11-22T10:00:00Z");
   }
   let claim: ClaimRecord = { $type: CLAIM_NSID, subject, key, value: val, createdAt };
   if ("source" in value) {

@@ -32,9 +32,9 @@
             "description": "An https://, http:// or at:// reference that supports the claim."
           },
           "createdAt": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "Milliseconds since the Unix epoch, as claimed by the author."
+            "type": "string",
+            "format": "datetime",
+            "description": "When the author says the claim was made. Read to whole milliseconds."
           }
         }
       }

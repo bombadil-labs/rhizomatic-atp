@@ -6,6 +6,7 @@ import {
   AtReader,
   CLAIM_NSID,
   LIMITS,
+  MAX_NEGATION_CHAIN,
   MAX_RECORD_BYTES,
   ROLES,
   encodeRecord,
@@ -20,7 +21,8 @@ import {
 
 const ALICE = "did:plc:bridgetestalice";
 const BOB = "did:plc:bridgetestbob";
-const base = { $type: CLAIM_NSID, subject: "topic:t", key: "k", value: "v", createdAt: 10 };
+const t = (ms: number): string => new Date(ms).toISOString();
+const base = { $type: CLAIM_NSID, subject: "topic:t", key: "k", value: "v", createdAt: t(10) };
 const rec = (did: string, rkey: string, cid: string, value: object = base): FetchedRecord => ({
   uri: `at://${did}/${CLAIM_NSID}/${rkey}`,
   cid,
@@ -42,12 +44,12 @@ const liveIds = (reader: AtReader): string[] => {
   if (r.sort !== "dset") throw new Error("not a set");
   return r.set.ids();
 };
-const B1 = rec(BOB, "r1", "bafyb", { ...base, value: "w", createdAt: 20 });
-const B1_NEW = rec(BOB, "r1", "bafyc", { ...base, value: "x", createdAt: 30 });
+const B1 = rec(BOB, "r1", "bafyb", { ...base, value: "w", createdAt: t(20) });
+const B1_NEW = rec(BOB, "r1", "bafyc", { ...base, value: "x", createdAt: t(30) });
 const NEG_A1 = rec(BOB, "r2", "bafyd", {
   ...base,
   value: "y",
-  createdAt: 40,
+  createdAt: t(40),
   negates: { uri: A1.uri, cid: A1.cid },
 });
 
@@ -65,16 +67,41 @@ describe("strict claim validation", () => {
     ["a non-object", "text", "record must be an object"],
     ["an unknown field", { ...base, extra: 1 }, "unknown field extra"],
     ["a wrong $type", { ...base, $type: "app.bsky.feed.post" }, "$type must be"],
-    ["a float createdAt", { ...base, createdAt: 1.5 }, "createdAt must be a non-negative integer"],
+    ["a number createdAt", { ...base, createdAt: 10 }, "createdAt must be an AT Protocol datetime"],
     [
-      "a string createdAt",
-      { ...base, createdAt: "10" },
-      "createdAt must be a non-negative integer",
+      "a datetime with no timezone",
+      { ...base, createdAt: "2026-11-22T10:00:00" },
+      "createdAt must be an AT Protocol datetime",
     ],
     [
-      "a negative createdAt",
-      { ...base, createdAt: -1 },
-      "createdAt must be a non-negative integer",
+      "a date that Date.parse would guess at",
+      { ...base, createdAt: "Nov 22 2026" },
+      "createdAt must be an AT Protocol datetime",
+    ],
+    [
+      "an impossible calendar date",
+      { ...base, createdAt: "2026-02-30T10:00:00Z" },
+      "createdAt must be an AT Protocol datetime",
+    ],
+    [
+      "a lower-case t and z",
+      { ...base, createdAt: "2026-11-22t10:00:00z" },
+      "createdAt must be an AT Protocol datetime",
+    ],
+    [
+      "the -00:00 unknown offset",
+      { ...base, createdAt: "2026-11-22T10:00:00-00:00" },
+      "createdAt must be an AT Protocol datetime",
+    ],
+    [
+      "a bare number string createdAt",
+      { ...base, createdAt: "10" },
+      "createdAt must be an AT Protocol datetime",
+    ],
+    [
+      "a date-only createdAt",
+      { ...base, createdAt: "2026-11-22" },
+      "createdAt must be an AT Protocol datetime",
     ],
     ["a number value", { ...base, value: 16 }, "value must be a string"],
     ["an empty key", { ...base, key: "" }, "key must not be empty"],
@@ -148,7 +175,7 @@ describe("strict claim validation", () => {
     for (const f of ["subject", "key", "value", "source"] as const) {
       expect(props[f].maxLength).toBe(LIMITS[f]);
     }
-    expect(props.createdAt.type).toBe("integer");
+    expect([props.createdAt.type, props.createdAt.format]).toEqual(["string", "datetime"]);
   });
 });
 
@@ -171,6 +198,17 @@ describe("record to delta mapping", () => {
       },
       { role: ROLES.cid, target: { kind: "primitive", value: "bafya" } },
     ]);
+  });
+
+  it("reads a datetime with an offset or extra precision to whole milliseconds", () => {
+    const at = (createdAt: string) => {
+      const m = mapRecord({ ...A1, value: { ...base, createdAt } });
+      if (!m.ok) throw new Error(m.reason);
+      return m.value.delta.claims.timestamp;
+    };
+    expect(at("2026-11-22T10:00:00.123456789Z")).toBe(Date.UTC(2026, 10, 22, 10, 0, 0, 123));
+    expect(at("2026-11-22T12:30:00+02:30")).toBe(Date.UTC(2026, 10, 22, 10, 0, 0));
+    expect(at("2026-11-22T10:00:00.9Z")).toBe(Date.UTC(2026, 10, 22, 10, 0, 0, 900));
   });
 
   it("gives a different delta for the same content under a different cid", () => {
@@ -308,7 +346,7 @@ describe("the reader keeps what it has read", () => {
     const reader = new AtReader();
     reader.observe([A1, NEG_A1], { complete: true });
     expect(liveIds(reader)).toEqual([idOf(NEG_A1)]);
-    const broken = { ...NEG_A1, value: { ...(NEG_A1.value as object), createdAt: -1 } };
+    const broken = { ...NEG_A1, value: { ...(NEG_A1.value as object), createdAt: "yesterday" } };
     const replay = reader.observe([A1, broken], { complete: true });
     expect(replay.rejected.map((r) => r.reason)).toEqual([
       "this uri and cid were read before with different content",
@@ -338,7 +376,42 @@ describe("the reader keeps what it has read", () => {
     ]);
   });
 
-  it("a repository read as fresh marks its missing records gone, and a stale one marks its records stale", () => {
+  it("a chain of exactly MAX_NEGATION_CHAIN refs negates, and one more ref is too deep", () => {
+    const chain = (refs: number) =>
+      Array.from({ length: refs + 1 }, (_, i) =>
+        rec(
+          ALICE,
+          `ch${i}`,
+          `bafych${"abcdefghijklmnopqrstuvwxyz234567"[i % 32]}${i >= 32 ? "x" : ""}`,
+          {
+            ...base,
+            value: `v${i}`,
+            ...(i < refs
+              ? {
+                  negates: {
+                    uri: `at://${ALICE}/${CLAIM_NSID}/ch${i + 1}`,
+                    cid: `bafych${"abcdefghijklmnopqrstuvwxyz234567"[(i + 1) % 32]}${i + 1 >= 32 ? "x" : ""}`,
+                  },
+                }
+              : {}),
+          },
+        ),
+      );
+    const exact = new AtReader();
+    const ok = exact.observe(chain(MAX_NEGATION_CHAIN), { complete: true });
+    expect(ok.dangling).toEqual([]);
+    const head = chain(MAX_NEGATION_CHAIN)[0] as FetchedRecord;
+    expect(exact.set.size).toBeGreaterThan(MAX_NEGATION_CHAIN + 1);
+    expect(liveIds(exact)).toContain(idOf(head));
+    const over = new AtReader();
+    const records33 = chain(MAX_NEGATION_CHAIN + 1);
+    const report = over.observe(records33, { complete: true });
+    expect(report.dangling.map((d) => [d.uri, d.reason])).toEqual([
+      [(records33[0] as FetchedRecord).uri, "too deep"],
+    ]);
+  });
+
+  it("a repository read as fresh marks its missing records gone, and a stale one marks its records stale while its negation stays in force", () => {
     const reader = new AtReader();
     reader.observe([A1, B1, NEG_A1], { complete: true });
     reader.observe([A1], { complete: false, fresh: [ALICE], stale: [BOB] });
@@ -347,11 +420,11 @@ describe("the reader keeps what it has read", () => {
       "stale",
       "stale",
     ]);
-    expect(liveIds(reader).sort()).toEqual([idOf(A1), idOf(B1), idOf(NEG_A1)].sort());
+    expect(liveIds(reader).sort()).toEqual([idOf(B1), idOf(NEG_A1)].sort());
   });
 
   it("an invalid replacement marks its predecessor replaced on a complete and on a partial read", () => {
-    const broken = { ...A1, cid: "bafyn", value: { ...base, createdAt: 1.5 } };
+    const broken = { ...A1, cid: "bafyn", value: { ...base, createdAt: "1.5" } };
     for (const complete of [true, false]) {
       const reader = new AtReader();
       reader.observe([A1], { complete: true });
@@ -366,7 +439,7 @@ describe("the reader keeps what it has read", () => {
     const C = rec(ALICE, "r6", "bafys", {
       ...base,
       value: "z",
-      createdAt: 50,
+      createdAt: t(50),
       negates: { uri: NEG_A1.uri, cid: NEG_A1.cid },
     });
     for (const order of [
@@ -600,7 +673,7 @@ describe("pollRepos", () => {
     expect(next.state.repos[BOB]?.rev).toBe("2");
   });
 
-  it("a failed read keeps the old rev and the old snapshot, and the next cycle reads it again", async () => {
+  it("a failed read keeps the old rev and the old snapshot, skips one cycle, and then reads it again", async () => {
     const first = await poll(fakeFetch(two).fetch);
     const changed = {
       [repos()]: { status: 200, body: { repos: [repo(ALICE, "5"), repo(BOB, "1")] } },
@@ -617,8 +690,11 @@ describe("pollRepos", () => {
       ...changed,
       [records(ALICE)]: { status: 200, body: { records: [entry(A2)] } },
     });
-    const retry = await poll(fetch, failing.state);
-    expect(calls).toEqual([repos(), records(ALICE)]);
+    const skipped = await poll(fetch, failing.state);
+    expect(calls).toEqual([repos()]);
+    expect(skipped.stale).toEqual([ALICE]);
+    const retry = await poll(fetch, skipped.state);
+    expect(calls).toEqual([repos(), repos(), records(ALICE)]);
     expect(retry.state.repos[ALICE]?.rev).toBe("5");
     expect(retry.records.map((r) => r.uri)).toEqual([A2.uri]);
   });
@@ -702,6 +778,46 @@ describe("pollRepos", () => {
     expect([next.fresh, next.stale]).toEqual([[BOB], [ALICE]]);
     expect(next.records).toEqual([]);
     expect(next.state.repos[ALICE]?.rev).toBe("1");
+  });
+
+  it("a repository that keeps failing on one rev is retried after 1, 2, 4 cycles, and a new rev resets it", async () => {
+    let state = (await poll(fakeFetch(two).fetch)).state;
+    const failing = {
+      [repos()]: { status: 200, body: { repos: [repo(ALICE, "2"), repo(BOB, "1")] } },
+      [records(ALICE)]: { status: 503 },
+    } as Record<string, Reply>;
+    const reads: number[] = [];
+    for (let cycle = 0; cycle < 8; cycle++) {
+      const { fetch, calls } = fakeFetch(failing);
+      const result = await poll(fetch, state);
+      expect(result.stale).toEqual([ALICE]);
+      reads.push(calls.filter((c) => c === records(ALICE)).length);
+      state = result.state;
+    }
+    expect(reads).toEqual([1, 0, 1, 0, 0, 1, 0, 0]);
+    expect(state.repos[ALICE]?.rev).toBe("1");
+    const { fetch, calls } = fakeFetch({
+      [repos()]: { status: 200, body: { repos: [repo(ALICE, "3"), repo(BOB, "1")] } },
+      [records(ALICE)]: { status: 200, body: { records: [entry(A2)] } },
+    });
+    const reset = await poll(fetch, state);
+    expect(calls).toEqual([repos(), records(ALICE)]);
+    expect([reset.fresh, reset.stale, reset.state.failures]).toEqual([[ALICE, BOB], [], {}]);
+  });
+
+  it("the backoff waits at most 32 cycles", async () => {
+    let state: PollState = {
+      pdsUrl: "https://pds.test",
+      collection: CLAIM_NSID,
+      repos: {},
+      failures: { [ALICE]: { rev: "2", failures: 9, wait: 0 } },
+    };
+    const failing = {
+      [repos()]: { status: 200, body: { repos: [repo(ALICE, "2")] } },
+      [records(ALICE)]: { status: 503 },
+    } as Record<string, Reply>;
+    state = (await poll(fakeFetch(failing).fetch, state)).state;
+    expect(state.failures[ALICE]).toEqual({ rev: "2", failures: 10, wait: 32 });
   });
 
   it("does not read an inactive repository and drops its snapshot", async () => {

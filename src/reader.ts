@@ -32,7 +32,10 @@ export interface ObserveOptions {
   readonly stale?: readonly string[];
 }
 
-type Seen = string | null | "stale";
+interface Seen {
+  readonly cid: string | null;
+  readonly stale: boolean;
+}
 
 const AMBIGUOUS = "uri appears with more than one cid in one snapshot";
 const CHANGED = "this uri and cid were read before with different content";
@@ -80,16 +83,16 @@ export class AtReader {
       const raw = rawOf(first.value);
       const known = this.admitted.get(refKey({ uri, cid }));
       if (group.some((r) => String(r.cid) !== cid || rawOf(r.value) !== raw)) {
-        listed.set(uri, null);
+        listed.set(uri, { cid: null, stale: false });
         reject(AMBIGUOUS);
         continue;
       }
       if (known !== undefined && known.raw !== raw) {
-        listed.set(uri, null);
+        listed.set(uri, { cid: null, stale: false });
         reject(CHANGED);
         continue;
       }
-      listed.set(uri, stale.has(didOf(uri)) ? "stale" : cid);
+      listed.set(uri, { cid, stale: stale.has(didOf(uri)) });
       if (known !== undefined) continue;
       const mapped = mapRecord(first);
       if (mapped.ok) this.admitted.set(refKey({ uri, cid }), { claim: mapped.value, raw });
@@ -98,7 +101,8 @@ export class AtReader {
     for (const uri of [...this.seen.keys()]) {
       if (listed.has(uri)) continue;
       const did = didOf(uri);
-      if (stale.has(did)) this.seen.set(uri, "stale");
+      const was = this.seen.get(uri);
+      if (stale.has(did) && was !== undefined) this.seen.set(uri, { cid: was.cid, stale: true });
       else if (options.complete || fresh.has(did)) this.seen.delete(uri);
     }
     for (const [uri, status] of listed) this.seen.set(uri, status);
@@ -111,7 +115,7 @@ export class AtReader {
   }
 
   private derive(): void {
-    const live = (c: MappedClaim) => this.statusOf(c) === "live";
+    const negating = (c: MappedClaim) => this.negates(c);
     const targetOf = (c: MappedClaim) =>
       c.record.negates === undefined
         ? undefined
@@ -119,13 +123,13 @@ export class AtReader {
     const blocked = new Map<string, Dangling["reason"]>();
     for (const { claim } of this.admitted.values()) {
       const path = new Set<string>();
-      for (let at = live(claim) ? claim : undefined; at !== undefined;) {
+      for (let at = negating(claim) ? claim : undefined; at !== undefined;) {
         if (path.has(refKey(at))) blocked.set(refKey(claim), "cycle");
-        else if (path.size >= MAX_NEGATION_CHAIN) blocked.set(refKey(claim), "too deep");
+        else if (path.size > MAX_NEGATION_CHAIN) blocked.set(refKey(claim), "too deep");
         if (blocked.has(refKey(claim))) break;
         path.add(refKey(at));
         const next = targetOf(at);
-        at = next !== undefined && live(next) ? next : undefined;
+        at = next !== undefined && negating(next) ? next : undefined;
       }
     }
     const dangling: Dangling[] = [];
@@ -136,11 +140,11 @@ export class AtReader {
       const out: Delta[] = [claim.delta];
       const ref = claim.record.negates;
       const target = targetOf(claim);
-      if (ref !== undefined && live(claim)) {
+      if (ref !== undefined && negating(claim)) {
         const reason = blocked.get(refKey(claim)) ?? (target === undefined ? "unseen" : undefined);
         if (reason !== undefined) dangling.push({ uri: claim.uri, cid: claim.cid, ref, reason });
         else if (target !== undefined) {
-          for (const d of live(target) ? deltasOf(target) : [target.delta]) {
+          for (const d of negating(target) ? deltasOf(target) : [target.delta]) {
             out.push(negationDelta(claim, d.id));
           }
         }
@@ -167,9 +171,20 @@ export class AtReader {
   statusOf(claim: { uri: string; cid: string }): SourceStatus {
     const now = this.seen.get(claim.uri);
     if (now === undefined) return "gone";
-    if (now === null) return "ambiguous";
-    if (now === "stale") return "stale";
-    return now === claim.cid ? "live" : "replaced";
+    if (now.cid === null) return "ambiguous";
+    if (now.cid !== claim.cid) return "replaced";
+    return now.stale ? "stale" : "live";
+  }
+
+  private negates(claim: MappedClaim): boolean {
+    const status = this.statusOf(claim);
+    return status === "live" || status === "stale";
+  }
+
+  counts(deltaId: string): boolean {
+    const record = this.recordOf(deltaId);
+    if (record === undefined) return false;
+    return record.delta.id === deltaId ? this.statusOf(record) === "live" : this.negates(record);
   }
 
   isLive(deltaId: string): boolean {

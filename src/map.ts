@@ -2,6 +2,7 @@ import { makeDelta, type Delta, type Pointer } from "@bombadil/rhizomatic";
 import {
   CLAIM_NSID,
   checkCid,
+  datetimeMs,
   parseAtUri,
   validateClaim,
   type Checked,
@@ -28,6 +29,7 @@ export interface MappedClaim {
   readonly cid: string;
   readonly author: string;
   readonly record: ClaimRecord;
+  readonly at: number;
   readonly delta: Delta;
 }
 
@@ -65,15 +67,16 @@ export function mapRecord(input: FetchedRecord): Checked<MappedClaim> {
     ...provenance(input.uri, cid.value, RECORD_CONTEXTS.claim),
   ];
   const author = uri.value.did;
-  const delta = makeDelta({ author, timestamp: r.createdAt, validFrom: r.createdAt, pointers });
-  return { ok: true, value: { uri: input.uri, cid: cid.value, author, record: r, delta } };
+  const at = datetimeMs(r.createdAt) as number;
+  const delta = makeDelta({ author, timestamp: at, validFrom: at, pointers });
+  return { ok: true, value: { uri: input.uri, cid: cid.value, author, record: r, at, delta } };
 }
 
 export function negationDelta(claim: MappedClaim, targetId: string): Delta {
   return makeDelta({
     author: claim.author,
-    timestamp: claim.record.createdAt,
-    validFrom: claim.record.createdAt,
+    timestamp: claim.at,
+    validFrom: claim.at,
     pointers: [
       { role: ROLES.negates, target: { kind: "delta", deltaRef: { delta: targetId } } },
       ...provenance(claim.uri, claim.cid, RECORD_CONTEXTS.negation),
