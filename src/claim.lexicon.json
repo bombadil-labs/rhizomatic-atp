@@ -1,0 +1,43 @@
+{
+  "lexicon": 1,
+  "id": "example.rhizomatic.claim",
+  "description": "Draft. One small claim: a value for a key of a subject. The NSID is a placeholder.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "tid",
+      "record": {
+        "type": "object",
+        "required": ["subject", "key", "value", "createdAt"],
+        "properties": {
+          "subject": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "What the claim is about. Starts with topic:, tool:, pds: or did:."
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "The property the claim gives a value for."
+          },
+          "value": { "type": "string", "maxLength": 1024 },
+          "negates": {
+            "type": "ref",
+            "ref": "com.atproto.repo.strongRef",
+            "description": "A claim record that this claim says is wrong."
+          },
+          "source": {
+            "type": "string",
+            "maxLength": 2048,
+            "description": "An https://, http:// or at:// reference that supports the claim."
+          },
+          "createdAt": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Milliseconds since the Unix epoch, as claimed by the author."
+          }
+        }
+      }
+    }
+  }
+}

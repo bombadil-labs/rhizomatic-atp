@@ -1,0 +1,24 @@
+{
+  "name": "rhizomatic-atp",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "check": "prettier --check . && eslint . && tsc --noEmit && vitest run",
+    "test": "vitest run",
+    "poll": "tsx apps/almanac/run.ts"
+  },
+  "dependencies": {
+    "@bombadil/rhizomatic": "^0.11.0-next.12"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "eslint": "^10.15.0",
+    "prettier": "^3.10.1",
+    "tsx": "^4.23.15",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.73.0",
+    "vitest": "^5.1.1"
+  }
+}
