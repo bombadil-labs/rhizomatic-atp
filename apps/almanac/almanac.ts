@@ -240,6 +240,9 @@ export function almanac(reader: AtReader, options: AlmanacOptions): SubjectView[
   const isClaim = (d: Delta) => subjectOf(d) !== undefined && negatedId(d) === undefined;
   const live = reader.set.filtered((d) => reader.isLive(d.id));
   const current = trust === undefined ? live : live.union(DeltaSet.from(aliasDeltas(live)));
+  const validNow = evalTerm(parseTerm("input"), current, options.now);
+  if (validNow.sort !== "dset") throw new Error("the input term did not give a delta set");
+  const valid = validNow.set;
   const historySet = reader.set.filtered((d) => isClaim(d) || reader.isLive(d.id));
   const witnesses = negationWitnesses(deltaSource(historySet), options.now, () => true);
   const subjects = new Set<string>();
@@ -251,17 +254,28 @@ export function almanac(reader: AtReader, options: AlmanacOptions): SubjectView[
     const history = hviewOf(HISTORY, historySet, options.now, subject);
     const read: Read = { reader, current, history, witnesses, subject, now: options.now, trust };
     const spellings = [...history.props.keys()].sort(cmp);
+    const liveSpellings = spellings.filter((s) =>
+      (history.props.get(s) ?? []).some((e) => reader.isLive(e.delta.id)),
+    );
     const groups = new Map<string, { name: string; members: string[] }>();
-    for (const spelling of spellings) {
+    for (const spelling of liveSpellings) {
       const closure =
         trust === undefined
           ? [spelling]
-          : aliasClosure(current, { name: spelling, trust: trust.pred }, subject);
+          : aliasClosure(valid, { name: spelling, trust: trust.pred }, subject);
       const members = spellings.filter((s) => closure.includes(s));
-      const id = members.join("\n");
-      if (!groups.has(id)) groups.set(id, { name: spelling, members });
+      const id = JSON.stringify(members.filter((s) => liveSpellings.includes(s)));
+      const group = groups.get(id);
+      if (group === undefined) groups.set(id, { name: spelling, members });
+      else group.members = [...new Set([...group.members, ...members])].sort(cmp);
     }
-    const keys = [...groups.values()].map((g) => keyView(read, g.name, g.members));
+    const grouped = new Set([...groups.values()].flatMap((g) => g.members));
+    for (const s of spellings) {
+      if (!grouped.has(s)) groups.set(JSON.stringify(["history", s]), { name: s, members: [s] });
+    }
+    const keys = [...groups.values()]
+      .sort((a, b) => cmp(a.name, b.name))
+      .map((g) => keyView(read, g.name, g.members));
     return { subject, aliasing: trust !== undefined, keys };
   });
 }

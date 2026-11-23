@@ -452,4 +452,60 @@ describe("review round 1", () => {
       expect(k.claims.map((c) => c.spelling)).toEqual(k.spellings);
     }
   });
+
+  it("a mapping dated after now does not merge keys today", () => {
+    const on = (rkey: string, n: number, key: string) =>
+      claim(FERN, rkey, cidFor(n), { subject: "topic:z", key, value: key, createdAt: 10 + n });
+    const alias = (rkey: string, n: number, value: string, createdAt: number) =>
+      claim(HERON, rkey, cidFor(n), { subject: "topic:s1", key: "alias", value, createdAt });
+    const tomorrow = read([
+      on("3lza", 1, "a"),
+      on("3lzb", 2, "b"),
+      alias("3lsa", 3, "a", NOW + 1),
+      alias("3lsb", 4, "b", NOW + 1),
+    ]);
+    expect(keys(tomorrow, "topic:z", { aliasTrust: [HERON] })).toEqual(["a", "b"]);
+    const a = keyOf(tomorrow, "topic:z", "a", { aliasTrust: [HERON] });
+    expect([a.latest?.value, a.spellings, a.claims.length]).toEqual(["a", ["a"], 1]);
+    const today = read([
+      on("3lza", 1, "a"),
+      on("3lzb", 2, "b"),
+      alias("3lsa", 3, "a", 1),
+      alias("3lsb", 4, "b", 1),
+    ]);
+    expect(keys(today, "topic:z", { aliasTrust: [HERON] })).toEqual(["a"]);
+  });
+
+  it("an aliased pair and a literal key that joins their names stay two keys", () => {
+    const on = (rkey: string, n: number, key: string) =>
+      claim(FERN, rkey, cidFor(n), { subject: "topic:z", key, value: "v", createdAt: 10 + n });
+    const alias = (rkey: string, n: number, value: string) =>
+      claim(HERON, rkey, cidFor(n), { subject: "topic:s1", key: "alias", value, createdAt: 1 });
+    const reader = read([
+      on("3lza", 1, "a"),
+      on("3lzb", 2, "b"),
+      on("3lzab", 3, "a\nb"),
+      alias("3lsa", 4, "a"),
+      alias("3lsb", 5, "b"),
+    ]);
+    const view = almanac(reader, { now: NOW, aliasTrust: [HERON] }).find(
+      (v) => v.subject === "topic:z",
+    );
+    expect(view?.keys.map((k) => [k.key, k.spellings])).toEqual([
+      ["a", ["a", "b"]],
+      ["a\nb", ["a\nb"]],
+    ]);
+  });
+
+  it("a stale source is kept in history, marked stale, and gives no current answer", () => {
+    const reader = read(FIRST_SNAPSHOT);
+    reader.observe([], { complete: false, stale: [GROVE] });
+    const blob = keyOf(reader, "pds:example.test", "max_blob_kb");
+    expect(blob.latest).toEqual({ value: "1000", uri: BLOB_SMALL.uri });
+    expect(blob.conflict).toBe(false);
+    expect(blob.claims.map((c) => [c.uri, c.source])).toEqual([
+      [BLOB_SMALL.uri, "live"],
+      [BLOB_LARGE.uri, "stale"],
+    ]);
+  });
 });

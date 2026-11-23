@@ -26,7 +26,11 @@ const polled = await pollRepos({
 if (statePath !== undefined) writeFileSync(statePath, JSON.stringify(polled.state));
 for (const e of polled.errors) process.stderr.write(`poll error (${e.stage}): ${e.message}\n`);
 const reader = new AtReader();
-const report = reader.observe(polled.records, { complete: polled.complete });
+const report = reader.observe(polled.records, {
+  complete: polled.complete,
+  fresh: polled.fresh,
+  stale: polled.stale,
+});
 for (const r of report.rejected) process.stderr.write(`rejected ${r.uri}: ${r.reason}\n`);
 for (const d of report.dangling) {
   process.stderr.write(`dangling (${d.reason}) ${d.uri} -> ${d.ref.uri}\n`);

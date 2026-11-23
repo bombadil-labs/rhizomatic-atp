@@ -1,9 +1,9 @@
 import { DeltaSet, type Delta, type DeltaSource } from "@bombadil/rhizomatic";
 import { encodeRecord, type AtValue } from "./atjson.js";
-import type { FetchedRecord, StrongRef } from "./lexicon.js";
+import { parseAtUri, type FetchedRecord, type StrongRef } from "./lexicon.js";
 import { mapRecord, negationDelta, refKey, type MappedClaim } from "./map.js";
 
-export type SourceStatus = "live" | "replaced" | "gone" | "ambiguous";
+export type SourceStatus = "live" | "replaced" | "gone" | "ambiguous" | "stale";
 
 export const MAX_NEGATION_CHAIN = 32;
 
@@ -26,129 +26,149 @@ export interface ObserveReport {
   readonly dangling: readonly Dangling[];
 }
 
-const AMBIGUOUS = "uri appears with more than one cid in one snapshot";
+export interface ObserveOptions {
+  readonly complete: boolean;
+  readonly fresh?: readonly string[];
+  readonly stale?: readonly string[];
+}
 
-function rawOf(value: unknown): string | undefined {
+type Seen = string | null | "stale";
+
+const AMBIGUOUS = "uri appears with more than one cid in one snapshot";
+const CHANGED = "this uri and cid were read before with different content";
+
+function rawOf(value: unknown): string {
   try {
     return encodeRecord(value as { [key: string]: AtValue });
   } catch {
-    return undefined;
+    return "\0unencodable";
   }
 }
 
-export class AtReader {
-  readonly set = new DeltaSet();
-  private readonly byRef = new Map<string, { claim: MappedClaim; raw: string | undefined }>();
-  private readonly recordOfDelta = new Map<string, MappedClaim>();
-  private observed = new Map<string, string | null>();
+const didOf = (uri: string): string => {
+  const parsed = parseAtUri(uri);
+  return parsed.ok ? parsed.value.did : "";
+};
 
-  observe(records: readonly FetchedRecord[], options: { complete: boolean }): ObserveReport {
-    const added: string[] = [];
+export class AtReader {
+  private readonly admitted = new Map<string, { claim: MappedClaim; raw: string }>();
+  private readonly seen = new Map<string, Seen>();
+  private derived = { set: new DeltaSet(), recordOf: new Map<string, MappedClaim>() };
+  private dangling: readonly Dangling[] = [];
+
+  get set(): DeltaSet {
+    return this.derived.set;
+  }
+
+  observe(records: readonly FetchedRecord[], options: ObserveOptions): ObserveReport {
+    const before = new Set(this.set.ids());
     const rejected: Rejection[] = [];
+    const stale = new Set(options.stale ?? []);
+    const fresh = new Set(options.fresh ?? []);
     const groups = new Map<string, FetchedRecord[]>();
     for (const input of records) {
       const uri = String(input.uri);
       groups.set(uri, [...(groups.get(uri) ?? []), input]);
     }
-    const seen = new Map<string, string | null>();
+    const listed = new Map<string, Seen>();
     for (const [uri, group] of groups) {
-      const reject = (r: FetchedRecord, reason: string) =>
-        rejected.push({ uri, cid: String(r.cid), reason });
-      const cids = new Set(group.map((r) => String(r.cid)));
-      const raws = new Set(group.map((r) => rawOf(r.value) ?? "\0"));
-      if (cids.size > 1 || raws.size > 1) {
-        seen.set(uri, null);
-        for (const r of group) reject(r, AMBIGUOUS);
+      const reject = (reason: string) => {
+        for (const r of group) rejected.push({ uri, cid: String(r.cid), reason });
+      };
+      const first = group[0] as FetchedRecord;
+      const cid = String(first.cid);
+      const raw = rawOf(first.value);
+      const known = this.admitted.get(refKey({ uri, cid }));
+      if (group.some((r) => String(r.cid) !== cid || rawOf(r.value) !== raw)) {
+        listed.set(uri, null);
+        reject(AMBIGUOUS);
         continue;
       }
-      const input = group[0] as FetchedRecord;
-      seen.set(uri, String(input.cid));
-      const mapped = mapRecord(input);
-      if (!mapped.ok) {
-        reject(input, mapped.reason);
+      if (known !== undefined && known.raw !== raw) {
+        listed.set(uri, null);
+        reject(CHANGED);
         continue;
       }
-      const claim = mapped.value;
-      const raw = rawOf(input.value);
-      const known = this.byRef.get(refKey(claim));
-      if (known !== undefined && (known.claim.delta.id !== claim.delta.id || known.raw !== raw)) {
-        seen.set(uri, null);
-        reject(input, "this uri and cid were read before with different content");
-        continue;
-      }
-      this.byRef.set(refKey(claim), { claim, raw });
-      this.recordOfDelta.set(claim.delta.id, claim);
-      if (this.set.add(claim.delta)) added.push(claim.delta.id);
+      listed.set(uri, stale.has(didOf(uri)) ? "stale" : cid);
+      if (known !== undefined) continue;
+      const mapped = mapRecord(first);
+      if (mapped.ok) this.admitted.set(refKey({ uri, cid }), { claim: mapped.value, raw });
+      else reject(mapped.reason);
     }
-    if (options.complete) this.observed = seen;
-    else for (const [uri, cid] of seen) this.observed.set(uri, cid);
-    const dangling = this.resolveNegations(added);
-    return { added, rejected: rejected.sort(byUriCid), dangling: dangling.sort(byUriCid) };
+    for (const uri of [...this.seen.keys()]) {
+      if (listed.has(uri)) continue;
+      const did = didOf(uri);
+      if (stale.has(did)) this.seen.set(uri, "stale");
+      else if (options.complete || fresh.has(did)) this.seen.delete(uri);
+    }
+    for (const [uri, status] of listed) this.seen.set(uri, status);
+    this.derive();
+    return {
+      added: this.set.ids().filter((id) => !before.has(id)),
+      rejected: rejected.sort(byUriCid),
+      dangling: this.dangling,
+    };
   }
 
-  private blockedChains(): Map<string, Dangling["reason"]> {
+  private derive(): void {
+    const live = (c: MappedClaim) => this.statusOf(c) === "live";
+    const targetOf = (c: MappedClaim) =>
+      c.record.negates === undefined
+        ? undefined
+        : this.admitted.get(refKey(c.record.negates))?.claim;
     const blocked = new Map<string, Dangling["reason"]>();
-    for (const { claim } of this.byRef.values()) {
+    for (const { claim } of this.admitted.values()) {
       const path = new Set<string>();
-      let at: MappedClaim | undefined = claim;
-      while (at?.record.negates !== undefined) {
-        if (path.has(refKey(at))) {
-          blocked.set(refKey(claim), "cycle");
-          break;
-        }
-        if (path.size >= MAX_NEGATION_CHAIN) {
-          blocked.set(refKey(claim), "too deep");
-          break;
-        }
+      for (let at = live(claim) ? claim : undefined; at !== undefined;) {
+        if (path.has(refKey(at))) blocked.set(refKey(claim), "cycle");
+        else if (path.size >= MAX_NEGATION_CHAIN) blocked.set(refKey(claim), "too deep");
+        if (blocked.has(refKey(claim))) break;
         path.add(refKey(at));
-        at = this.byRef.get(refKey(at.record.negates))?.claim;
+        const next = targetOf(at);
+        at = next !== undefined && live(next) ? next : undefined;
       }
     }
-    return blocked;
-  }
-
-  private resolveNegations(added: string[]): Dangling[] {
     const dangling: Dangling[] = [];
-    const blocked = this.blockedChains();
     const memo = new Map<string, readonly Delta[]>();
     const deltasOf = (claim: MappedClaim): readonly Delta[] => {
-      const key = refKey(claim);
-      const done = memo.get(key);
+      const done = memo.get(refKey(claim));
       if (done !== undefined) return done;
       const out: Delta[] = [claim.delta];
       const ref = claim.record.negates;
-      const reason = blocked.get(key);
-      if (ref !== undefined && reason !== undefined) {
-        dangling.push({ uri: claim.uri, cid: claim.cid, ref, reason });
-      } else if (ref !== undefined) {
-        const target = this.byRef.get(refKey(ref))?.claim;
-        if (target === undefined) {
-          dangling.push({ uri: claim.uri, cid: claim.cid, ref, reason: "unseen" });
-        } else {
-          for (const d of deltasOf(target)) out.push(negationDelta(claim, d.id));
+      const target = targetOf(claim);
+      if (ref !== undefined && live(claim)) {
+        const reason = blocked.get(refKey(claim)) ?? (target === undefined ? "unseen" : undefined);
+        if (reason !== undefined) dangling.push({ uri: claim.uri, cid: claim.cid, ref, reason });
+        else if (target !== undefined) {
+          for (const d of live(target) ? deltasOf(target) : [target.delta]) {
+            out.push(negationDelta(claim, d.id));
+          }
         }
       }
-      memo.set(key, out);
+      memo.set(refKey(claim), out);
       return out;
     };
-    for (const { claim } of this.byRef.values()) {
+    const set = new DeltaSet();
+    const recordOf = new Map<string, MappedClaim>();
+    for (const { claim } of this.admitted.values()) {
       for (const d of deltasOf(claim)) {
-        if (d.id === claim.delta.id) continue;
-        this.recordOfDelta.set(d.id, claim);
-        if (this.set.add(d)) added.push(d.id);
+        set.add(d);
+        recordOf.set(d.id, claim);
       }
     }
-    return dangling;
+    this.derived = { set, recordOf };
+    this.dangling = dangling.sort(byUriCid);
   }
 
   recordOf(deltaId: string): MappedClaim | undefined {
-    return this.recordOfDelta.get(deltaId);
+    return this.derived.recordOf.get(deltaId);
   }
 
   statusOf(claim: { uri: string; cid: string }): SourceStatus {
-    const now = this.observed.get(claim.uri);
+    const now = this.seen.get(claim.uri);
     if (now === undefined) return "gone";
     if (now === null) return "ambiguous";
+    if (now === "stale") return "stale";
     return now === claim.cid ? "live" : "replaced";
   }
 

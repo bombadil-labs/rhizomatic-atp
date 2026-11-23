@@ -17,18 +17,18 @@ The package has two layers:
 The Lexicon draft is `src/claim.lexicon.json`. The NSID is a placeholder: `example.rhizomatic.claim`.
 The constants `CLAIM_NSID` and `VIEW_NSID` hold the two NSIDs.
 
-| Field       | Type       | Rule                                                                         |
-| ----------- | ---------- | ---------------------------------------------------------------------------- |
-| `$type`     | string     | Must be `CLAIM_NSID`.                                                        |
-| `subject`   | string     | At most 128 UTF-8 bytes. Starts with `topic:`, `tool:`, `pds:` or `did:`.    |
-| `key`       | string     | At most 64 UTF-8 bytes. Not empty.                                           |
-| `value`     | string     | At most 1024 UTF-8 bytes. Not empty.                                         |
-| `negates`   | strong ref | Optional. `{uri, cid}` of another claim record.                              |
-| `source`    | string     | Optional. At most 2048 bytes. An `https://`, `http://` or `at://` reference. |
-| `createdAt` | integer    | Milliseconds since the Unix epoch. Not negative.                             |
+| Field       | Type       | Rule                                                                               |
+| ----------- | ---------- | ---------------------------------------------------------------------------------- |
+| `$type`     | string     | Must be `CLAIM_NSID`.                                                              |
+| `subject`   | string     | At most 128 UTF-8 bytes. Starts with `topic:`, `tool:`, `pds:` or `did:`.          |
+| `key`       | string     | At most 64 UTF-8 bytes. Not empty.                                                 |
+| `value`     | string     | At most 1024 UTF-8 bytes. Not empty.                                               |
+| `negates`   | strong ref | Optional. `{uri, cid}` of another claim record.                                    |
+| `source`    | string     | Optional. At most 2048 UTF-8 bytes. An `https://`, `http://` or `at://` reference. |
+| `createdAt` | integer    | Milliseconds since the Unix epoch. Not negative.                                   |
 
-Validation is strict. An unknown field, a wrong type or a long string is rejected with a reason.
-Nothing is coerced.
+Validation is strict. An unknown field, a wrong type, a long string or malformed Unicode is
+rejected with a reason. Nothing is coerced.
 
 ### How a record maps to a delta
 
@@ -42,28 +42,44 @@ Nothing is coerced.
 - A `negates` ref is also kept in the claim delta, as `at.negates.uri` and `at.negates.cid`.
 - So a View at the subject shows the value, the AT URI and the CID of each claim.
 
-A `negates` ref also gives negation deltas. Their author is the DID of the negating record.
+The reader also makes negation deltas from `negates` refs. Their author is the DID of the
+negating record.
 
-- They negate every delta of the referenced record: its claim and its own negations.
+- Only a `live` record makes negation deltas.
+- It negates every delta of a `live` target: the claim and the target's own negations.
 - So a record that negates a negating record reinstates the first target (SPEC-2 §4.3).
-- The reader makes them only when it has read that exact URI and CID.
-- Otherwise the ref is reported as `dangling` with the reason `unseen`. The reader never guesses.
-- A chain of refs that loops is reported as `cycle`. A chain longer than 32 is `too deep`.
+- For a target that is not `live`, it negates only the target's claim.
+- The reader needs that exact URI and CID. Otherwise the ref is `dangling`, reason `unseen`.
+- The reader never guesses a target.
+- A chain of refs through `live` records that loops is `cycle`. One longer than 32 is `too deep`.
+  Such a chain makes no negation.
 - A record may negate an earlier CID at its own URI. It may not negate its own URI and CID.
 
 Who may negate whom: any author may negate any claim. The almanac applies no negation trust.
 
 ### What the reader keeps
 
-`AtReader.observe(records, {complete})` reads one snapshot of the collection.
+`AtReader.observe(records, options)` reads records. It keeps two things:
 
-- It adds each new delta to its delta set. Reading the same URI and CID again adds nothing.
-- It never removes a delta. A replaced record keeps its old delta. A deleted record keeps its delta.
-- `statusOf(claim)` answers `live`, `replaced`, `gone` or `ambiguous` from the last snapshot.
+- Every record version it ever admitted. A version is a URI and a CID.
+- The latest known status of each URI.
+
+Everything else is computed again from these two on each call: the delta set, the negation
+deltas and the `dangling` report. So the result does not depend on how the reads were split.
+A property test checks this with random records.
+
+- `options.complete: true` says the records are the whole collection. A URI that is missing is
+  `gone`.
+- `options.fresh` lists DIDs whose records are complete in this call. Their missing URIs are `gone`.
+- `options.stale` lists DIDs whose read failed. Their URIs are `stale`.
+- Other missing URIs keep their status.
+- `statusOf(claim)` answers `live`, `replaced`, `gone`, `ambiguous` or `stale`.
+- Claim deltas are never removed. A replaced or deleted record keeps its claim delta.
 - An invalid record still counts as seen. So its valid predecessor is `replaced`.
-- Pass `complete: false` for a partial snapshot. Then no record is marked `gone`.
-- A URI listed with two CIDs or two contents in one snapshot is `ambiguous`. All its records are rejected.
-- A known URI and CID that come back with different content are rejected. The URI is `ambiguous`.
+- A URI listed with two CIDs or two contents in one call is `ambiguous`. All its records are
+  rejected.
+- A known URI and CID that come back with different content are rejected. The URI is
+  `ambiguous`. The comparison is made before validation.
 
 ### Fetching
 
@@ -71,12 +87,22 @@ Who may negate whom: any author may negate any claim. The almanac applies no neg
 `limit=1000`. Then it calls `com.atproto.repo.listRecords` for each new or changed repository.
 
 - `fetch` is injected. The tests use a fake.
-- `state` keeps each repository's `rev` and its last complete snapshot, also an empty one.
-- A repository whose `rev` did not change is not read again. A quiet cycle costs only the `listRepos` pages.
-- A `rev` moves forward only after the read of that repository succeeded.
-- A repository that leaves a complete listing is dropped. After a failed listing, nothing is dropped.
-- A repository listed with `active: false` is not read, and its snapshot is dropped.
-- `complete` is true only when the listing and every read succeeded. Pass it to the reader.
+- `state` is bound to the normalized PDS URL and the collection. Other state is reported and
+  ignored.
+- `state` keeps, for each repository, the last revision that was read with success and that
+  snapshot. An empty snapshot is kept too.
+- A repository whose `rev` equals the kept `rev` is not read again. A quiet cycle costs only the
+  `listRepos` pages.
+- Any other `rev` causes a read, also a lower one. A successful read replaces the kept revision,
+  so a rollback is kept as the new revision.
+- The result lists `fresh` DIDs (read now or unchanged) and `stale` DIDs (read failed, or listed
+  twice with different entries). It returns records for `fresh` DIDs only.
+- A stale repository keeps its old revision and snapshot in `state`, so the next cycle reads it
+  again.
+- A repository listed with `active: false` is not read. It is `fresh` with no records.
+- `complete` is true when the listing was read to the end. Pass `complete`, `fresh` and `stale`
+  to the reader.
+- After a failed listing, repositories that were not listed stay in `state`.
 - It follows cursors through empty pages. It stops on a repeated cursor and reports it.
 - Each page is bounded in bytes (4,000,000 by default) and in items (the requested limit).
 - It reports HTTP errors, non-JSON pages, malformed pages and records outside their repository.
@@ -86,26 +112,27 @@ Who may negate whom: any author may negate any claim. The almanac applies no neg
 
 `encodeRecord` writes a record as JSON with sorted keys. It refuses floats, `undefined`, array
 holes, malformed Unicode, strings over 4096 bytes, property names over 256 bytes and records over
-100,000 bytes. `writesNeeded(previous, next)` returns only the
-records whose JSON changed, and the rkeys that went away. A quiet cycle writes nothing.
+100,000 bytes. `writesNeeded(previous, next)` returns only the records whose JSON changed, and the
+rkeys that went away. A quiet cycle writes nothing.
 
 ## The almanac
 
 The almanac reads claims and builds one view for each subject. Each key gets three answers:
 
-- `latest`: the claim with the highest `createdAt`.
+- `latest`: the current claim with the highest `createdAt`. A tie goes to the lower delta id.
 - `selfFirst`: a claim whose author is the subject DID wins. Otherwise the latest.
 - `keepAll`: the current value of each author. Many writes by one author count as one observer.
 
-The answers use only deltas from `live` records. This covers claims and negations. A deleted
-negation therefore stops suppressing its target.
+The answers use only deltas from `live` records that are valid at `now`. This covers claims,
+negations and alias mappings. A deleted negation therefore stops suppressing its target. A
+`stale` record gives no answer until its repository is read again.
 
 Each key also lists its claims, from every record ever read, with author, value, URI, CID,
 `createdAt`, negation and source status. `negated` and `negatedBy` count only negations from live
 records that are valid at `now`. `conflict` is true when the current values of two authors differ.
 
-The rhizomatic library computes the answers. A HyperSchema selects the live claims at the subject.
-A Schema with a `pick` Policy resolves `latest` and `selfFirst`. The Schema grammar has no
+The rhizomatic library computes the answers. A term selects the current claims at the subject.
+A `pick` Policy, applied with `applyPolicy`, gives `latest` and `selfFirst`. The Schema grammar has no
 "one per author" Policy. So the almanac splits the claims by author and calls `applyPolicy` on
 each part.
 
@@ -118,14 +145,19 @@ It also copies each negation of an alias claim onto the mapping delta, with the 
 - The reader option `aliasTrust` lists the DIDs whose mappings and negations count.
 - The `aliased` matcher applies that trust before it masks, as SPEC-9 §4.1 says.
 - So a stranger's negation does not split a trusted mapping.
-- Each key gets one entry for each distinct closure, named by its first spelling.
+- The closures use the same current deltas as the answers. A mapping dated after `now` merges
+  nothing.
+- Each spelling with a current claim gives its closure. Spellings whose closures hold the same
+  current spellings share one key, named by the first such spelling.
+- A spelling with no current claim and in no such closure gets its own key, for its history.
 - Each claim keeps its own spelling in the result. Without `aliasTrust`, keys stay apart.
 
 ### View records
 
 `viewRecords(views)` gives one `index` record and one record for each subject. The rkey of a
 subject is `s.` and the subject, with each byte outside `A-Za-z0-9._:-` written as `~XX`. Distinct
-subjects get distinct rkeys. Same input set, same JSON bytes.
+subjects get distinct rkeys. The same snapshots give the same JSON bytes, however the reads were
+split or ordered.
 
 ## Run
 
@@ -143,5 +175,6 @@ subjects get distinct rkeys. Same input set, same JSON bytes.
 - The bridge does not check that a CID matches the record bytes.
 - Without signatures, a PDS that lies in both the listing and the URI can attribute a claim to another DID.
 - No negation trust. Any author may negate any claim. There is no reader option to limit it.
-- The CLI does not keep the reader between runs. So it shows no `replaced` or `gone` history.
+- The CLI does not keep the reader between runs. So it shows no `replaced` or `gone` history, and a
+  stale repository's records are not shown at all.
 - The Lexicon NSIDs are placeholders.

@@ -3,7 +3,7 @@ import type { FetchedRecord } from "./lexicon.js";
 export type FetchLike = (url: string) => Promise<Response>;
 
 export interface PollError {
-  readonly stage: "listRepos" | "listRecords";
+  readonly stage: "state" | "listRepos" | "listRecords";
   readonly did?: string;
   readonly message: string;
 }
@@ -14,6 +14,8 @@ export interface RepoSnapshot {
 }
 
 export interface PollState {
+  readonly pdsUrl: string;
+  readonly collection: string;
   readonly repos: { readonly [did: string]: RepoSnapshot };
 }
 
@@ -21,6 +23,8 @@ export interface PollResult {
   readonly records: readonly FetchedRecord[];
   readonly errors: readonly PollError[];
   readonly complete: boolean;
+  readonly fresh: readonly string[];
+  readonly stale: readonly string[];
   readonly state: PollState;
 }
 
@@ -91,7 +95,7 @@ async function listAll(
   limit: number,
   maxItems: number,
 ): Promise<{ items: unknown[]; error?: string }> {
-  const base = options.pdsUrl.replace(/\/+$/, "");
+  const base = normalizePdsUrl(options.pdsUrl);
   const maxPages = options.maxPages ?? DEFAULTS.maxPages;
   const maxBytes = options.maxPageBytes ?? DEFAULTS.maxPageBytes;
   const seen = new Set<string>();
@@ -150,9 +154,22 @@ async function readRepo(
   return listed.error === undefined ? { records } : { error: listed.error };
 }
 
+export function normalizePdsUrl(pdsUrl: string): string {
+  const u = new URL(pdsUrl);
+  return `${u.origin}${u.pathname.replace(/\/+$/, "")}`;
+}
+
 export async function pollRepos(options: PollOptions): Promise<PollResult> {
   const errors: PollError[] = [];
-  const previous = new Map(Object.entries(options.state?.repos ?? {}));
+  const pdsUrl = normalizePdsUrl(options.pdsUrl);
+  const bound = options.state?.pdsUrl === pdsUrl && options.state.collection === options.collection;
+  if (options.state !== undefined && !bound) {
+    errors.push({
+      stage: "state",
+      message: `the poll state is for ${options.state.pdsUrl} ${options.state.collection}; it is ignored`,
+    });
+  }
+  const previous = new Map(bound ? Object.entries(options.state?.repos ?? {}) : []);
   const listed = await listAll(
     options,
     "com.atproto.sync.listRepos",
@@ -162,29 +179,46 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
     Number.MAX_SAFE_INTEGER,
   );
   let enumerated = listed.error === undefined;
-  const active = new Map<string, unknown>();
-  const inactive = new Set<string>();
+  const entries = new Map<string, { rev: unknown; active: boolean }>();
+  const stale = new Set<string>();
   for (const repo of listed.items) {
-    const { did, rev, active: isActive } = (repo ?? {}) as Record<string, unknown>;
+    const { did, rev, active } = (repo ?? {}) as Record<string, unknown>;
     if (typeof did !== "string") {
       errors.push({ stage: "listRepos", message: "a repo entry has no did string" });
       enumerated = false;
-    } else if (isActive === false) {
-      inactive.add(did);
-    } else {
-      active.set(did, rev);
+      continue;
     }
+    const entry = { rev, active: active !== false };
+    const earlier = entries.get(did);
+    if (earlier !== undefined && (earlier.rev !== entry.rev || earlier.active !== entry.active)) {
+      if (!stale.has(did)) {
+        errors.push({
+          stage: "listRepos",
+          did,
+          message: `${did} is listed twice with different entries`,
+        });
+      }
+      stale.add(did);
+    }
+    entries.set(did, entry);
   }
   if (listed.error !== undefined) errors.push({ stage: "listRepos", message: listed.error });
   const repos = new Map<string, RepoSnapshot>();
-  if (!enumerated) {
-    for (const [did, snap] of previous) if (!inactive.has(did)) repos.set(did, snap);
+  const fresh = new Set<string>();
+  for (const [did, snap] of previous) {
+    if (!enumerated || stale.has(did)) repos.set(did, snap);
   }
-  let reads = true;
-  for (const [did, rev] of active) {
+  for (const [did, { rev, active }] of entries) {
+    if (stale.has(did)) continue;
     const kept = previous.get(did);
+    if (!active) {
+      repos.delete(did);
+      fresh.add(did);
+      continue;
+    }
     if (kept !== undefined && kept.rev === rev) {
       repos.set(did, kept);
+      fresh.add(did);
       continue;
     }
     const read =
@@ -193,17 +227,24 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
         : { error: "the repo entry has no rev string" };
     if ("error" in read) {
       errors.push({ stage: "listRecords", did, message: read.error });
-      reads = false;
+      stale.add(did);
       if (kept !== undefined) repos.set(did, kept);
     } else {
       repos.set(did, { rev: rev as string, records: read.records });
+      fresh.add(did);
     }
   }
   const dids = [...repos.keys()].sort();
   return {
-    records: dids.flatMap((did) => repos.get(did)?.records ?? []),
+    records: [...fresh].sort().flatMap((did) => repos.get(did)?.records ?? []),
     errors,
-    complete: enumerated && reads,
-    state: { repos: Object.fromEntries(dids.map((did) => [did, repos.get(did) as RepoSnapshot])) },
+    complete: enumerated,
+    fresh: [...fresh].sort(),
+    stale: [...stale].sort(),
+    state: {
+      pdsUrl,
+      collection: options.collection,
+      repos: Object.fromEntries(dids.map((did) => [did, repos.get(did) as RepoSnapshot])),
+    },
   };
 }

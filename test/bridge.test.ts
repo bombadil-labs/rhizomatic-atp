@@ -300,7 +300,54 @@ describe("the reader keeps what it has read", () => {
     expect(replay.rejected.map((r) => r.reason)).toEqual([
       "this uri and cid were read before with different content",
     ]);
-    expect(liveIds(reader).sort()).toEqual([idOf(B1), idOf(toA)].sort());
+    expect(reader.statusOf(toA)).toBe("ambiguous");
+    expect(liveIds(reader).sort()).toEqual([idOf(A1), idOf(B1), idOf(toA)].sort());
+  });
+
+  it("a replay of a live negator whose new content fails validation marks it ambiguous and its negation stops", () => {
+    const reader = new AtReader();
+    reader.observe([A1, NEG_A1], { complete: true });
+    expect(liveIds(reader)).toEqual([idOf(NEG_A1)]);
+    const broken = { ...NEG_A1, value: { ...(NEG_A1.value as object), createdAt: -1 } };
+    const replay = reader.observe([A1, broken], { complete: true });
+    expect(replay.rejected.map((r) => r.reason)).toEqual([
+      "this uri and cid were read before with different content",
+    ]);
+    expect(reader.statusOf(NEG_A1)).toBe("ambiguous");
+    expect(liveIds(reader).sort()).toEqual([idOf(A1), idOf(NEG_A1)].sort());
+  });
+
+  it("a cycle that closes in a later read retracts the negation emitted before it closed", () => {
+    const uriOf = (rkey: string) => `at://${ALICE}/${CLAIM_NSID}/${rkey}`;
+    const ref = (rkey: string, cid: string) => ({ negates: { uri: uriOf(rkey), cid } });
+    const A = rec(ALICE, "ca", "bafyca", { ...base, value: "a", ...ref("cb", "bafycb") });
+    const B = rec(ALICE, "cb", "bafycb", { ...base, value: "b", ...ref("cc", "bafycc") });
+    const C = rec(ALICE, "cc", "bafycc", { ...base, value: "c", ...ref("ca", "bafyca") });
+    const later = new AtReader();
+    later.observe([A, B], { complete: true });
+    expect(liveIds(later)).toEqual([idOf(A)]);
+    later.observe([A, B, C], { complete: true });
+    const once = new AtReader();
+    once.observe([A, B, C], { complete: true });
+    expect(liveIds(later).sort()).toEqual([idOf(A), idOf(B), idOf(C)].sort());
+    expect([...later.set.ids()].sort()).toEqual([...once.set.ids()].sort());
+    expect(later.observe([A, B, C], { complete: true }).dangling.map((d) => d.reason)).toEqual([
+      "cycle",
+      "cycle",
+      "cycle",
+    ]);
+  });
+
+  it("a repository read as fresh marks its missing records gone, and a stale one marks its records stale", () => {
+    const reader = new AtReader();
+    reader.observe([A1, B1, NEG_A1], { complete: true });
+    reader.observe([A1], { complete: false, fresh: [ALICE], stale: [BOB] });
+    expect([reader.statusOf(A1), reader.statusOf(B1), reader.statusOf(NEG_A1)]).toEqual([
+      "live",
+      "stale",
+      "stale",
+    ]);
+    expect(liveIds(reader).sort()).toEqual([idOf(A1), idOf(B1), idOf(NEG_A1)].sort());
   });
 
   it("an invalid replacement marks its predecessor replaced on a complete and on a partial read", () => {
@@ -562,9 +609,10 @@ describe("pollRepos", () => {
       fakeFetch({ ...changed, [records(ALICE)]: { status: 502 } }).fetch,
       first.state,
     );
-    expect(failing.complete).toBe(false);
+    expect(failing.complete).toBe(true);
     expect(failing.state.repos[ALICE]?.rev).toBe("1");
-    expect(failing.records.map((r) => r.uri)).toEqual([A1.uri]);
+    expect(failing.records).toEqual([]);
+    expect([failing.fresh, failing.stale]).toEqual([[BOB], [ALICE]]);
     const { fetch, calls } = fakeFetch({
       ...changed,
       [records(ALICE)]: { status: 200, body: { records: [entry(A2)] } },
@@ -593,6 +641,67 @@ describe("pollRepos", () => {
     expect(gone.complete).toBe(true);
     expect(Object.keys(gone.state.repos)).toEqual([BOB]);
     expect(gone.records).toEqual([]);
+  });
+
+  it("ignores poll state made for another PDS or another collection and says so", async () => {
+    const first = await poll(fakeFetch(two).fetch);
+    for (const state of [
+      { ...first.state, pdsUrl: "https://other.test" },
+      { ...first.state, collection: "example.other.claim" },
+    ]) {
+      const { fetch, calls } = fakeFetch(two);
+      const next = await poll(fetch, state);
+      expect(next.errors.map((e) => e.stage)).toEqual(["state"]);
+      expect(calls).toHaveLength(3);
+      expect(next.state.pdsUrl).toBe("https://pds.test");
+    }
+  });
+
+  it("a failed read of one repository leaves it stale while a delete in another repository takes effect", async () => {
+    const first = await poll(
+      fakeFetch({
+        [repos()]: { status: 200, body: { repos: [repo(ALICE, "1"), repo(BOB, "1")] } },
+        [records(ALICE)]: { status: 200, body: { records: [entry(A1)] } },
+        [records(BOB)]: { status: 200, body: { records: [entry(B1), entry(NEG_A1)] } },
+      }).fetch,
+    );
+    const reader = new AtReader();
+    reader.observe(first.records, first);
+    expect(liveIds(reader).sort()).toEqual([idOf(B1), idOf(NEG_A1)].sort());
+    const next = await poll(
+      fakeFetch({
+        [repos()]: { status: 200, body: { repos: [repo(ALICE, "2"), repo(BOB, "2")] } },
+        [records(ALICE)]: { status: 503 },
+        [records(BOB)]: { status: 200, body: { records: [entry(B1)] } },
+      }).fetch,
+      first.state,
+    );
+    expect([next.fresh, next.stale, next.complete]).toEqual([[BOB], [ALICE], true]);
+    reader.observe(next.records, next);
+    expect([reader.statusOf(A1), reader.statusOf(NEG_A1), reader.statusOf(B1)]).toEqual([
+      "stale",
+      "gone",
+      "live",
+    ]);
+    expect(next.state.repos[ALICE]?.rev).toBe("1");
+  });
+
+  it("withholds a repository listed twice with contradictory entries and reports it", async () => {
+    const first = await poll(fakeFetch(two).fetch);
+    const { fetch, calls } = fakeFetch({
+      [repos()]: {
+        status: 200,
+        body: { repos: [repo(ALICE, "1"), { ...repo(ALICE, "1"), active: false }, repo(BOB, "1")] },
+      },
+    });
+    const next = await poll(fetch, first.state);
+    expect(calls).toEqual([repos()]);
+    expect(next.errors.map((e) => e.message)).toEqual([
+      `${ALICE} is listed twice with different entries`,
+    ]);
+    expect([next.fresh, next.stale]).toEqual([[BOB], [ALICE]]);
+    expect(next.records).toEqual([]);
+    expect(next.state.repos[ALICE]?.rev).toBe("1");
   });
 
   it("does not read an inactive repository and drops its snapshot", async () => {
