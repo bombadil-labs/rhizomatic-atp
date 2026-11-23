@@ -53,11 +53,12 @@ export interface SeedResult {
   readonly created: readonly string[];
   readonly replaced: readonly string[];
   readonly unchanged: readonly string[];
+  readonly occupied: readonly string[];
   readonly failed?: Failure;
   readonly pending: readonly string[];
 }
 
-const encodeWithout = (v: unknown): string | undefined => {
+const encodeWithout = (v: Record<string, unknown>): string | undefined => {
   try {
     const rest = { ...(v as { [key: string]: AtValue }) };
     delete rest.createdAt;
@@ -70,29 +71,45 @@ const encodeWithout = (v: unknown): string | undefined => {
 export async function writeSeeds(
   fetch: HttpLike,
   session: Session,
-  seeds: readonly Seed[],
+  input: unknown,
   now: number,
 ): Promise<SeedResult> {
   const repo = session.did;
   const collection = CLAIM_NSID;
-  const out = { created: [] as string[], replaced: [] as string[], unchanged: [] as string[] };
+  const out = {
+    created: [] as string[],
+    replaced: [] as string[],
+    unchanged: [] as string[],
+    occupied: [] as string[],
+  };
+  const parsed = parseSeeds(input);
+  if (!parsed.ok)
+    return { ...out, failed: { code: "refused", reason: parsed.reason }, pending: [] };
+  const seeds = parsed.seeds;
   const listed = await listCollection({ fetch, pdsUrl: session.origin, collection }, repo);
   if (listed.error !== undefined) {
     return { ...out, failed: { code: "adopt_failed" }, pending: seeds.map((s) => s.rkey) };
   }
-  const held = new Map<string, { cid: string; json: string | undefined }>();
+  const held = new Map<string, { cid: string; value: Record<string, unknown> }>();
   for (const item of listed.items) {
     const { uri, cid, value } = (item ?? {}) as Record<string, unknown>;
     const rkey = typeof uri === "string" ? uri.slice(`at://${repo}/${collection}/`.length) : "";
     if (uri === `at://${repo}/${collection}/${rkey}` && checkCid(cid).ok) {
-      held.set(rkey, { cid: cid as string, json: encodeWithout(value) });
+      const obj = typeof value === "object" && value !== null ? value : {};
+      held.set(rkey, { cid: cid as string, value: obj as Record<string, unknown> });
     }
   }
   for (const [i, { rkey, record }] of seeds.entries()) {
     const old = held.get(rkey);
-    if (old !== undefined && old.json === encodeRecord(record)) {
-      out.unchanged.push(rkey);
-      continue;
+    if (old !== undefined) {
+      if (old.value.subject !== record.subject || old.value.key !== record.key) {
+        out.occupied.push(rkey);
+        continue;
+      }
+      if (validateClaim(old.value).ok && encodeWithout(old.value) === encodeRecord(record)) {
+        out.unchanged.push(rkey);
+        continue;
+      }
     }
     const body = { repo, collection, rkey, record: { ...record, createdAt: msToDatetime(now) } };
     const r = await (old === undefined
@@ -106,7 +123,7 @@ export async function writeSeeds(
     if (failed !== undefined) {
       return {
         ...out,
-        failed: { ...failed, rkey },
+        failed: { ...failed, op: "put", rkey },
         pending: seeds.slice(i + 1).map((s) => s.rkey),
       };
     }

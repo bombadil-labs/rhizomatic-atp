@@ -8,6 +8,8 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { spawnSync, execFileSync } from "node:child_process";
+import { getEventListeners } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -15,12 +17,15 @@ import {
   CLAIM_NSID,
   VIEW_NSID,
   createSession,
+  describeFailure,
   pollRepos,
+  type Failure,
   type HttpLike,
   type PollState,
   type Session,
 } from "../src/index.js";
 import { runCycle, type CycleResult } from "../apps/almanac/cycle.js";
+import { parseArgs } from "../apps/almanac/args.js";
 import { readCredentials } from "../apps/almanac/env.js";
 import {
   MAX_BACKOFF_MS,
@@ -28,9 +33,10 @@ import {
   rateLimit,
   saveState,
   serveLoop,
+  sleepFor,
   type LoopOptions,
 } from "../apps/almanac/loop.js";
-import { parseSeeds, seedRkey, writeSeeds, type Seed } from "../apps/almanac/seeder.js";
+import { parseSeeds, seedRkey, writeSeeds } from "../apps/almanac/seeder.js";
 
 const PDS = "https://pds.example";
 const ME = "did:plc:almanacself";
@@ -67,6 +73,7 @@ class FakePds {
     repo?: string;
     collection?: string;
     body?: Record<string, unknown>;
+    redirect?: string;
   }[] = [];
   fault: ((method: string, url: URL) => Response | undefined) | undefined;
   private n = 0;
@@ -83,13 +90,14 @@ class FakePds {
     return held;
   }
 
-  claim(did: string, rkey: string, subject: string, value: string) {
+  claim(did: string, rkey: string, subject: string, value: string, extra: object = {}) {
     return this.put(did, CLAIM_NSID, rkey, {
       $type: CLAIM_NSID,
       subject,
       key: "k",
       value,
       createdAt: "2026-01-01T00:00:00Z",
+      ...extra,
     });
   }
 
@@ -114,6 +122,7 @@ class FakePds {
       ...(repo === undefined ? {} : { repo }),
       ...(collection === undefined ? {} : { collection }),
       ...(body === undefined ? {} : { body }),
+      ...(init?.redirect === undefined ? {} : { redirect: init.redirect }),
     });
     const faulted = this.fault?.(method, u);
     if (faulted !== undefined) return faulted;
@@ -298,7 +307,7 @@ describe("the rate limiter", () => {
     await limited("https://x.example/");
     await limited("https://x.example/");
     expect(sent).toBe(6);
-    expect(delays).toEqual([200, 400, 600, 200]);
+    expect(delays).toEqual([200, 200, 200, 200]);
   });
 });
 
@@ -311,17 +320,6 @@ describe("the state file", () => {
     saveState(path, state);
     expect(loadState(path)).toEqual(state);
     expect(readdirSync(dir)).toEqual(["state.json"]);
-  });
-
-  it("a save that cannot write its temporary file leaves the old state whole", () => {
-    const dir = tempDir();
-    const path = join(dir, "state.json");
-    writeFileSync(path, JSON.stringify(state));
-    mkdirSync(`${path}.${process.pid}.tmp`);
-    expect(() =>
-      saveState(path, { ...state, repos: { "did:plc:x": { rev: "r", records: [] } } }),
-    ).toThrow();
-    expect(readFileSync(path, "utf8")).toBe(JSON.stringify(state));
   });
 
   it("a file that is not a poll state is refused", () => {
@@ -338,6 +336,7 @@ interface Run {
   readonly lines: string[];
   readonly saved: PollState[];
   readonly logins: number;
+  readonly result: string | undefined;
 }
 
 async function loop(
@@ -350,13 +349,14 @@ async function loop(
 ): Promise<Run> {
   let t = Date.parse("2026-06-01T00:00:00Z");
   const stop = new AbortController();
-  const run = { cycles: [], waits: [], lines: [], saved: [], logins: 0 } as {
+  const run = { cycles: [], waits: [], lines: [], saved: [], logins: 0, result: undefined } as {
     -readonly [K in keyof Run]: Run[K];
   };
-  await serveLoop({
+  run.result = await serveLoop({
     fetch: pds.fetch,
     intervalMs: 60_000,
     now: () => t,
+    clock: () => t,
     sleep: async (ms) => {
       run.waits.push(ms);
       t += ms;
@@ -414,6 +414,7 @@ describe("the serve loop", () => {
     const run = await loop(pds, 3, {
       fetch: slow,
       now: () => t,
+      clock: () => t,
       sleep: async (ms) => void (t += ms),
       publish: false,
     });
@@ -437,6 +438,7 @@ describe("the serve loop", () => {
     expect(run.cycles.map((c) => c.code)).toEqual([failed, failed, undefined]);
     expect(run.logins).toBe(3);
     expect(run.waits.slice(0, 2)).toEqual([120_000, 240_000]);
+    expect(run.lines[0]).toContain(" requests createSession=1 ");
   });
 
   it("a failing listing backs off 2x, 4x, 8x the interval up to the cap; a success resets it", async () => {
@@ -460,16 +462,20 @@ describe("the serve loop", () => {
   it.each([
     ["300", 300_000],
     ["99999", MAX_BACKOFF_MS],
+    ["Mon, 01 Jun 2026 00:05:00 GMT", 300_000],
+    ["-3000", 120_000],
+    ["2099-01-01", 120_000],
+    ["Monday, 01-Jun-26 00:05:00 GMT", 120_000],
   ])(
-    "a 429 with Retry-After %s waits at least that long, bounded by the cap",
+    "a 429 with Retry-After %s sleeps %d ms: strict seconds or IMF-fixdate, bounded by the cap",
     async (header, wait) => {
       const pds = new FakePds();
       pds.claim("did:plc:aaa", "r1", "topic:x", "v");
       pds.fault = (m) =>
         m.endsWith("listRepos") ? reply(429, {}, { "retry-after": header }) : undefined;
-      const run = await loop(pds, 1);
+      const run = await loop(pds, 2);
       expect(run.cycles[0]?.code).toBe("rate_limited");
-      expect(run.waits).toEqual([]);
+      expect(run.waits[0]).toBe(wait);
       expect(run.lines[0]).toContain(`next=${wait}`);
     },
   );
@@ -535,7 +541,7 @@ describe("the serve loop", () => {
         .map((s) => s.method)
         .filter((m) => !m.startsWith("com.atproto.sync") && !m.endsWith("listRecords")),
     ).toEqual([]);
-    expect(run.lines[0]).toContain(" puts=2 ");
+    expect(run.lines[0]).toContain(" puts=0 deletes=0 ");
     expect(run.lines[1]).toMatch(/^  would put: index\(\d+B\) s\.topic:x\(\d+B\)$/);
     expect(run.lines[2]).toContain(" puts=0 ");
     expect(run.lines.length).toBe(3);
@@ -600,11 +606,7 @@ describe("the credential file", () => {
 });
 
 describe("the seed writer", () => {
-  const seeds = (...items: unknown[]): Seed[] => {
-    const r = parseSeeds(items);
-    if (!r.ok) throw new Error(r.reason);
-    return r.seeds;
-  };
+  const seeds = (...items: unknown[]) => items;
   const river = { subject: "topic:example-river", key: "length", value: "42 km" };
   const tool = {
     subject: "tool:example",
@@ -692,6 +694,7 @@ describe("the seed writer", () => {
       code: "write_rejected",
       status: 400,
       name: "InvalidSwap",
+      op: "put",
       rkey: seedRkey(river.subject, river.key),
     });
     expect(r.pending).toEqual([seedRkey(tool.subject, tool.key)]);
@@ -702,5 +705,510 @@ describe("the seed writer", () => {
     expect(existsSync(path)).toBe(true);
     const r = parseSeeds(JSON.parse(readFileSync(path, "utf8")));
     expect(r.ok && r.seeds.length).toBe(2);
+  });
+});
+
+const NOW = Date.parse("2026-06-01T00:00:00Z");
+const A = "did:plc:aaa";
+const B = "did:plc:bbb";
+const root = new URL("..", import.meta.url).pathname;
+const runTs = (file: string, ...args: string[]) =>
+  spawnSync(process.execPath, ["--import", "tsx", file, ...args], {
+    cwd: root,
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+
+describe("round 1: the cycle and the poller", () => {
+  it("a cycle with no session never publishes, even with a state that holds a publisher", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    const first = await runCycle({ fetch: pds.fetch, session: await login(pds), now: NOW });
+    expect(first.publish?.put.length).toBe(2);
+    const other = new FakePds();
+    const second = await runCycle({
+      fetch: other.fetch,
+      pdsUrl: "https://other.example",
+      now: NOW,
+      state: first.state,
+    });
+    expect(second.publish).toBeUndefined();
+    expect(second.state.publisher).toBeUndefined();
+    expect(other.sent.filter((x) => x.body !== undefined)).toEqual([]);
+  });
+
+  it("a redirected listRepos is refused, not followed, and the cycle publishes nothing", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    const session = await login(pds);
+    pds.fault = (m) =>
+      m.endsWith("listRepos")
+        ? new Response(null, { status: 302, headers: { location: "https://elsewhere.example/" } })
+        : undefined;
+    const r = await runCycle({ fetch: pds.fetch, session, now: NOW });
+    expect(r.skipped).toBe("listing_incomplete");
+    expect(pds.sent.filter((x) => x.method.endsWith("listRepos")).map((x) => x.redirect)).toEqual([
+      "manual",
+    ]);
+    const p = await pollRepos({ fetch: pds.fetch, pdsUrl: PDS, collection: CLAIM_NSID });
+    expect(p.errors.map((e) => e.message)).toEqual(["redirect_refused"]);
+  });
+
+  it("a 429 on page two of a read halts the poll, even after a malformed entry on page one", async () => {
+    const pds = new FakePds();
+    for (const did of [A, B, "did:plc:ccc"]) pds.claim(did, "r1", "topic:x", did);
+    pds.fault = (m, u) => {
+      if (!m.endsWith("listRecords") || u.searchParams.get("repo") !== B) return undefined;
+      return u.searchParams.has("cursor")
+        ? reply(429, {})
+        : reply(200, { records: [{ uri: "x" }], cursor: "c2" });
+    };
+    const r = await pollRepos({ fetch: pds.fetch, pdsUrl: PDS, collection: CLAIM_NSID });
+    expect(r.halted).toBe("rate_limited");
+    expect(pds.sent.filter((x) => x.repo === "did:plc:ccc")).toEqual([]);
+    expect(r.state.failures).toEqual({});
+  });
+
+  it("a listing halted before a repository keeps its saved failure and wait, records no skip, and reports it stale", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "a");
+    const failure = { rev: "rev9", failures: 3, wait: 5 };
+    const state: PollState = {
+      pdsUrl: PDS,
+      collection: CLAIM_NSID,
+      repos: { [B]: { rev: "rev1", records: [] } },
+      failures: { [B]: failure },
+    };
+    pds.fault = (m, u) => {
+      if (!m.endsWith("listRepos")) return undefined;
+      return u.searchParams.has("cursor")
+        ? reply(429, {})
+        : reply(200, { repos: [{ did: A, rev: "rev1" }], cursor: "p2" });
+    };
+    const r = await pollRepos({ fetch: pds.fetch, pdsUrl: PDS, collection: CLAIM_NSID, state });
+    expect(r.halted).toBe("rate_limited");
+    expect(r.state.failures[B]).toEqual(failure);
+    expect(r.stale).toContain(B);
+    expect(r.errors.filter((e) => e.did === B)).toEqual([]);
+  });
+
+  it("a halted read does not decrement the wait of a later repository or report a skip for it", async () => {
+    const pds = new FakePds();
+    for (const did of [A, B]) pds.claim(did, "r1", "topic:x", did);
+    const failure = { rev: `rev${pds.revs.get(B)}`, failures: 2, wait: 2 };
+    const state: PollState = {
+      pdsUrl: PDS,
+      collection: CLAIM_NSID,
+      repos: {},
+      failures: { [B]: failure },
+    };
+    pds.fault = (m, u) =>
+      m.endsWith("listRecords") && u.searchParams.get("repo") === A ? reply(429, {}) : undefined;
+    const r = await pollRepos({ fetch: pds.fetch, pdsUrl: PDS, collection: CLAIM_NSID, state });
+    expect(r.state.failures[B]).toEqual(failure);
+    expect(r.errors.filter((e) => e.did === B)).toEqual([]);
+  });
+
+  it("a stop signal is checked between listing pages, and a stopped poll always says halted: stopped", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "a");
+    const stop = new AbortController();
+    pds.fault = (m, u) => {
+      if (!m.endsWith("listRepos")) return undefined;
+      stop.abort();
+      return u.searchParams.has("cursor")
+        ? reply(200, { repos: [] })
+        : reply(200, { repos: [{ did: A, rev: "rev1" }], cursor: "p2" });
+    };
+    const r = await pollRepos({
+      fetch: pds.fetch,
+      pdsUrl: PDS,
+      collection: CLAIM_NSID,
+      signal: stop.signal,
+    });
+    expect(pds.count("listRepos")).toBe(1);
+    expect(r.halted).toBe("stopped");
+    const quiet = new FakePds();
+    quiet.claim(A, "r1", "topic:x", "a");
+    const first = await pollRepos({ fetch: quiet.fetch, pdsUrl: PDS, collection: CLAIM_NSID });
+    const late = new AbortController();
+    quiet.fault = (m) => {
+      if (m.endsWith("listRepos")) late.abort();
+      return undefined;
+    };
+    const unchanged = await pollRepos({
+      fetch: quiet.fetch,
+      pdsUrl: PDS,
+      collection: CLAIM_NSID,
+      state: first.state,
+      signal: late.signal,
+    });
+    expect(unchanged.halted).toBe("stopped");
+  });
+
+  it("after a restart a stale repository's negation stays in force: the corrected value is not published as current", async () => {
+    const pds = new FakePds();
+    const wrong = pds.claim(A, "r1", "topic:x", "wrong");
+    pds.claim(B, "r1", "topic:x", "right", {
+      negates: { uri: `at://${A}/${CLAIM_NSID}/r1`, cid: wrong.cid },
+      createdAt: "2026-01-02T00:00:00Z",
+    });
+    const session = await login(pds);
+    const first = await runCycle({ fetch: pds.fetch, session, now: NOW });
+    const latest = () =>
+      (
+        pds.repos.get(ME)?.get(`${VIEW_NSID}/s.topic:x`)?.value as {
+          keys: { latest?: { value: string } }[];
+        }
+      ).keys[0]?.latest?.value;
+    expect(latest()).toBe("right");
+    pds.claim(B, "r2", "topic:y", "more");
+    pds.fault = (m, u) =>
+      m.endsWith("listRecords") && u.searchParams.get("repo") === B ? reply(500, {}) : undefined;
+    const restarted = await runCycle({
+      fetch: pds.fetch,
+      session: await login(pds),
+      now: NOW,
+      state: { rejections: new Map(), poll: first.state.poll as PollState },
+    });
+    expect(restarted.stale).toEqual([B]);
+    expect(latest()).not.toBe("wrong");
+  });
+});
+
+describe("round 1: the state file", () => {
+  const state: PollState = { pdsUrl: PDS, collection: CLAIM_NSID, repos: {}, failures: {} };
+  const record = { uri: `at://${A}/${CLAIM_NSID}/r1`, cid: "bafyx", value: {} };
+
+  it.each([
+    ["a repo with no records", { repos: { [A]: { rev: "r" } } }],
+    ["a repo set to null", { repos: { [A]: null } }],
+    ["records that are not an array", { repos: { [A]: { rev: "r", records: "bad" } } }],
+    [
+      "a record with no cid",
+      { repos: { [A]: { rev: "r", records: [{ uri: record.uri, value: {} }] } } },
+    ],
+    ["a record of another repository", { repos: { [B]: { rev: "r", records: [record] } } }],
+    ["an empty rev", { repos: { [A]: { rev: "", records: [] } } }],
+    ["a failure set to null", { failures: { [A]: null } }],
+    ["a negative wait", { failures: { [A]: { rev: "r", failures: 1, wait: -1 } } }],
+    ["a fractional count", { failures: { [A]: { rev: "r", failures: 1.5, wait: 0 } } }],
+  ])("refuses a state file with %s", (_, part) => {
+    const path = join(tempDir(), "state.json");
+    writeFileSync(path, JSON.stringify({ ...state, ...part }));
+    expect(() => loadState(path)).toThrow("state_unreadable");
+  });
+
+  it("accepts a well-formed state with records and failures", () => {
+    const path = join(tempDir(), "state.json");
+    const good = {
+      ...state,
+      repos: { [A]: { rev: "r", records: [record] } },
+      failures: { [B]: { rev: "r2", failures: 1, wait: 0 } },
+    };
+    writeFileSync(path, JSON.stringify(good));
+    expect(loadState(path)).toEqual(good);
+  });
+
+  it("a save that fails after its temporary file exists removes it, and a later save succeeds", () => {
+    const dir = tempDir();
+    const path = join(dir, "state.json");
+    mkdirSync(path);
+    writeFileSync(join(path, "x"), "x");
+    expect(() => saveState(path, state)).toThrow();
+    expect(readdirSync(dir)).toEqual(["state.json"]);
+    rmSync(path, { recursive: true });
+    saveState(path, state);
+    expect(loadState(path)).toEqual(state);
+    expect(readdirSync(dir)).toEqual(["state.json"]);
+  });
+
+  it("npm run poll refuses a malformed state file with exit 2 before any request", () => {
+    const path = join(tempDir(), "state.json");
+    writeFileSync(path, JSON.stringify({ ...state, repos: { [A]: { rev: "r" } } }));
+    const r = runTs("apps/almanac/run.ts", "http://127.0.0.1:1", "--state", path);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("state_unreadable");
+  });
+});
+
+describe("round 1: the loop", () => {
+  it("a rejected login (HTTP 401) stops the loop with login_rejected and no retry", async () => {
+    const pds = new FakePds();
+    pds.fault = (m) =>
+      m.endsWith("createSession") ? reply(401, { error: "AuthenticationRequired" }) : undefined;
+    const run = await loop(pds, 3);
+    expect(run.result).toBe("login_rejected");
+    expect(run.cycles.length).toBe(1);
+    expect(run.waits).toEqual([]);
+    expect(pds.count("createSession")).toBe(1);
+  });
+
+  it("a stop during login sends no listing", async () => {
+    const pds = new FakePds();
+    const stop = new AbortController();
+    const run = await loop(pds, 3, {
+      signal: stop.signal,
+      login: (f) => {
+        stop.abort();
+        return createSession({ fetch: f, pdsUrl: PDS, identifier: ME, password: PASSWORD });
+      },
+    });
+    expect(pds.count("listRepos")).toBe(0);
+    expect(run.cycles.length).toBe(1);
+  });
+
+  it("a stop during a publish lets the publish finish, then ends the loop", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    const stop = new AbortController();
+    pds.fault = (m) => {
+      if (m.endsWith("putRecord")) stop.abort();
+      return undefined;
+    };
+    const run = await loop(pds, 3, { signal: stop.signal });
+    expect(run.cycles.length).toBe(1);
+    expect(run.cycles[0]?.result?.publish?.put.length).toBe(2);
+    expect(run.waits).toEqual([]);
+  });
+
+  it("a stop during the sleep ends the loop without another cycle", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    const stop = new AbortController();
+    const run = await loop(pds, 3, {
+      signal: stop.signal,
+      sleep: (ms, signal) => {
+        setTimeout(() => stop.abort(), 5);
+        return sleepFor(ms, signal);
+      },
+    });
+    expect(run.cycles.length).toBe(1);
+  });
+
+  it("a failed save is state_save_failed, the next cycle saves again, and a failed final save is the loop result", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    let fail = true;
+    const saved: PollState[] = [];
+    const run = await loop(pds, 2, {
+      save: (s) => {
+        if (fail) {
+          fail = false;
+          throw new Error("disk");
+        }
+        saved.push(s);
+      },
+    });
+    expect(run.cycles.map((c) => c.code)).toEqual(["state_save_failed", undefined]);
+    expect(saved.length).toBe(1);
+    expect(run.result).toBeUndefined();
+    const broken = await loop(pds, 1, {
+      save: () => {
+        throw new Error("disk");
+      },
+    });
+    expect(broken.result).toBe("state_save_failed");
+  });
+
+  it("the log reports writes done, not planned: a 429 on the first put logs puts=0", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    pds.fault = (m) => (m.endsWith("putRecord") ? reply(429, {}) : undefined);
+    const run = await loop(pds, 1);
+    expect(run.cycles[0]?.code).toBe("rate_limited");
+    expect(run.lines[0]).toContain(" puts=0 deletes=0 ");
+  });
+
+  it("a failure or 429 wait is never shorter than a long interval", async () => {
+    const pds = new FakePds();
+    pds.fault = (m) => (m.endsWith("listRepos") ? reply(429, {}) : undefined);
+    const run = await loop(pds, 2, { intervalMs: 900_000 });
+    expect(run.waits[0]).toBe(900_000);
+  });
+
+  it("the interval is measured on the monotonic clock: a wall-clock step back does not lengthen the wait", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    let wall = NOW;
+    const run = await loop(pds, 2, {
+      now: () => (wall -= 3_600_000),
+      clock: () => 0,
+      publish: false,
+    });
+    expect(run.waits[0]).toBe(60_000);
+  });
+});
+
+describe("round 1: the rate limiter and sleep", () => {
+  it("waits for the sleep before sending: a sleep not awaited would send at once", async () => {
+    let open = () => {};
+    const gate = new Promise<void>((ok) => (open = ok));
+    let sent = 0;
+    const limited = rateLimit(
+      async () => {
+        sent++;
+        return reply(200, {});
+      },
+      5,
+      () => 0,
+      () => gate,
+    );
+    const both = Promise.all([limited("https://x.example/"), limited("https://x.example/")]);
+    await new Promise((ok) => setTimeout(ok, 5));
+    expect(sent).toBe(1);
+    open();
+    await both;
+    expect(sent).toBe(2);
+  });
+
+  it("a stop is never blocked behind a limiter wait", async () => {
+    const stop = new AbortController();
+    const limited = rateLimit(
+      async () => reply(200, {}),
+      0.01,
+      performance.now.bind(performance),
+      sleepFor,
+      stop.signal,
+    );
+    await limited("https://x.example/");
+    const second = limited("https://x.example/");
+    setTimeout(() => stop.abort(), 5);
+    const t = performance.now();
+    await second;
+    expect(performance.now() - t).toBeLessThan(5_000);
+  });
+
+  it("sleepFor removes its abort listener after a normal timeout", async () => {
+    const stop = new AbortController();
+    await sleepFor(1, stop.signal);
+    expect(getEventListeners(stop.signal, "abort").length).toBe(0);
+  });
+});
+
+describe("round 1: the credential file", () => {
+  const good =
+    "ATP_IDENTIFIER=almanac.example\nATP_APP_PASSWORD=PlainFixturePassword\nATP_PDS_URL=https://pds.example\n";
+
+  it("refuses a directory and a FIFO as not a regular file, without blocking", () => {
+    const dir = tempDir();
+    expect(readCredentials(dir)).toEqual({ ok: false, code: "env_not_a_file" });
+    if (process.platform === "win32") return;
+    const fifo = join(dir, "pipe.env");
+    execFileSync("mkfifo", ["-m", "600", fifo]);
+    expect(readCredentials(fifo)).toEqual({ ok: false, code: "env_not_a_file" });
+  });
+
+  it("refuses a symlink outside any git tree that points into one", () => {
+    if (process.platform === "win32") return;
+    const tree = tempDir();
+    mkdirSync(join(tree, ".git"));
+    const target = join(tree, "almanac.env");
+    writeFileSync(target, good, { mode: 0o600 });
+    const link = join(tempDir(), "link.env");
+    execFileSync("ln", ["-s", target, link]);
+    expect(readCredentials(link)).toEqual({ ok: false, code: "env_inside_git_tree" });
+  });
+});
+
+describe("round 1: the seed writer", () => {
+  const river = { subject: "topic:example-river", key: "length", value: "42 km" };
+  const lake = { subject: "topic:example-lake", key: "depth", value: "3 m" };
+  const rk = (x: { subject: string; key: string }) => seedRkey(x.subject, x.key);
+
+  it("new seeds are written with createRecord, never putRecord", async () => {
+    const pds = new FakePds();
+    const r = await writeSeeds(pds.fetch, await login(pds), [river, lake], NOW);
+    expect(r.created.length).toBe(2);
+    expect([pds.count("createRecord"), pds.count("putRecord")]).toEqual([2, 0]);
+  });
+
+  it("refuses a seed whose rkey holds another subject or key, or not a claim, and writes nothing for it", async () => {
+    const pds = new FakePds();
+    const s = await login(pds);
+    pds.claim(ME, rk(river), "topic:other", "hand", { key: "length" });
+    pds.put(ME, CLAIM_NSID, rk(lake), { text: "not a claim" });
+    const third = { subject: "tool:example", key: "k", value: "x" };
+    const r = await writeSeeds(pds.fetch, s, [river, lake, third], NOW);
+    expect(r.occupied).toEqual([rk(river), rk(lake)]);
+    expect(r.created).toEqual([rk(third)]);
+    expect(pds.count("putRecord")).toBe(0);
+  });
+
+  it("an existing seed record with the same subject and key but an invalid createdAt is rewritten", async () => {
+    const pds = new FakePds();
+    const s = await login(pds);
+    pds.put(ME, CLAIM_NSID, rk(river), { $type: CLAIM_NSID, ...river, createdAt: "last tuesday" });
+    const r = await writeSeeds(pds.fetch, s, [river], NOW);
+    expect(r.replaced).toEqual([rk(river)]);
+  });
+
+  it("writeSeeds validates its own input and accepts no caller rkey", async () => {
+    const pds = new FakePds();
+    const r = await writeSeeds(pds.fetch, await login(pds), [{ ...river, rkey: "evil" }], NOW);
+    expect(r.failed?.code).toBe("refused");
+    expect(pds.count("createRecord")).toBe(0);
+  });
+
+  it("a record changed between read and write fails the CAS, and the failure names its rkey", async () => {
+    const pds = new FakePds();
+    const s = await login(pds);
+    await writeSeeds(pds.fetch, s, [river], NOW);
+    pds.fault = (m) => {
+      if (m.endsWith("putRecord")) {
+        pds.claim(ME, rk(river), river.subject, "changed elsewhere", { key: river.key });
+        pds.fault = undefined;
+      }
+      return undefined;
+    };
+    const r = await writeSeeds(pds.fetch, s, [{ ...river, value: "43 km" }], NOW);
+    expect(r.failed).toMatchObject({
+      code: "write_rejected",
+      name: "InvalidSwap",
+      rkey: rk(river),
+    });
+    expect(describeFailure(r.failed as Failure)).toContain(rk(river));
+  });
+});
+
+describe("round 1: argument parsing", () => {
+  const spec = { values: ["--file", "--env"], switches: ["--dry-run"] };
+  it.each([
+    [
+      ["--file", "a.json", "--dry-run"],
+      { ok: true, flags: { "--file": "a.json", "--dry-run": "" } },
+    ],
+    [["--file"], { ok: false, reason: "--file needs a value" }],
+    [["--file", "--dry-run"], { ok: false, reason: "--file needs a value" }],
+    [["--file", "a", "--file", "b"], { ok: false, reason: "--file is given twice" }],
+    [["--file", "a", "SECRETVALUE"], { ok: false, reason: "unexpected argument" }],
+  ])("parseArgs %j", (argv, expected) => {
+    expect(parseArgs(argv, spec)).toEqual(expected);
+  });
+
+  it("serve refuses an unexpected argument without echoing it, and an out-of-range interval or rate", () => {
+    const echo = runTs(
+      "apps/almanac/serve.ts",
+      "--no-publish",
+      "--pds",
+      "http://127.0.0.1:1",
+      "SECRETVALUE",
+    );
+    expect(echo.status).toBe(2);
+    expect(echo.stderr).not.toContain("SECRETVALUE");
+    for (const bad of [
+      ["--interval", "100000"],
+      ["--interval", "0.5"],
+      ["--max-rps", "500"],
+    ]) {
+      const r = runTs(
+        "apps/almanac/serve.ts",
+        "--no-publish",
+        "--pds",
+        "http://127.0.0.1:1",
+        ...bad,
+      );
+      expect(r.status, bad.join(" ")).toBe(2);
+    }
   });
 });

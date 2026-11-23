@@ -1,45 +1,40 @@
 import { checkOrigin, createSession, type HttpLike, type PollState } from "../../src/index.js";
+import { parseArgs } from "./args.js";
 import { readCredentials } from "./env.js";
-import { loadState, rateLimit, saveState, serveLoop, type Sleep } from "./loop.js";
+import { loadState, rateLimit, saveState, serveLoop, sleepFor } from "./loop.js";
 
 const USAGE =
   "usage: npm run serve -- (--env <file> | --no-publish --pds <url>) [--state <file>] " +
-  "[--interval <seconds>] [--max-rps <n>]\n";
+  "[--interval <1-86400 seconds>] [--max-rps <0.1-50>]\n";
 
 function fail(message: string): never {
   process.stderr.write(`${message}\n${USAGE}`);
   process.exit(2);
 }
 
-const flags = new Map<string, string>();
-const argv = process.argv.slice(2);
-for (let i = 0; i < argv.length; i++) {
-  const a = argv[i] as string;
-  if (a === "--no-publish") flags.set(a, "");
-  else if (["--env", "--pds", "--state", "--interval", "--max-rps"].includes(a)) {
-    const v = argv[++i];
-    if (v === undefined) fail(`${a} needs a value`);
-    flags.set(a, v);
-  } else fail(`unknown argument ${JSON.stringify(a)}`);
-}
-const number = (flag: string, fallback: number) => {
-  const n = Number(flags.get(flag) ?? fallback);
-  if (!Number.isFinite(n) || n <= 0) fail(`${flag} must be a positive number`);
+const parsed = parseArgs(process.argv.slice(2), {
+  values: ["--env", "--pds", "--state", "--interval", "--max-rps"],
+  switches: ["--no-publish"],
+});
+if (!parsed.ok) fail(parsed.reason);
+const flags = parsed.flags;
+const number = (flag: string, fallback: number, min: number, max: number) => {
+  const n = Number(flags[flag] ?? fallback);
+  if (!(n >= min && n <= max)) fail(`${flag} must be from ${min} to ${max}`);
   return n;
 };
-const intervalMs = number("--interval", 60) * 1000;
-const maxRps = number("--max-rps", 5);
-const noPublish = flags.has("--no-publish");
-const envPath = flags.get("--env");
-const statePath = flags.get("--state");
+const intervalMs = number("--interval", 60, 1, 86_400) * 1000;
+const maxRps = number("--max-rps", 5, 0.1, 50);
+const envPath = flags["--env"];
+const statePath = flags["--state"];
 let pdsUrl: string | undefined;
-if (noPublish) {
+if ("--no-publish" in flags) {
   if (envPath !== undefined) fail("--no-publish needs no credentials; do not pass --env");
-  pdsUrl = checkOrigin(flags.get("--pds") ?? "");
+  pdsUrl = checkOrigin(flags["--pds"] ?? "");
   if (pdsUrl === undefined) fail("--pds must be https, or http on a loopback host");
 } else {
   if (envPath === undefined) fail("--env is required unless --no-publish is given");
-  if (flags.has("--pds")) fail("--pds is read from the --env file when publishing");
+  if ("--pds" in flags) fail("--pds is read from the --env file when publishing");
   const checked = readCredentials(envPath);
   if (!checked.ok) fail(checked.code);
 }
@@ -51,22 +46,17 @@ try {
   fail("state_unreadable: the --state file is not a poll state");
 }
 
-const sleep: Sleep = (ms, signal) =>
-  new Promise((done) => {
-    const timer = setTimeout(done, ms);
-    signal?.addEventListener("abort", () => (clearTimeout(timer), done()), { once: true });
-  });
 const controller = new AbortController();
 for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => controller.abort());
-const now = () => Date.now();
-const fetch: HttpLike = rateLimit(globalThis.fetch, maxRps, now, sleep);
+const clock = () => performance.now();
 const log = (line: string) => process.stdout.write(`${line}\n`);
 
-await serveLoop({
-  fetch,
+const stopped = await serveLoop({
+  fetch: rateLimit(globalThis.fetch, maxRps, clock, sleepFor, controller.signal),
   intervalMs,
-  now,
-  sleep,
+  now: () => Date.now(),
+  clock,
+  sleep: sleepFor,
   signal: controller.signal,
   log,
   save: (s) => {
@@ -87,5 +77,5 @@ await serveLoop({
         },
       }),
 });
-log(`${new Date().toISOString()} stopped`);
-process.exit(0);
+log(`${new Date().toISOString()} stopped${stopped === undefined ? "" : ` ${stopped}`}`);
+process.exit(stopped === undefined ? 0 : 1);

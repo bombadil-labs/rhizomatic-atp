@@ -18,6 +18,7 @@ export type FailureCode =
   | "refresh_rejected"
   | "refresh_network"
   | "refresh_bad_response"
+  | "refresh_echo"
   | "refused"
   | "adopt_failed";
 
@@ -64,10 +65,12 @@ export function checkOrigin(pdsUrl: string): string | undefined {
 interface Secrets {
   readonly origin: string;
   readonly password: string;
+  readonly retired: string[];
   access: string;
   refresh: string;
+  gen: number;
   expired: boolean;
-  renewing?: { readonly from: string; readonly done: Promise<Failure | undefined> };
+  renewing?: { readonly gen: number; readonly done: Promise<Failure | undefined> };
 }
 
 const SECRETS = new WeakMap<Session, Secrets>();
@@ -99,7 +102,8 @@ export class Session {
   }
   echoes(text: string): boolean {
     const s = SECRETS.get(this);
-    return s === undefined || [s.access, s.refresh, s.password].some((x) => text.includes(x));
+    if (s === undefined) return true;
+    return [s.access, s.refresh, s.password, ...s.retired].some((x) => text.includes(x));
   }
   toJSON(): { origin: string; did: string; handle: string } {
     return { origin: this.origin, did: this.did, handle: this.handle };
@@ -137,7 +141,7 @@ async function post(
     return { ok: false, kind: "network", expired: false };
   }
   if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
-    await res.body?.cancel();
+    await res.body?.cancel().catch(() => undefined);
     return {
       ok: false,
       kind: "redirect",
@@ -157,7 +161,9 @@ async function post(
   }
   if (!res.ok) {
     const name = obj?.error;
-    const expired = res.status === 401 || (typeof name === "string" && EXPIRED_NAMES.has(name));
+    const expired =
+      res.status !== 429 &&
+      (res.status === 401 || (typeof name === "string" && EXPIRED_NAMES.has(name)));
     const safe = typeof name === "string" && ERROR_NAME.test(name) && !echoes(name);
     return { ok: false, kind: "rejected", status: res.status, expired, ...(safe ? { name } : {}) };
   }
@@ -194,7 +200,23 @@ const failed = (failure: Failure): SessionResult => ({
 });
 
 const isToken = (v: unknown): v is string =>
-  typeof v === "string" && v.length > 0 && v.length <= MAX_TOKEN_CHARS;
+  typeof v === "string" && v.length <= MAX_TOKEN_CHARS && /^[\x21-\x7e]+$/.test(v);
+
+type Pair = { did: string; handle: string; access: string; refresh: string };
+
+function pairOf(
+  v: Record<string, unknown>,
+  password: string,
+  shown: string[],
+): Pair | "bad" | "echo" {
+  const { did, handle, accessJwt, refreshJwt } = v;
+  if (!isToken(accessJwt) || !isToken(refreshJwt) || !isDid(did) || !isHandle(handle)) return "bad";
+  const fields = [did, handle, ...shown];
+  if ([accessJwt, refreshJwt, password].some((x) => fields.some((f) => f.includes(x)))) {
+    return "echo";
+  }
+  return { did, handle, access: accessJwt, refresh: refreshJwt };
+}
 
 export async function createSession(options: SessionOptions): Promise<SessionResult> {
   const origin = checkOrigin(options.pdsUrl);
@@ -210,31 +232,28 @@ export async function createSession(options: SessionOptions): Promise<SessionRes
     (s) => s.includes(password),
   );
   if (!r.ok) return failed(failureOf("login", r));
-  const { did, handle, accessJwt, refreshJwt } = r.value;
-  if (!isToken(accessJwt) || !isToken(refreshJwt) || !isDid(did) || !isHandle(handle)) {
-    return failed({ code: "login_bad_response" });
-  }
-  const secrets = [accessJwt, refreshJwt, password];
-  if (secrets.some((x) => did.includes(x) || handle.includes(x))) {
-    return failed({ code: "login_echo" });
-  }
-  if (options.identifier.startsWith("did:") && did !== options.identifier) {
+  const pair = pairOf(r.value, password, []);
+  if (pair === "bad") return failed({ code: "login_bad_response" });
+  if (pair === "echo") return failed({ code: "login_echo" });
+  if (options.identifier.startsWith("did:") && pair.did !== options.identifier) {
     return failed({ code: "login_bad_response", reason: "the DID is not the identifier" });
   }
-  const session = new Session(MINT, did, handle, {
+  const session = new Session(MINT, pair.did, pair.handle, {
     origin,
     password,
-    access: accessJwt,
-    refresh: refreshJwt,
+    retired: [],
+    access: pair.access,
+    refresh: pair.refresh,
+    gen: 0,
     expired: false,
   });
   return { ok: true, session };
 }
 
-function renew(session: Session, s: Secrets, fetch: HttpLike, from: string) {
-  if (s.renewing?.from === from) return s.renewing.done;
-  if (s.access !== from) return Promise.resolve(undefined);
-  const done = (async (): Promise<Failure | undefined> => {
+function renew(session: Session, s: Secrets, fetch: HttpLike, gen: number) {
+  if (s.renewing?.gen === gen) return s.renewing.done;
+  if (s.gen !== gen) return (s.renewing?.done ?? Promise.resolve()).then(() => undefined);
+  const done = Promise.resolve().then(async (): Promise<Failure | undefined> => {
     const r = await post(
       fetch,
       `${s.origin}/xrpc/com.atproto.server.refreshSession`,
@@ -242,23 +261,34 @@ function renew(session: Session, s: Secrets, fetch: HttpLike, from: string) {
       (x) => session.echoes(x),
       `Bearer ${s.refresh}`,
     );
-    const v = r.ok ? r.value : {};
-    if (r.ok && isToken(v.accessJwt) && isToken(v.refreshJwt) && v.did === session.did) {
-      s.access = v.accessJwt;
-      s.refresh = v.refreshJwt;
-      return undefined;
+    const pair = r.ok ? pairOf(r.value, s.password, [session.did, session.handle]) : "bad";
+    const failure: Failure | undefined = !r.ok
+      ? failureOf("refresh", r)
+      : pair === "echo"
+        ? { code: "refresh_echo" }
+        : pair === "bad" || pair.did !== session.did
+          ? { code: "refresh_bad_response" }
+          : undefined;
+    if (s.gen !== gen) return failure;
+    if (s.expired) return { code: "session_expired" };
+    if (failure !== undefined || typeof pair === "string") {
+      s.expired = true;
+      return failure;
     }
-    s.expired = true;
-    return r.ok ? { code: "refresh_bad_response" } : failureOf("refresh", r);
-  })();
-  s.renewing = { from, done };
+    s.retired.push(s.access, s.refresh);
+    s.access = pair.access;
+    s.refresh = pair.refresh;
+    s.gen = gen + 1;
+    return undefined;
+  });
+  s.renewing = { gen, done };
   return done;
 }
 
 export function refreshSession(session: Session, fetch: HttpLike): Promise<Failure | undefined> {
   const s = SECRETS.get(session);
   if (s === undefined || s.expired) return Promise.resolve({ code: "session_expired" });
-  return renew(session, s, fetch, s.access);
+  return renew(session, s, fetch, s.gen);
 }
 
 export type Called = { ok: true; value: Record<string, unknown> } | { ok: false; failure: Failure };
@@ -273,20 +303,20 @@ export async function call(
   const s = SECRETS.get(session);
   for (let retry = false; ; retry = true) {
     if (s === undefined || s.expired) return { ok: false, failure: { code: "session_expired" } };
-    const from = s.access;
+    const gen = s.gen;
     const r = await post(
       fetch,
       `${s.origin}/xrpc/${nsid}`,
       body,
       (x) => session.echoes(x),
-      `Bearer ${from}`,
+      `Bearer ${s.access}`,
     );
     if (r.ok) return r;
     const failure = failureOf("write", r);
     if (!r.expired) return { ok: false, failure };
-    const renewed = retry ? "expired again after a refresh" : await renew(session, s, fetch, from);
+    const renewed = retry ? "expired again after a refresh" : await renew(session, s, fetch, gen);
     if (renewed !== undefined) {
-      s.expired = true;
+      if (s.gen === gen) s.expired = true;
       const reason = typeof renewed === "string" ? renewed : describeFailure(renewed);
       return { ok: false, failure: { ...failure, code: "session_expired", reason } };
     }

@@ -578,7 +578,7 @@ describe("pollRepos", () => {
     expect(calls).toHaveLength(7);
   });
 
-  it("reports an HTTP error, a malformed page, a non-JSON body, a foreign record and a thrown fetch", async () => {
+  it("reports an HTTP error, a malformed page, a non-JSON body, a foreign record and a thrown fetch, each as a fixed code with no server text", async () => {
     const CAROL = "did:plc:bridgetestcarol";
     const DAVE = "did:plc:bridgetestdave";
     const ERIN = "did:plc:bridgetesterin";
@@ -605,15 +605,13 @@ describe("pollRepos", () => {
     const result = await poll(fetch);
     expect(result.records).toEqual([]);
     expect(result.complete).toBe(false);
-    expect(
-      result.errors.map((e) => [e.stage, e.did ?? "", e.message.replace(/ from .*/, "")]),
-    ).toEqual([
-      ["listRepos", "", "a repo entry has no did string"],
-      ["listRecords", ALICE, "HTTP 500"],
-      ["listRecords", BOB, "com.atproto.repo.listRecords page has no records array"],
-      ["listRecords", CAROL, `record ${A1.uri} is not in repo ${CAROL}`],
-      ["listRecords", DAVE, expect.stringContaining("connection reset")],
-      ["listRecords", ERIN, expect.stringContaining("not JSON")],
+    expect(result.errors.map((e) => [e.stage, e.did ?? "", e.message])).toEqual([
+      ["listRepos", "", "bad_repo_entry"],
+      ["listRecords", ALICE, "http_500"],
+      ["listRecords", BOB, "no_items_array"],
+      ["listRecords", CAROL, "record_outside_repo"],
+      ["listRecords", DAVE, "network_error"],
+      ["listRecords", ERIN, "not_json"],
     ]);
     expect(result.state.repos).toEqual({});
   });
@@ -625,9 +623,7 @@ describe("pollRepos", () => {
       [records(ALICE)]: { status: 200, body: { records: [] } },
     });
     const result = await poll(fetch);
-    expect(result.errors.map((e) => e.message)).toEqual([
-      "com.atproto.sync.listRepos repeated cursor same",
-    ]);
+    expect(result.errors.map((e) => e.message)).toEqual(["repeated_cursor"]);
     expect(result.complete).toBe(false);
   });
 
@@ -638,9 +634,9 @@ describe("pollRepos", () => {
       [records(BOB)]: { status: 200, body: { records: [entry(B1), entry(B1), entry(B1)] } },
     });
     const result = await poll(fetch, undefined, { maxPageBytes: 4000 });
-    expect(result.errors.map((e) => [e.did, e.message.replace(/ from .*/, "")])).toEqual([
-      [ALICE, "a page is larger than 4000 bytes"],
-      [BOB, "com.atproto.repo.listRecords page has 3 items; the limit is 2"],
+    expect(result.errors.map((e) => [e.did, e.message])).toEqual([
+      [ALICE, "page_too_large"],
+      [BOB, "page_over_limit"],
     ]);
     expect(result.records).toEqual([]);
   });
@@ -772,9 +768,7 @@ describe("pollRepos", () => {
     });
     const next = await poll(fetch, first.state);
     expect(calls).toEqual([repos()]);
-    expect(next.errors.map((e) => e.message)).toEqual([
-      `${ALICE} is listed twice with different entries`,
-    ]);
+    expect(next.errors.map((e) => e.message)).toEqual(["listed_twice"]);
     expect([next.fresh, next.stale]).toEqual([[BOB], [ALICE]]);
     expect(next.records).toEqual([]);
     expect(next.state.repos[ALICE]?.rev).toBe("1");

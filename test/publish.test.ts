@@ -757,7 +757,7 @@ describe("session refresh", () => {
     expect(s.expired).toBe(false);
   });
 
-  it("refresh tokens rotate: the next refresh uses the new refresh token and the old pair is discarded", async () => {
+  it("refresh tokens rotate: the next refresh uses the new refresh token; retired tokens stay only in the echo filter", async () => {
     const s = await session();
     const { fetch, sent } = fake(renewing(CHAIN));
     expect(await refreshSession(s, fetch)).toBeUndefined();
@@ -766,10 +766,10 @@ describe("session refresh", () => {
     expect(auths[0] === `Bearer ${REFRESH}` && auths[1] === `Bearer ${REFRESH2}`).toBe(true);
     expect(s.authorization() === `Bearer ${ACCESS3}`).toBe(true);
     expect([ACCESS, REFRESH, ACCESS2, REFRESH2].map((x) => s.echoes(x))).toEqual([
-      false,
-      false,
-      false,
-      false,
+      true,
+      true,
+      true,
+      true,
     ]);
     expect([ACCESS3, REFRESH3, PASSWORD].map((x) => s.echoes(x))).toEqual([true, true, true]);
     const shown = `${inspect(s, { depth: null, showHidden: true })}${JSON.stringify(s)}${String(s)}`;
@@ -918,5 +918,211 @@ describe("session refresh", () => {
     expect(r.pending).toEqual(["b"]);
     expect(sent.length).toBe(1);
     expect(s.expired).toBe(false);
+  });
+});
+
+describe("session refresh, keyed on a generation", () => {
+  it("a refresh that returns the same access string still rotates: the next refresh sends the new refresh token", async () => {
+    const s = await session();
+    const { fetch, sent } = fake(
+      renewing([
+        [ACCESS, REFRESH],
+        [ACCESS, REFRESH2],
+        [ACCESS3, REFRESH3],
+      ]),
+    );
+    expect(await refreshSession(s, fetch)).toBeUndefined();
+    expect(await refreshSession(s, fetch)).toBeUndefined();
+    const auths = sent.map((x) => x.headers.authorization === `Bearer ${REFRESH2}`);
+    expect(auths).toEqual([false, true]);
+    expect(s.authorization() === `Bearer ${ACCESS3}`).toBe(true);
+  });
+
+  it("a late 401 for an older generation does not expire the newer pair", async () => {
+    const s = await session();
+    let open = () => {};
+    const gate = new Promise<void>((ok) => (open = ok));
+    const lateRetry: Route = async (x) => {
+      if (!is(x, PUT) || x.headers.authorization !== `Bearer ${ACCESS2}`) return undefined;
+      await gate;
+      return json(401, { error: "AuthRequired" });
+    };
+    const { fetch, sent } = fake(lateRetry, renewing(CHAIN), acceptOnly(ACCESS3));
+    const late = call(s, fetch, PUT, putBody("late"));
+    while (!sent.some((x) => is(x, PUT) && x.headers.authorization === `Bearer ${ACCESS2}`)) {
+      await later(1);
+    }
+    expect(await refreshSession(s, fetch)).toBeUndefined();
+    open();
+    expect((await late).ok).toBe(false);
+    expect(s.expired).toBe(false);
+    expect((await call(s, fetch, PUT, putBody("next"))).ok).toBe(true);
+    expect(sent.filter((x) => is(x, REFRESH_METHOD)).length).toBe(2);
+  });
+
+  it("a fetch that re-enters refreshSession before answering shares the refresh already registered", async () => {
+    const s = await session();
+    const inner = fake(renewing(CHAIN));
+    let reentered: Promise<unknown> | undefined;
+    const fetch: HttpLike = (url, init) => {
+      if (url.endsWith(REFRESH_METHOD) && reentered === undefined) {
+        reentered = refreshSession(s, fetch);
+      }
+      return inner.fetch(url, init);
+    };
+    expect(await refreshSession(s, fetch)).toBeUndefined();
+    expect(await reentered).toBeUndefined();
+    expect(inner.sent.filter((x) => is(x, REFRESH_METHOD)).length).toBe(1);
+    expect(s.authorization() === `Bearer ${ACCESS2}`).toBe(true);
+  });
+
+  it.each([
+    ["no handle", { did: DID, accessJwt: ACCESS2, refreshJwt: REFRESH2 }, "refresh_bad_response"],
+    [
+      "a token with a newline",
+      { did: DID, handle: HANDLE, accessJwt: "a\nb", refreshJwt: REFRESH2 },
+      "refresh_bad_response",
+    ],
+    [
+      "a token inside the public handle",
+      { did: DID, handle: HANDLE, accessJwt: "almanac", refreshJwt: REFRESH2 },
+      "refresh_echo",
+    ],
+  ])("a refresh response with %s is refused like a login response", async (_, body, code) => {
+    const s = await session();
+    const { fetch } = fake((x) => (is(x, REFRESH_METHOD) ? json(200, body) : undefined));
+    expect(await refreshSession(s, fetch)).toEqual({ code });
+    expect(s.expired).toBe(true);
+  });
+
+  it("a login response with a token that is not header-safe is refused", async () => {
+    const { fetch } = fake(() =>
+      json(200, { did: DID, handle: HANDLE, accessJwt: "a b", refreshJwt: REFRESH }),
+    );
+    const r = await createSession({ fetch, pdsUrl: PDS, identifier: HANDLE, password: PASSWORD });
+    expect(!r.ok && r.failure.code).toBe("login_bad_response");
+  });
+
+  it("a 429 named ExpiredToken is a rate limit: no refresh, no retry, the rest pending", async () => {
+    const s = await session();
+    const { fetch, sent } = fake((x) =>
+      is(x, PUT) ? json(429, { error: "ExpiredToken" }) : undefined,
+    );
+    const r = await new Publisher(s, VIEW_NSID).publish(fetch, {
+      put: [
+        { rkey: "a", json: view(1) },
+        { rkey: "b", json: view(2) },
+      ],
+      delete: [],
+    });
+    expect(r.failed).toEqual([
+      { code: "write_rejected", status: 429, name: "ExpiredToken", op: "put", rkey: "a" },
+    ]);
+    expect(r.pending).toEqual(["b"]);
+    expect(sent.map((x) => x.url.pathname)).toEqual([`/xrpc/${PUT}`]);
+    expect(s.expired).toBe(false);
+  });
+
+  it("a redirect whose body cannot be cancelled is still the fixed failure redirect_refused", async () => {
+    const body = new ReadableStream({
+      cancel() {
+        throw new Error(`cancel failed ${PASSWORD}`);
+      },
+    });
+    const r = await createSession({
+      fetch: async () => new Response(body, { status: 307, headers: { location: "/x" } }),
+      pdsUrl: PDS,
+      identifier: HANDLE,
+      password: PASSWORD,
+    });
+    expect(!r.ok && r.failure).toEqual({ code: "redirect_refused", status: 307 });
+  });
+});
+
+describe("session refresh, stale callers and refresh outcomes", () => {
+  it.each([
+    ["InvalidToken", () => json(400, { error: "InvalidToken" })],
+    ["a bare HTTP 401", () => new Response(null, { status: 401 })],
+  ])("%s causes one refresh and a successful retry", async (_, expired) => {
+    const s = await session();
+    const { fetch, sent } = fake(
+      (x) => (is(x, PUT) && x.headers.authorization === `Bearer ${ACCESS}` ? expired() : undefined),
+      renewing(CHAIN),
+      acceptOnly(ACCESS2),
+    );
+    expect((await call(s, fetch, PUT, putBody("a"))).ok).toBe(true);
+    expect(sent.filter((x) => is(x, REFRESH_METHOD)).length).toBe(1);
+  });
+
+  it("a refresh error name that holds a secret is dropped", async () => {
+    const s = await session();
+    const { fetch } = fake((x) =>
+      is(x, REFRESH_METHOD) ? json(400, { error: PASSWORD }) : undefined,
+    );
+    expect(await refreshSession(s, fetch)).toEqual({ code: "refresh_rejected", status: 400 });
+  });
+
+  it("a stale caller that sees expiry while a newer refresh is in flight waits for it and retries with its result", async () => {
+    const s = await session();
+    let open = () => {};
+    const gate = new Promise<void>((ok) => (open = ok));
+    const gatedRefresh: Route = async (x) => {
+      if (!is(x, REFRESH_METHOD) || x.headers.authorization !== `Bearer ${REFRESH2}`) {
+        return undefined;
+      }
+      await gate;
+      return json(200, { did: DID, handle: HANDLE, accessJwt: ACCESS3, refreshJwt: REFRESH3 });
+    };
+    let release = () => {};
+    const held = new Promise<void>((ok) => (release = ok));
+    const slowFirst: Route = async (x) => {
+      if (!is(x, PUT) || x.headers.authorization !== `Bearer ${ACCESS}`) return undefined;
+      await held;
+      return json(400, { error: "ExpiredToken" });
+    };
+    const { fetch, sent } = fake(slowFirst, gatedRefresh, renewing(CHAIN), acceptOnly(ACCESS3));
+    const stale = call(s, fetch, PUT, putBody("stale"));
+    expect(await refreshSession(s, fetch)).toBeUndefined();
+    const second = refreshSession(s, fetch);
+    release();
+    await later(5);
+    open();
+    expect(await second).toBeUndefined();
+    expect((await stale).ok).toBe(true);
+    expect(s.expired).toBe(false);
+    expect(sent.at(-1)?.headers.authorization === `Bearer ${ACCESS3}`).toBe(true);
+  });
+
+  it("a refresh that completes after the session was marked expired does not report success", async () => {
+    const s = await session();
+    let open = () => {};
+    const gate = new Promise<void>((ok) => (open = ok));
+    let release = () => {};
+    const held = new Promise<void>((ok) => (release = ok));
+    const gatedRefresh: Route = async (x) => {
+      if (!is(x, REFRESH_METHOD) || x.headers.authorization !== `Bearer ${REFRESH2}`) {
+        return undefined;
+      }
+      await gate;
+      return json(200, { did: DID, handle: HANDLE, accessJwt: ACCESS3, refreshJwt: REFRESH3 });
+    };
+    const lateRetry: Route = async (x) => {
+      if (!is(x, PUT) || x.headers.authorization !== `Bearer ${ACCESS2}`) return undefined;
+      await held;
+      return json(401, {});
+    };
+    const { fetch, sent } = fake(lateRetry, gatedRefresh, renewing(CHAIN), acceptOnly());
+    const y = call(s, fetch, PUT, putBody("y"));
+    while (!sent.some((x) => is(x, PUT) && x.headers.authorization === `Bearer ${ACCESS2}`)) {
+      await later(1);
+    }
+    const refresh = refreshSession(s, fetch);
+    await later(5);
+    release();
+    expect((await y).ok).toBe(false);
+    expect(s.expired).toBe(true);
+    open();
+    expect(await refresh).toEqual({ code: "session_expired" });
+    expect(s.expired).toBe(true);
   });
 });

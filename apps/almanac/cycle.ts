@@ -5,6 +5,7 @@ import {
   VIEW_NSID,
   describeFailure,
   isDid,
+  normalizePdsUrl,
   pollRepos,
   writesNeeded,
   type Dangling,
@@ -32,7 +33,7 @@ export interface CycleOptions {
   readonly now: number;
   readonly signal?: AbortSignal;
   readonly aliasTrust?: readonly string[];
-  readonly state?: CycleState;
+  readonly state?: Omit<CycleState, "reader"> & { readonly reader?: AtReader };
 }
 
 export type Skipped = "listing_incomplete" | "session_expired" | "rate_limited" | "stopped";
@@ -52,6 +53,17 @@ export interface CycleResult {
   readonly ms: { readonly poll: number; readonly compute: number; readonly publish: number };
 }
 
+function primed(poll: PollState | undefined, pdsUrl: string): AtReader {
+  const reader = new AtReader();
+  if (poll?.pdsUrl === normalizePdsUrl(pdsUrl) && poll.collection === CLAIM_NSID) {
+    reader.observe(
+      Object.values(poll.repos).flatMap((r) => r.records),
+      { complete: false },
+    );
+  }
+  return reader;
+}
+
 export async function runCycle(options: CycleOptions): Promise<CycleResult> {
   const requests: Record<string, number> = {};
   const reads: string[] = [];
@@ -68,10 +80,14 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
   const { session } = options;
   const pdsUrl = session?.origin ?? options.pdsUrl;
   if (pdsUrl === undefined) throw new Error("refused: a cycle needs a session or a PDS URL");
-  const reader = options.state?.reader ?? new AtReader();
+  const reader = options.state?.reader ?? primed(options.state?.poll, pdsUrl);
   const kept = options.state?.publisher;
   const publisher =
-    session === undefined || kept?.session === session ? kept : new Publisher(session, VIEW_NSID);
+    session === undefined
+      ? undefined
+      : kept?.session === session
+        ? kept
+        : new Publisher(session, VIEW_NSID);
   const rejections = new Map(options.state?.rejections ?? []);
   const errors: string[] = [];
   const t0 = performance.now();

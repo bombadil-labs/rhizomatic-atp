@@ -1,4 +1,12 @@
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { checkOrigin } from "../../src/index.js";
 
@@ -21,17 +29,25 @@ function insideGitTree(file: string): boolean {
 
 export function readCredentials(path: string, platform = process.platform): CredentialsResult {
   let file: string;
+  let fd: number | undefined;
   let text: string;
   try {
     file = realpathSync(path);
-    if (!statSync(file).isFile()) return { ok: false, code: "env_not_a_file" };
     if (insideGitTree(file)) return { ok: false, code: "env_inside_git_tree" };
-    if (platform !== "win32" && (statSync(file).mode & 0o077) !== 0) {
+    fd = openSync(
+      file,
+      constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0),
+    );
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { ok: false, code: "env_not_a_file" };
+    if (platform !== "win32" && (st.mode & 0o077) !== 0) {
       return { ok: false, code: "env_mode_not_private" };
     }
-    text = readFileSync(file, "utf8");
+    text = readFileSync(fd, "utf8");
   } catch {
     return { ok: false, code: "env_unreadable" };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
   const found: Record<string, string> = {};
   const lines = text.split(/\r?\n/);

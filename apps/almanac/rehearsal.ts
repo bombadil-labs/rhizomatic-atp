@@ -20,7 +20,7 @@ import {
 import { INDEX_RKEY, rkeyFor } from "./almanac.js";
 import { runCycle, type CycleResult, type CycleState } from "./cycle.js";
 import { loadState, rateLimit, saveState, serveLoop, type Sleep } from "./loop.js";
-import { parseSeeds, writeSeeds, type SeedResult } from "./seeder.js";
+import { writeSeeds, type SeedResult } from "./seeder.js";
 
 export interface Agent {
   readonly handle: string;
@@ -390,8 +390,6 @@ const SEEDS = [
 
 async function serve(pds: LocalPds, log: (line: string) => void): Promise<ServeRehearsal> {
   const keeper = await pds.account("keeper");
-  const parsed = parseSeeds(SEEDS);
-  if (!parsed.ok) throw new Error(parsed.reason);
   const seeded: SeedResult[] = [];
   const seedWrites: number[] = [];
   for (const offset of [0, 3_600_000]) {
@@ -400,7 +398,7 @@ async function serve(pds: LocalPds, log: (line: string) => void): Promise<ServeR
       if (/(put|create)Record$/.test(new URL(url).pathname)) writes++;
       return pds.fetch(url, init);
     };
-    seeded.push(await writeSeeds(counting, keeper.session, parsed.seeds, Date.now() + offset));
+    seeded.push(await writeSeeds(counting, keeper.session, SEEDS, Date.now() + offset));
     seedWrites.push(writes);
   }
   let t = Date.now();
@@ -430,6 +428,7 @@ async function serve(pds: LocalPds, log: (line: string) => void): Promise<ServeR
       login: (f) => pds.login(keeper.handle, f),
       intervalMs: 60_000,
       now: () => t,
+      clock: () => t,
       sleep,
       signal: stop.signal,
       save: (s) => saveState(statePath, s),
