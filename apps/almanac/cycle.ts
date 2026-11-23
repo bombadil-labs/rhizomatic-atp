@@ -140,7 +140,12 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
     skipped = "session_expired";
     errors.push(`publish skipped: ${skipped}`);
   } else {
-    publish = await publisher.reconcile(fetch, views.records, new Set(views.skipped));
+    publish = await publisher.reconcile(
+      fetch,
+      views.records,
+      new Set(views.skipped),
+      options.signal,
+    );
     if (publish.refused !== undefined) errors.push(`publish ${describeFailure(publish.refused)}`);
     for (const f of publish.failed) errors.push(`publish ${describeFailure(f)}`);
     if (publish.pending.length > 0) errors.push(`publish pending: ${publish.pending.join(" ")}`);

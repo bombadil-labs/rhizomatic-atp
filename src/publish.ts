@@ -1,6 +1,12 @@
-import { encodeRecord, writesNeeded, type AtValue, type Writes } from "./atjson.js";
+import {
+  MAX_RECORD_BYTES,
+  encodeRecord,
+  writesNeeded,
+  type AtValue,
+  type Writes,
+} from "./atjson.js";
 import { checkCid, isDid, isHandle, isNsid, isRkey } from "./lexicon.js";
-import { DEADLINE_MS, listCollection, normalizePdsUrl, request } from "./poll.js";
+import { DEADLINE_MS, MAX_PAGE_BYTES, listCollection, normalizePdsUrl, request } from "./poll.js";
 
 export type HttpLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -22,6 +28,7 @@ export type FailureCode =
   | "refresh_echo"
   | "login_timeout"
   | "write_timeout"
+  | "write_stopped"
   | "refresh_timeout"
   | "refused"
   | "list_failed";
@@ -120,7 +127,7 @@ type Refused = {
   status?: number;
   name?: string;
   expired: boolean;
-  kind: "rejected" | "redirect" | "network" | "bad" | "timeout";
+  kind: "rejected" | "redirect" | "network" | "bad" | "timeout" | "stopped";
 };
 type Posted = { ok: true; value: Record<string, unknown> } | Refused;
 
@@ -131,6 +138,7 @@ async function post(
   body: unknown,
   echoes: (s: string) => boolean,
   authorization?: string,
+  signal?: AbortSignal,
 ): Promise<Posted> {
   const headers: Record<string, string> = {};
   if (body !== undefined) headers["content-type"] = "application/json";
@@ -139,12 +147,13 @@ async function post(
     fetch,
     url,
     { method: "POST", headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) },
-    { deadlineMs: ms, maxBytes: MAX_RESPONSE_BYTES },
+    { deadlineMs: ms, maxBytes: MAX_RESPONSE_BYTES, ...(signal === undefined ? {} : { signal }) },
   );
   const status = a.status === undefined || a.status === 0 ? {} : { status: a.status };
   if (a.error === "redirect") return { ok: false, kind: "redirect", expired: false, ...status };
   if (a.status === undefined) {
-    return { ok: false, kind: a.error === "timeout" ? "timeout" : "network", expired: false };
+    const kind = a.error === "timeout" || a.error === "stopped" ? a.error : "network";
+    return { ok: false, kind, expired: false };
   }
   let obj: Record<string, unknown> | undefined;
   try {
@@ -308,6 +317,7 @@ export async function call(
   fetch: HttpLike,
   nsid: string,
   body: unknown,
+  signal?: AbortSignal,
 ): Promise<Called> {
   if (!isNsid(nsid)) throw new Error("refused: the method is not an NSID");
   const s = SECRETS.get(session);
@@ -322,6 +332,7 @@ export async function call(
       body,
       (x) => session.echoes(x),
       `Bearer ${s.access}`,
+      signal,
     );
     if (r.ok) return r;
     const failure = failureOf("write", r);
@@ -346,10 +357,34 @@ export interface ReconcileResult {
 
 const NOTHING = { writes: { put: [], delete: [] }, put: [], deleted: [], failed: [], pending: [] };
 
+export interface PublishBounds {
+  readonly recordBytes: number;
+  readonly envelopeBytes: number;
+  readonly pageBytes: number;
+  readonly records: number;
+}
+
+export const PUBLISH_BOUNDS: PublishBounds = {
+  recordBytes: MAX_RECORD_BYTES,
+  envelopeBytes: 2_048,
+  pageBytes: MAX_PAGE_BYTES,
+  records: 10_000,
+};
+
+const STRAY_RECORDS = 100;
+
+export function listingFor(b: PublishBounds) {
+  const pageLimit = Math.max(1, Math.floor(b.pageBytes / (b.recordBytes + b.envelopeBytes)));
+  const maxRecordsPerRepo = b.records + STRAY_RECORDS;
+  const maxPages = Math.ceil(maxRecordsPerRepo / pageLimit) + 1;
+  return { pageLimit, maxPageBytes: b.pageBytes, maxRecordsPerRepo, maxPages };
+}
+
 export class Publisher {
   constructor(
     readonly session: Session,
     readonly collection: string,
+    readonly bounds: PublishBounds = PUBLISH_BOUNDS,
   ) {
     if (!isNsid(collection)) throw new Error("refused: the collection is not an NSID");
   }
@@ -357,7 +392,12 @@ export class Publisher {
   async #held(fetch: HttpLike): Promise<Map<string, { cid: string; json: string }> | undefined> {
     const prefix = `at://${this.session.did}/${this.collection}/`;
     const listed = await listCollection(
-      { fetch, pdsUrl: this.session.origin, collection: this.collection },
+      {
+        fetch,
+        pdsUrl: this.session.origin,
+        collection: this.collection,
+        ...listingFor(this.bounds),
+      },
       this.session.did,
     );
     if (listed.error !== undefined) return undefined;
@@ -382,8 +422,12 @@ export class Publisher {
     fetch: HttpLike,
     next: ReadonlyMap<string, string>,
     keep: ReadonlySet<string> = new Set(),
+    signal?: AbortSignal,
   ): Promise<ReconcileResult> {
     if (this.session.expired) return { ...NOTHING, refused: { code: "session_expired" } };
+    if (next.size > this.bounds.records) {
+      return { ...NOTHING, refused: { code: "refused", reason: "more records than the bound" } };
+    }
     for (const [rkey, json] of next) {
       let type: unknown;
       try {
@@ -413,35 +457,53 @@ export class Publisher {
     ];
     const put: string[] = [];
     const deleted: string[] = [];
+    const failed: Failure[] = [];
     for (const [i, { op, rkey, json }] of ops.entries()) {
+      if (signal?.aborted === true) {
+        const pending = ops.slice(i).map((o) => o.rkey);
+        return { writes, put, deleted, failed, pending, refused: { code: "write_stopped" } };
+      }
       const swapRecord = held.get(rkey)?.cid ?? null;
       const r =
         op === "put"
-          ? await call(this.session, fetch, "com.atproto.repo.putRecord", {
-              repo,
-              collection,
-              rkey,
-              record: JSON.parse(json) as unknown,
-              swapRecord,
-            })
-          : await call(this.session, fetch, "com.atproto.repo.deleteRecord", {
-              repo,
-              collection,
-              rkey,
-              swapRecord,
-            });
+          ? await call(
+              this.session,
+              fetch,
+              "com.atproto.repo.putRecord",
+              {
+                repo,
+                collection,
+                rkey,
+                record: JSON.parse(json) as unknown,
+                swapRecord,
+              },
+              signal,
+            )
+          : await call(
+              this.session,
+              fetch,
+              "com.atproto.repo.deleteRecord",
+              {
+                repo,
+                collection,
+                rkey,
+                swapRecord,
+              },
+              signal,
+            );
       const failure: Failure | undefined = !r.ok
         ? r.failure
         : op === "put" &&
             (r.value.uri !== `at://${repo}/${collection}/${rkey}` || !checkCid(r.value.cid).ok)
           ? { code: "write_bad_response" }
           : undefined;
+      if (failure !== undefined) failed.push({ ...failure, op, rkey });
+      if (failure?.name === "InvalidSwap") continue;
       if (failure !== undefined) {
-        const pending = ops.slice(i + 1).map((o) => o.rkey);
-        return { writes, put, deleted, failed: [{ ...failure, op, rkey }], pending };
+        return { writes, put, deleted, failed, pending: ops.slice(i + 1).map((o) => o.rkey) };
       }
       (op === "put" ? put : deleted).push(rkey);
     }
-    return { writes, put, deleted, failed: [], pending: [] };
+    return { writes, put, deleted, failed, pending: [] };
   }
 }

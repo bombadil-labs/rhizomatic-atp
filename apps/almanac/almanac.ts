@@ -17,6 +17,7 @@ import {
 } from "@bombadil/rhizomatic";
 import {
   MAX_RECORD_BYTES,
+  PUBLISH_BOUNDS,
   ROLES,
   RecordTooLarge,
   VIEW_NSID,
@@ -395,13 +396,14 @@ function indexRecord(
   index: readonly { subject: string; rkey: string }[],
   facts: IndexFacts | undefined,
   maxBytes: number,
+  capped: number,
 ): string {
   const stale = facts === undefined ? [] : [...facts.staleRepos].sort(cmp);
   const build = (n: number, s: number): Json => ({
     $type: VIEW_NSID,
     kind: "index",
     subjects: index.slice(0, n),
-    ...(n < index.length ? { subjectsTruncated: index.length - n } : {}),
+    ...(index.length - n + capped > 0 ? { subjectsTruncated: index.length - n + capped } : {}),
     ...(facts === undefined
       ? {}
       : {
@@ -417,17 +419,25 @@ function indexRecord(
   return encodeRecord(build(n, s));
 }
 
+export const MAX_SUBJECTS = PUBLISH_BOUNDS.records - 1;
+
 export function buildViewRecords(
   views: readonly SubjectView[],
   facts?: IndexFacts,
   maxBytes = MAX_RECORD_BYTES,
+  maxSubjects = MAX_SUBJECTS,
 ): ViewReport {
   const out = new Map<string, string>();
   const index: { subject: string; rkey: string }[] = [];
   const truncated: { rkey: string; count: number }[] = [];
   const tooLarge: string[] = [];
   const skipped: string[] = [];
+  let capped = 0;
   for (const view of [...views].sort((a, b) => cmp(a.subject, b.subject))) {
+    if (index.length >= maxSubjects) {
+      capped++;
+      continue;
+    }
     const rkey = rkeyFor(view.subject);
     if (rkey.length > 512 || out.has(rkey) || rkey === INDEX_RKEY) {
       skipped.push(rkey.slice(0, 512));
@@ -443,7 +453,7 @@ export function buildViewRecords(
       skipped.push(rkey);
     }
   }
-  out.set(INDEX_RKEY, indexRecord(index, facts, maxBytes));
+  out.set(INDEX_RKEY, indexRecord(index, facts, maxBytes, capped));
   return {
     records: new Map([...out].sort(([a], [b]) => cmp(a, b))),
     truncated,

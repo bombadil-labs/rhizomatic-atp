@@ -1,4 +1,4 @@
-import { isDid, isRkey, type FetchedRecord } from "./lexicon.js";
+import { isCidString, isDid, isRkey, type FetchedRecord } from "./lexicon.js";
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -39,7 +39,7 @@ export const DEADLINE_MS = 30_000;
 const MAX_URI_CHARS = 8192;
 
 export function isSnapshotRecord(did: string, collection: string, r: unknown): r is FetchedRecord {
-  if (!isMap(r) || typeof r.uri !== "string" || !isText(r.cid) || r.value === undefined)
+  if (!isMap(r) || typeof r.uri !== "string" || !isCidString(r.cid) || r.value === undefined)
     return false;
   const prefix = `at://${did}/${collection}/`;
   return (
@@ -116,7 +116,13 @@ export interface PollOptions {
 }
 
 export const LIST_REPOS_LIMIT = 1000;
-const DEFAULTS = { pageLimit: 100, maxPages: 1000, maxPageBytes: 4_000_000, maxRecords: 10_000 };
+export const MAX_PAGE_BYTES = 4_000_000;
+const DEFAULTS = {
+  pageLimit: 100,
+  maxPages: 1000,
+  maxPageBytes: MAX_PAGE_BYTES,
+  maxRecords: 10_000,
+};
 
 type Page =
   { ok: true; body: Record<string, unknown> } | { ok: false; message: string; status?: number };

@@ -123,7 +123,8 @@ A property test checks this with random records.
   saved failure and wait.
 - The poll checks only the AT envelope of each listed record: a URI `at://<did>/<collection>/<rkey>`
   of the requested repository and collection, with a valid record key of up to 512 characters and
-  at most 8,192 characters in all, a non-empty CID, and a value.
+  at most 8,192 characters in all, a CID in base32 multibase form (`b` and `a-z2-7`, at most 1,024
+  characters), and a value.
 - An entry that fails the envelope check fails the read of that repository. Nothing is dropped. The
   old snapshot stays, the repository is `stale`, the failure is counted, and the new `rev` is not
   saved.
@@ -198,9 +199,29 @@ rkey>`. It ignores the others and never deletes them.
   for an rkey that must not exist yet. A `deleteRecord` carries the CID just listed.
 - So a write that arrives late cannot overwrite newer content. The PDS refuses it with
   `InvalidSwap`.
-- The first failed write stops the batch. The rest is `pending`. The next cycle lists again and
-  repairs what is missing or wrong.
-- A failed listing is `list_failed`. Nothing is written.
+- An `InvalidSwap` on one key skips that key. The other writes go on. The skipped key is reported
+  as a failure, so the cycle counts as failed.
+- Any other failed write (network, timeout, 401 after a refresh, 429, 5xx) stops the batch. The
+  rest is `pending`. The next cycle lists again and repairs what is missing or wrong.
+- A failed listing is `list_failed`. Nothing is written, and nothing is deleted.
+- A stop signal is checked after the listing and before each write, and it cuts short a write in
+  flight. After a stop, no further write is sent.
+- The listing bounds follow from the publishing bounds, in `listingFor(PUBLISH_BOUNDS)`. A page
+  asks for as many records as fit the page byte bound at the largest record size. The total
+  bound is the record bound (10,000) plus a margin for stray records.
+- So the publisher can always list what it published. It refuses a call with more records than
+  its bound. The almanac publishes at most 9,999 subjects and counts the rest in the index as
+  `subjectsTruncated`.
+
+#### What the publisher guarantees
+
+- The publisher is a reconciler with one writer per account. Two publishers on one account are
+  not supported.
+- After any failure, the first later cycle that completes makes the published views equal to the
+  computed views.
+- Between those two points, a view can be missing or old. After a write that timed out and
+  committed late, a view can be wrong for up to one cycle.
+- A read or listing problem never causes a delete.
 - A 401, `ExpiredToken` or `InvalidToken` is an expired access token. This is decided before the
   error name is checked for display. A 429 is never an expired token, whatever its name.
 - On an expired access token, the session calls `com.atproto.server.refreshSession` once. Then it
@@ -488,6 +509,7 @@ What the rehearsal does not prove:
   a CID the reader has seen, and a restarted reader may admit that body.
 - Without signatures, a PDS that lies in both the listing and the URI can attribute a claim to another DID.
 - No negation trust. Any author may negate any claim. There is no reader option to limit it.
+- When `npm run poll` cannot save its state file, it prints `state_save_failed` and exits 1.
 - The `poll` CLI keeps no reader between runs. With `--state`, it primes its reader from the saved
   snapshots, as `serve` does. It shows no `replaced` or `gone` history from earlier runs.
 - The Lexicon schemas are not published yet. No `_lexicon` DNS record exists for `rhizomatic.pub`.

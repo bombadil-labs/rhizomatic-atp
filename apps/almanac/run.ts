@@ -27,7 +27,14 @@ const polled = await pollRepos({
   collection: CLAIM_NSID,
   ...(state === undefined ? {} : { state }),
 });
-if (statePath !== undefined) saveState(statePath, polled.state);
+if (statePath !== undefined) {
+  try {
+    saveState(statePath, polled.state);
+  } catch {
+    process.stderr.write("state_save_failed\n");
+    process.exitCode = 1;
+  }
+}
 for (const e of polled.errors) process.stderr.write(`poll error (${e.stage}): ${e.message}\n`);
 const reader = primed(state, pdsUrl);
 const report = reader.observe(polled.records, {

@@ -239,6 +239,7 @@ export async function serveLoop(o: LoopOptions): Promise<string | undefined> {
       `${new Date(o.now()).toISOString()} cycle ${code ?? "ok"} requests ${counts || "none"} ` +
         `puts=${p?.put.length ?? 0} deletes=${p?.deleted.length ?? 0} ` +
         `stale=${result?.stale.length ?? 0} errors=${result?.errors.length ?? 0} ` +
+        (p?.failed.length ? `failed=${shown(p.failed.map((f) => f.rkey ?? ""))} ` : "") +
         `ms=${Math.round(elapsed)} next=${Math.round(wait)}`,
     );
     if (result?.planned !== undefined) {
