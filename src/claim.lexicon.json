@@ -1,6 +1,6 @@
 {
   "lexicon": 1,
-  "id": "example.rhizomatic.claim",
+  "id": "pub.rhizomatic.claim",
   "description": "Draft. One small claim: a value for a key of a subject. The NSID is a placeholder.",
   "defs": {
     "main": {

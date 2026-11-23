@@ -21,7 +21,7 @@ The package has two layers:
 
 ### The claim record
 
-The Lexicon draft is `src/claim.lexicon.json`. The NSID is a placeholder: `example.rhizomatic.claim`.
+The Lexicon draft is `src/claim.lexicon.json`. The NSID is `pub.rhizomatic.claim`, under the domain `rhizomatic.pub`. The almanac writes its views as `pub.rhizomatic.almanac.view`.
 The constants `CLAIM_NSID` and `VIEW_NSID` hold the two NSIDs.
 
 | Field       | Type       | Rule                                                                                    |
@@ -197,4 +197,4 @@ split or ordered.
 - No negation trust. Any author may negate any claim. There is no reader option to limit it.
 - The CLI does not keep the reader between runs. So it shows no `replaced` or `gone` history, and a
   stale repository's records are not shown at all.
-- The Lexicon NSIDs are placeholders.
+- The Lexicon schemas are not published yet. No `_lexicon` DNS record exists for `rhizomatic.pub`.
