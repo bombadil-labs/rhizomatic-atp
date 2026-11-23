@@ -33,22 +33,59 @@ const isMap = (v: unknown): v is Record<string, unknown> =>
 const isText = (v: unknown): v is string => typeof v === "string" && v !== "";
 const isCount = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
 
-export const isSnapshotRecord = (did: string, r: unknown): r is FetchedRecord =>
-  isMap(r) &&
-  typeof r.uri === "string" &&
-  parseAtUri(r.uri).ok &&
-  r.uri.startsWith(`at://${did}/`) &&
-  checkCid(r.cid).ok &&
-  r.value !== undefined;
+export const MAX_FAILURES = 1_000_000;
+export const DEADLINE_MS = 30_000;
 
-export const isRepoSnapshot = (did: string, v: unknown): v is RepoSnapshot =>
+export function isSnapshotRecord(did: string, collection: string, r: unknown): r is FetchedRecord {
+  if (!isMap(r) || typeof r.uri !== "string" || r.value === undefined) return false;
+  const uri = parseAtUri(r.uri);
+  return (
+    uri.ok && uri.value.did === did && uri.value.collection === collection && checkCid(r.cid).ok
+  );
+}
+
+const isRepoSnapshot = (did: string, collection: string, v: unknown) =>
   isMap(v) &&
   isText(v.rev) &&
   Array.isArray(v.records) &&
-  v.records.every((r) => isSnapshotRecord(did, r));
+  v.records.every((r) => isSnapshotRecord(did, collection, r));
 
-export const isRepoFailure = (v: unknown): v is RepoFailure =>
-  isMap(v) && isText(v.rev) && isCount(v.failures) && isCount(v.wait);
+const isRepoFailure = (v: unknown) =>
+  isMap(v) &&
+  isText(v.rev) &&
+  isCount(v.failures) &&
+  (v.failures as number) >= 1 &&
+  (v.failures as number) <= MAX_FAILURES &&
+  isCount(v.wait) &&
+  (v.wait as number) <= MAX_BACKOFF_CYCLES;
+
+export const isPollState = (v: unknown): v is PollState =>
+  isMap(v) &&
+  isText(v.pdsUrl) &&
+  isText(v.collection) &&
+  isMap(v.repos) &&
+  isMap(v.failures) &&
+  Object.entries(v.repos).every(([did, r]) => isRepoSnapshot(did, v.collection as string, r)) &&
+  Object.values(v.failures).every(isRepoFailure);
+
+export async function withDeadline<T>(
+  ms: number,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T | "timeout"> {
+  const stop = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<"timeout">((done) => {
+    timer = setTimeout(() => {
+      stop.abort();
+      done("timeout");
+    }, ms);
+  });
+  try {
+    return await Promise.race([run(stop.signal), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export interface PollResult {
   readonly records: readonly FetchedRecord[];
@@ -70,6 +107,7 @@ export interface PollOptions {
   readonly maxPageBytes?: number;
   readonly maxRecordsPerRepo?: number;
   readonly signal?: AbortSignal;
+  readonly deadlineMs?: number;
 }
 
 export const LIST_REPOS_LIMIT = 1000;
@@ -97,10 +135,20 @@ export async function readBounded(res: Response, max: number): Promise<string | 
   return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
 }
 
-async function getPage(fetch: FetchLike, url: string, maxBytes: number): Promise<Page> {
+async function getPage(fetch: FetchLike, url: string, maxBytes: number, ms: number): Promise<Page> {
+  const page = await withDeadline(ms, (signal) => readPage(fetch, url, maxBytes, signal));
+  return page === "timeout" ? { ok: false, message: "timeout" } : page;
+}
+
+async function readPage(
+  fetch: FetchLike,
+  url: string,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<Page> {
   let res: Response;
   try {
-    res = await fetch(url, { redirect: "manual" });
+    res = await fetch(url, { redirect: "manual", signal });
   } catch {
     return { ok: false, message: "network_error" };
   }
@@ -152,7 +200,12 @@ async function listAll(
     if (options.signal?.aborted === true) return { items: out, error: "stopped" };
     const query = new URLSearchParams({ ...params, limit: String(limit) });
     if (cursor !== undefined) query.set("cursor", cursor);
-    const page = await getPage(options.fetch, `${base}/xrpc/${method}?${query}`, maxBytes);
+    const page = await getPage(
+      options.fetch,
+      `${base}/xrpc/${method}?${query}`,
+      maxBytes,
+      options.deadlineMs ?? DEADLINE_MS,
+    );
     if (!page.ok) {
       return {
         items: out,
@@ -198,12 +251,13 @@ async function readRepo(
   if (listed.status === 429 || listed.error === "stopped") return failed;
   const records: FetchedRecord[] = [];
   for (const r of listed.items) {
-    const { uri, cid, value } = (r ?? {}) as Record<string, unknown>;
-    if (typeof uri !== "string" || typeof cid !== "string" || value === undefined) {
-      return { error: "bad_record_entry" };
+    if (!isSnapshotRecord(did, options.collection, r)) {
+      const uri = (r as { uri?: unknown } | null)?.uri;
+      const outside =
+        typeof uri === "string" && !uri.startsWith(`at://${did}/${options.collection}/`);
+      return { error: outside ? "record_outside_repo" : "bad_record_entry" };
     }
-    if (!uri.startsWith(`at://${did}/`)) return { error: "record_outside_repo" };
-    if (isSnapshotRecord(did, r)) records.push({ uri, cid, value });
+    records.push({ uri: r.uri, cid: r.cid, value: r.value });
   }
   return listed.error === undefined ? { records } : failed;
 }
@@ -300,14 +354,17 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
     const read =
       typeof rev === "string" && rev !== "" ? await readRepo(options, did) : { error: "no_rev" };
     if ("error" in read) {
-      if (read.error !== "stopped") errors.push({ stage: "listRecords", did, message: read.error });
+      const stopped = read.error === "stopped" || options.signal?.aborted === true;
+      if (!stopped) errors.push({ stage: "listRecords", did, message: read.error });
       stale.add(did);
       if (kept !== undefined) repos.set(did, kept);
-      if (read.status === 429 || read.error === "stopped") {
-        halted = read.error === "stopped" ? "stopped" : "rate_limited";
+      if (stopped || read.status === 429) {
+        halted = stopped ? "stopped" : "rate_limited";
         if (failed !== undefined) failures.set(did, failed);
-      } else if (typeof rev === "string" && rev !== "") {
-        const n = again ? failed.failures + 1 : 1;
+      } else if (typeof rev !== "string" || rev === "") {
+        if (failed !== undefined) failures.set(did, failed);
+      } else {
+        const n = again ? Math.min(failed.failures + 1, MAX_FAILURES) : 1;
         failures.set(did, { rev, failures: n, wait: Math.min(2 ** (n - 1), MAX_BACKOFF_CYCLES) });
       }
     } else {

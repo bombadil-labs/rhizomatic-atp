@@ -1,6 +1,6 @@
 import { encodeRecord, writesNeeded, type AtValue, type Writes } from "./atjson.js";
 import { checkCid, isDid, isHandle, isNsid, isRkey, parseAtUri } from "./lexicon.js";
-import { listCollection, normalizePdsUrl, readBounded } from "./poll.js";
+import { DEADLINE_MS, listCollection, normalizePdsUrl, readBounded, withDeadline } from "./poll.js";
 
 export type HttpLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -19,6 +19,9 @@ export type FailureCode =
   | "refresh_network"
   | "refresh_bad_response"
   | "refresh_echo"
+  | "login_timeout"
+  | "write_timeout"
+  | "refresh_timeout"
   | "refused"
   | "adopt_failed";
 
@@ -66,6 +69,7 @@ interface Secrets {
   readonly origin: string;
   readonly password: string;
   readonly retired: string[];
+  readonly deadlineMs: number;
   access: string;
   refresh: string;
   gen: number;
@@ -115,11 +119,26 @@ type Refused = {
   status?: number;
   name?: string;
   expired: boolean;
-  kind: "rejected" | "redirect" | "network" | "bad";
+  kind: "rejected" | "redirect" | "network" | "bad" | "timeout";
 };
 type Posted = { ok: true; value: Record<string, unknown> } | Refused;
 
 async function post(
+  ms: number,
+  fetch: HttpLike,
+  url: string,
+  body: unknown,
+  echoes: (s: string) => boolean,
+  authorization?: string,
+): Promise<Posted> {
+  const r = await withDeadline(ms, (signal) =>
+    send(signal, fetch, url, body, echoes, authorization),
+  );
+  return r === "timeout" ? { ok: false, kind: "timeout", expired: false } : r;
+}
+
+async function send(
+  signal: AbortSignal,
   fetch: HttpLike,
   url: string,
   body: unknown,
@@ -136,6 +155,7 @@ async function post(
       headers,
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       redirect: "manual",
+      signal,
     });
   } catch {
     return { ok: false, kind: "network", expired: false };
@@ -188,6 +208,7 @@ export interface SessionOptions {
   readonly pdsUrl: string;
   readonly identifier: string;
   readonly password: string;
+  readonly deadlineMs?: number;
 }
 
 export type SessionResult =
@@ -225,7 +246,9 @@ export async function createSession(options: SessionOptions): Promise<SessionRes
   }
   if (options.password === "") return failed({ code: "refused", reason: "empty password" });
   const password = options.password;
+  const deadlineMs = options.deadlineMs ?? DEADLINE_MS;
   const r = await post(
+    deadlineMs,
     options.fetch,
     `${origin}/xrpc/com.atproto.server.createSession`,
     { identifier: options.identifier, password },
@@ -242,6 +265,7 @@ export async function createSession(options: SessionOptions): Promise<SessionRes
     origin,
     password,
     retired: [],
+    deadlineMs,
     access: pair.access,
     refresh: pair.refresh,
     gen: 0,
@@ -254,7 +278,9 @@ function renew(session: Session, s: Secrets, fetch: HttpLike, gen: number) {
   if (s.renewing?.gen === gen) return s.renewing.done;
   if (s.gen !== gen) return (s.renewing?.done ?? Promise.resolve()).then(() => undefined);
   const done = Promise.resolve().then(async (): Promise<Failure | undefined> => {
+    if (s.expired) return { code: "session_expired" };
     const r = await post(
+      s.deadlineMs,
       fetch,
       `${s.origin}/xrpc/com.atproto.server.refreshSession`,
       undefined,
@@ -306,6 +332,7 @@ export async function call(
     if (s === undefined || s.expired) return { ok: false, failure: { code: "session_expired" } };
     const gen = s.gen;
     const r = await post(
+      s.deadlineMs,
       fetch,
       `${s.origin}/xrpc/${nsid}`,
       body,

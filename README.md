@@ -120,10 +120,16 @@ A property test checks this with random records.
 - A repository listed with `active: false` is not read. It is `fresh` with no records.
 - A listing entry whose `did` is not a valid DID, or one DID listed twice with different entries,
   makes the listing incomplete. So the cycle publishes and deletes nothing.
-- A repository entry with an empty `rev` is a failed read of that repository. A record whose URI or
-  CID is not valid is dropped before the snapshot.
-- The poller saves only what `loadState` accepts. Both use the same checks, `isRepoSnapshot` and
-  `isRepoFailure`.
+- A repository entry with an empty `rev` is a failed read. It keeps the old snapshot and the
+  saved failure and wait.
+- A record whose URI or CID is not valid, or whose URI is not in the requested repository and
+  collection, fails the read of that repository. Nothing is dropped. The old snapshot stays, the
+  repository is `stale`, the failure is counted, and the new `rev` is not saved.
+- The poller saves only what `loadState` accepts. Both use the same check, `isPollState`.
+- Every request has a deadline, 30 seconds by default (`deadlineMs`). A request past it is the
+  error `timeout`.
+- A stop is never a repository failure. A read cut short by a stop leaves the saved failure and
+  wait as they were.
 - `complete` is true when the listing was read to the end. Pass `complete`, `fresh` and `stale`
   to the reader.
 - After a failed listing, repositories that were not listed stay in `state`.
@@ -195,6 +201,9 @@ A property test checks this with random records.
   flight, then retries with the newest pair.
 - An expiry seen for an older generation never expires the session.
 - The refresh goes only to the session origin, with the refresh token and `redirect: "manual"`.
+- Login, refresh and every write have a deadline, 30 seconds by default (`deadlineMs` at login).
+  Past it the failure is `login_timeout`, `write_timeout` or `refresh_timeout`. A refresh that
+  times out expires the session and releases every request that waits for it.
 - The refresh response passes the same check as the login response. A token that occurs in the
   session's DID or handle is refused as `refresh_echo`.
 - The new pair replaces the old pair. The last four retired pairs are kept only to drop error
@@ -331,7 +340,8 @@ Arguments:
 - `--env <file>` names the credential file. It holds `ATP_IDENTIFIER`, `ATP_APP_PASSWORD` and
   `ATP_PDS_URL`, one `KEY=value` per line. Lines that start with `#` are ignored.
 - `--no-publish --pds <url>` reads and computes only. It needs no credentials and logs in to nothing.
-- `--state <file>` keeps the poll state between runs.
+- `--state <file>` keeps the poll state between runs. A state file the loader refuses stops the
+  process with exit 2. Delete the file to start again.
 - `--interval <seconds>` sets the wait between cycles: 1 to 86,400. The default is 60.
 - `--max-rps <n>` caps all requests, reads and writes, at n per second: 0.1 to 50. The default is 5.
 - A flag with no value or an empty value, a flag given twice, or any other argument stops the
@@ -359,8 +369,10 @@ Each cycle:
   counts only as whole seconds or as an IMF-fixdate. Any other value counts as absent.
 - A stop signal also ends a wait of the rate cap. After a stop, the rate cap sends no new request.
 - When the session cannot refresh, the next cycle reads the credential file again and logs in.
-- A new login must reach the same PDS and the same account as the first one. Otherwise the process
-  stops with `login_changed` and exit 1. A changed credential file needs a restart.
+- A new login must reach the same PDS and the same account as the first one. The PDS URL from the
+  credential file is compared before anything is sent. The DID is compared after the login.
+  Otherwise the process stops with `login_changed` and exit 1. A changed credential file needs a
+  restart.
 - A login refused with HTTP 401 stops the process with `login_rejected` and exit 1. It is not tried
   again, because a real PDS may lock the account. A network error or a 5xx backs off.
 - The state file is written to a temporary file with a unique name, synced, and renamed. A failed

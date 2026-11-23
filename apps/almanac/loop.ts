@@ -11,8 +11,7 @@ import {
 } from "node:fs";
 import {
   describeFailure,
-  isRepoFailure,
-  isRepoSnapshot,
+  isPollState,
   type HttpLike,
   type PollState,
   type Session,
@@ -65,26 +64,17 @@ export function rateLimit(
 
 export function loadState(path: string): PollState | undefined {
   if (!existsSync(path)) return undefined;
-  let s: Partial<Record<keyof PollState, unknown>> | null;
+  let s: unknown;
   try {
     s = JSON.parse(readFileSync(path, "utf8"));
   } catch {
     throw new Error("state_unreadable");
   }
-  const ok =
-    typeof s === "object" &&
-    s !== null &&
-    typeof s.pdsUrl === "string" &&
-    typeof s.collection === "string" &&
-    typeof s.repos === "object" &&
-    s.repos !== null &&
-    typeof s.failures === "object" &&
-    s.failures !== null &&
-    Object.entries(s.repos).every(([did, r]) => isRepoSnapshot(did, r)) &&
-    Object.values(s.failures).every(isRepoFailure);
-  if (!ok) throw new Error("state_unreadable");
-  return s as unknown as PollState;
+  if (!isPollState(s)) throw new Error("state_unreadable");
+  return s;
 }
+
+export const exitCode = (stopped: string | undefined): number => (stopped === undefined ? 0 : 1);
 
 export function saveState(
   path: string,
@@ -136,7 +126,7 @@ const shown = (items: readonly string[]) =>
 export interface LoopOptions {
   readonly fetch: HttpLike;
   readonly pdsUrl?: string;
-  readonly login?: (fetch: HttpLike) => Promise<SessionResult>;
+  readonly login?: (fetch: HttpLike, origin?: string) => Promise<SessionResult | "login_changed">;
   readonly intervalMs: number;
   readonly now: () => number;
   readonly clock: () => number;
@@ -156,7 +146,7 @@ export async function serveLoop(o: LoopOptions): Promise<string | undefined> {
   let saved = JSON.stringify(o.poll);
   let saveFailed = false;
   let session: Session | undefined;
-  let first: string | undefined;
+  let first: Session | undefined;
   let failures = 0;
   while (!o.signal.aborted) {
     const started = o.clock();
@@ -176,19 +166,22 @@ export async function serveLoop(o: LoopOptions): Promise<string | undefined> {
     let fatal: string | undefined;
     let result: CycleResult | undefined;
     if (o.login !== undefined && (session === undefined || session.expired)) {
-      const r = await o.login(fetch);
-      session = r.ok ? r.session : undefined;
-      const who = r.ok ? `${r.session.origin} ${r.session.did}` : undefined;
-      first ??= who;
-      if (who !== undefined && who !== first) {
-        code = "login_changed";
-        fatal = code;
+      const r = await o.login(fetch, first?.origin);
+      session = r !== "login_changed" && r.ok ? r.session : undefined;
+      first ??= session;
+      if (
+        r === "login_changed" ||
+        (session !== undefined &&
+          `${session.origin} ${session.did}` !== `${first?.origin} ${first?.did}`)
+      ) {
+        fatal = "login_changed";
         session = undefined;
+      } else if (!r.ok) {
+        code = `login_failed ${describeFailure(r.failure)}`;
+        if (r.failure.code === "login_rejected" && r.failure.status === 401)
+          fatal = "login_rejected";
       }
-      if (!r.ok) code = `login_failed ${describeFailure(r.failure)}`;
-      if (!r.ok && r.failure.code === "login_rejected" && r.failure.status === 401) {
-        fatal = "login_rejected";
-      }
+      code ??= fatal;
     }
     if (code === undefined) {
       try {
@@ -205,18 +198,20 @@ export async function serveLoop(o: LoopOptions): Promise<string | undefined> {
         code = "cycle_threw";
       }
     }
-    if (limitMs !== undefined && fatal === undefined) code = "rate_limited";
-    const json = JSON.stringify(state.poll);
-    if (json === saved) saveFailed = false;
-    else if (state.poll !== undefined) {
-      try {
+    if (limitMs !== undefined && fatal === undefined && code !== "cycle_threw") {
+      code = "rate_limited";
+    }
+    try {
+      const json = JSON.stringify(state.poll);
+      if (json === saved) saveFailed = false;
+      else if (state.poll !== undefined) {
         o.save(state.poll);
         saved = json;
         saveFailed = false;
-      } catch {
-        saveFailed = true;
-        code = "state_save_failed";
       }
+    } catch {
+      saveFailed = true;
+      code = "state_save_failed";
     }
     failures = code === undefined ? 0 : failures + 1;
     const elapsed = Math.max(0, o.clock() - started);

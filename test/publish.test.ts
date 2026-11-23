@@ -1203,3 +1203,63 @@ describe("session refresh, round 2", () => {
     ).toBe(true);
   });
 });
+
+describe("session refresh, round 3", () => {
+  it("a new call waits for a refresh in flight, and keeps waiting while the next one starts at once", async () => {
+    const s = await session();
+    let open1 = () => {};
+    const gate1 = new Promise<void>((ok) => (open1 = ok));
+    let open2 = () => {};
+    const gate2 = new Promise<void>((ok) => (open2 = ok));
+    const gated: Route = async (x) => {
+      if (!is(x, REFRESH_METHOD)) return undefined;
+      const second = x.headers.authorization === `Bearer ${REFRESH2}`;
+      await (second ? gate2 : gate1);
+      const [access, refresh] = second ? [ACCESS3, REFRESH3] : [ACCESS2, REFRESH2];
+      return json(200, { did: DID, handle: HANDLE, accessJwt: access, refreshJwt: refresh });
+    };
+    const { fetch, sent } = fake(gated, acceptOnly(ACCESS3));
+    const first = refreshSession(s, fetch);
+    const chained = first.then(() => refreshSession(s, fetch));
+    const c = call(s, fetch, PUT, putBody("c"));
+    await later(5);
+    expect(sent.filter((x) => is(x, PUT))).toEqual([]);
+    open1();
+    await later(5);
+    expect(sent.filter((x) => is(x, PUT))).toEqual([]);
+    open2();
+    expect((await c).ok).toBe(true);
+    await chained;
+    const puts = sent.filter((x) => is(x, PUT));
+    expect(puts.map((x) => x.headers.authorization === `Bearer ${ACCESS3}`)).toEqual([true]);
+  });
+
+  it("a refresh that never answers fails as refresh_timeout after the deadline and releases its waiters", async () => {
+    vi.useFakeTimers();
+    try {
+      const logged = await createSession({
+        fetch: fake(login).fetch,
+        pdsUrl: PDS,
+        identifier: HANDLE,
+        password: PASSWORD,
+        deadlineMs: 30_000,
+      });
+      if (!logged.ok) throw new Error(logged.message);
+      const s = logged.session;
+      const { fetch } = fake(
+        (x) => (is(x, REFRESH_METHOD) ? new Promise<Response>(() => {}) : undefined),
+        acceptOnly(),
+      );
+      const waiting = call(s, fetch, PUT, putBody("a"));
+      await vi.advanceTimersByTimeAsync(30_001);
+      const r = await waiting;
+      expect(!r.ok && r.failure).toMatchObject({
+        code: "session_expired",
+        reason: "refresh_timeout",
+      });
+      expect(s.expired).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

@@ -17,6 +17,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import {
   CLAIM_NSID,
   VIEW_NSID,
+  MAX_FAILURES,
   createSession,
   describeFailure,
   pollRepos,
@@ -27,12 +28,13 @@ import {
 } from "../src/index.js";
 import { runCycle, type CycleResult } from "../apps/almanac/cycle.js";
 import { parseArgs } from "../apps/almanac/args.js";
-import { readCredentials } from "../apps/almanac/env.js";
+import { credentialLogin, readCredentials } from "../apps/almanac/env.js";
 import {
   MAX_BACKOFF_MS,
   loadState,
   rateLimit,
   saveState,
+  exitCode,
   serveLoop,
   sleepFor,
   type LoopOptions,
@@ -69,6 +71,7 @@ const reply = (status: number, body: unknown, headers: Record<string, string> = 
 class FakePds {
   readonly repos = new Map<string, Map<string, Held>>();
   readonly revs = new Map<string, number>();
+  did = ME;
   readonly sent: {
     method: string;
     repo?: string;
@@ -129,7 +132,7 @@ class FakePds {
     if (faulted !== undefined) return faulted;
     if (method === "com.atproto.server.createSession") {
       return reply(200, {
-        did: ME,
+        did: this.did,
         handle: "almanac.example",
         accessJwt: ACCESS,
         refreshJwt: REFRESH,
@@ -1092,9 +1095,9 @@ describe("round 1: the credential file", () => {
     "ATP_IDENTIFIER=almanac.example\nATP_APP_PASSWORD=PlainFixturePassword\nATP_PDS_URL=https://pds.example\n";
 
   it("refuses a directory and a FIFO as not a regular file, without blocking", () => {
+    if (process.platform === "win32") return;
     const dir = tempDir();
     expect(readCredentials(dir)).toEqual({ ok: false, code: "env_not_a_file" });
-    if (process.platform === "win32") return;
     const fifo = join(dir, "pipe.env");
     execFileSync("mkfifo", ["-m", "600", fifo]);
     expect(readCredentials(fifo)).toEqual({ ok: false, code: "env_not_a_file" });
@@ -1443,5 +1446,332 @@ describe("round 2", () => {
       ok: false,
       reason: "--state needs a value",
     });
+  });
+});
+
+describe("round 3", () => {
+  const goodEnv = (url: string) =>
+    `ATP_IDENTIFIER=${ME}\nATP_APP_PASSWORD=${PASSWORD}\nATP_PDS_URL=${url}\n`;
+
+  it("a record with an empty CID fails the read of its repository: the view stays, the repo is stale, and a later good read repairs it", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    const session = await login(pds);
+    let state = (await runCycle({ fetch: pds.fetch, session, now: NOW })).state;
+    pds.claim(A, "r2", "topic:y", "w");
+    const broken = (m: string, u: URL) =>
+      m.endsWith("listRecords") && u.searchParams.get("repo") === A
+        ? reply(200, { records: pds.records(A, CLAIM_NSID).map((r) => ({ ...r, cid: "" })) })
+        : undefined;
+    pds.fault = broken;
+    const bad = await runCycle({ fetch: pds.fetch, session, now: NOW, state });
+    expect(bad.stale).toEqual([A]);
+    expect(pds.count("deleteRecord")).toBe(0);
+    expect(bad.state.poll?.repos[A]?.rev).toBe(state.poll?.repos[A]?.rev);
+    expect(bad.state.poll?.failures[A]?.failures).toBe(1);
+    pds.fault = undefined;
+    state = bad.state;
+    for (let i = 0; i < 2; i++)
+      state = (await runCycle({ fetch: pds.fetch, session, now: NOW, state })).state;
+    expect(state.poll?.repos[A]?.rev).toBe(`rev${pds.revs.get(A)}`);
+    expect(pds.repos.get(ME)?.has(`${VIEW_NSID}/s.topic:y`)).toBe(true);
+  });
+
+  it.each([
+    ["an empty CID", (r: { cid: string }) => ({ ...r, cid: "" })],
+    [
+      "a URI in another collection",
+      (r: { uri: string }) => ({ ...r, uri: r.uri.replace(CLAIM_NSID, "pub.example.other") }),
+    ],
+  ])(
+    "a negation listed with %s still holds: its target is not republished as current",
+    async (_, spoil) => {
+      const pds = new FakePds();
+      const wrong = pds.claim(A, "r1", "topic:x", "wrong");
+      pds.claim(B, "r1", "topic:x", "right", {
+        negates: { uri: `at://${A}/${CLAIM_NSID}/r1`, cid: wrong.cid },
+        createdAt: "2026-01-02T00:00:00Z",
+      });
+      const session = await login(pds);
+      const first = await runCycle({ fetch: pds.fetch, session, now: NOW });
+      pds.claim(B, "r2", "topic:y", "more");
+      pds.fault = (m, u) =>
+        m.endsWith("listRecords") && u.searchParams.get("repo") === B
+          ? reply(200, { records: pds.records(B, CLAIM_NSID).map((r) => spoil(r)) })
+          : undefined;
+      const next = await runCycle({ fetch: pds.fetch, session, now: NOW, state: first.state });
+      expect(next.stale).toEqual([B]);
+      const view = pds.repos.get(ME)?.get(`${VIEW_NSID}/s.topic:x`)?.value as {
+        keys: { latest?: { value: string } }[];
+      };
+      expect(view.keys[0]?.latest?.value).not.toBe("wrong");
+    },
+  );
+
+  it("an empty rev keeps the repository's failure and wait and its old snapshot", async () => {
+    const pds = new FakePds();
+    const failure = { rev: "rev9", failures: 3, wait: 5 };
+    const snap = { rev: "rev1", records: [] };
+    const state: PollState = {
+      pdsUrl: PDS,
+      collection: CLAIM_NSID,
+      repos: { [A]: snap },
+      failures: { [A]: failure },
+    };
+    pds.fault = (m) =>
+      m.endsWith("listRepos") ? reply(200, { repos: [{ did: A, rev: "" }] }) : undefined;
+    const r = await pollRepos({ fetch: pds.fetch, pdsUrl: PDS, collection: CLAIM_NSID, state });
+    expect([r.state.failures[A], r.state.repos[A], r.stale]).toEqual([failure, snap, [A]]);
+  });
+
+  it("a stop while a read waits in the rate cap is not a repository failure", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "a");
+    const prior = { rev: "revOld", failures: 2, wait: 0 };
+    const state: PollState = {
+      pdsUrl: PDS,
+      collection: CLAIM_NSID,
+      repos: {},
+      failures: { [A]: prior },
+    };
+    const stop = new AbortController();
+    const fetch = rateLimit(pds.fetch, 0.01, () => performance.now(), sleepFor, stop.signal);
+    setTimeout(() => stop.abort(), 20);
+    const r = await pollRepos({
+      fetch,
+      pdsUrl: PDS,
+      collection: CLAIM_NSID,
+      state,
+      signal: stop.signal,
+    });
+    expect(r.halted).toBe("stopped");
+    expect(r.state.failures).toEqual({ [A]: prior });
+    expect(r.errors.filter((e) => e.stage === "listRecords")).toEqual([]);
+  });
+
+  it("a re-login whose credential file names another PDS sends nothing to it and stops with login_changed", async () => {
+    const a = new FakePds();
+    a.claim(A, "r1", "topic:x", "v");
+    const b = new FakePds();
+    const env = join(tempDir(), "almanac.env");
+    writeFileSync(env, goodEnv(PDS), { mode: 0o600 });
+    let expire = true;
+    a.fault = (m) => {
+      if (m.endsWith("putRecord") && expire) {
+        expire = false;
+        writeFileSync(env, goodEnv("https://other.example"), { mode: 0o600 });
+        return reply(401, {});
+      }
+      return m.endsWith("refreshSession") ? reply(400, { error: "ExpiredToken" }) : undefined;
+    };
+    const both: HttpLike = (url, init) =>
+      new URL(url).host === "pds.example" ? a.fetch(url, init) : b.fetch(url, init);
+    const run = await loop(a, 5, { fetch: both, login: credentialLogin(env) });
+    expect(run.result).toBe("login_changed");
+    expect(b.sent).toEqual([]);
+  });
+
+  it("a re-login to the same PDS that returns another DID stops with login_changed", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    let expire = true;
+    pds.fault = (m) => {
+      if (m.endsWith("putRecord") && expire) {
+        expire = false;
+        pds.did = "did:plc:someoneelse";
+        return reply(401, {});
+      }
+      return m.endsWith("refreshSession") ? reply(400, { error: "ExpiredToken" }) : undefined;
+    };
+    const run = await loop(pds, 5, {
+      login: (f) =>
+        createSession({ fetch: f, pdsUrl: PDS, identifier: "almanac.example", password: PASSWORD }),
+    });
+    expect(run.result).toBe("login_changed");
+  });
+
+  it("a request that never answers is a fixed timeout failure after the deadline, and the loop logs in again", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    let hang = true;
+    const fetch: HttpLike = (url, init) => {
+      if (url.endsWith("refreshSession")) return new Promise(() => {});
+      if (url.endsWith("putRecord") && hang) {
+        hang = false;
+        return Promise.resolve(reply(401, {}));
+      }
+      return pds.fetch(url, init);
+    };
+    const run = await loop(pds, 2, {
+      fetch,
+      login: (f) =>
+        createSession({
+          fetch: f,
+          pdsUrl: PDS,
+          identifier: ME,
+          password: PASSWORD,
+          deadlineMs: 20,
+        }),
+    });
+    const failed = run.cycles[0]?.result?.publish?.failed[0];
+    expect(failed?.reason).toBe("refresh_timeout");
+    expect(run.cycles[1]?.code).toBeUndefined();
+    expect(pds.count("createSession")).toBe(2);
+  });
+
+  it("a read that never answers is the fixed poll error timeout", async () => {
+    const r = await pollRepos({
+      fetch: () => new Promise(() => {}),
+      pdsUrl: PDS,
+      collection: CLAIM_NSID,
+      deadlineMs: 10,
+    });
+    expect(r.errors.map((e) => e.message)).toEqual(["timeout"]);
+  });
+
+  it.each([
+    ["repos as an array", { repos: [] }],
+    ["an empty pdsUrl", { pdsUrl: "" }],
+    ["failures as an array", { failures: [] }],
+    [
+      "a wait above the maximum backoff",
+      { failures: { [A]: { rev: "r", failures: 1, wait: 33 } } },
+    ],
+    [
+      "a failure count above its bound",
+      { failures: { [A]: { rev: "r", failures: MAX_FAILURES + 1, wait: 0 } } },
+    ],
+  ])("refuses a state file with %s", (_, part) => {
+    const path = join(tempDir(), "state.json");
+    writeFileSync(
+      path,
+      JSON.stringify({ pdsUrl: PDS, collection: CLAIM_NSID, repos: {}, failures: {}, ...part }),
+    );
+    expect(() => loadState(path)).toThrow("state_unreadable");
+  });
+
+  it("the failure count stops at its bound, so a saved state always loads", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    const state: PollState = {
+      pdsUrl: PDS,
+      collection: CLAIM_NSID,
+      repos: {},
+      failures: { [A]: { rev: `rev${pds.revs.get(A)}`, failures: MAX_FAILURES, wait: 0 } },
+    };
+    pds.fault = (m) => (m.endsWith("listRecords") ? reply(500, {}) : undefined);
+    const r = await pollRepos({ fetch: pds.fetch, pdsUrl: PDS, collection: CLAIM_NSID, state });
+    const path = join(tempDir(), "state.json");
+    saveState(path, r.state);
+    expect(loadState(path)?.failures[A]?.failures).toBe(MAX_FAILURES);
+  });
+
+  it("a poll state that cannot be serialized is state_save_failed, not a crash", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    pds.fault = (m) =>
+      m.endsWith("listRecords")
+        ? reply(200, {
+            records: pds.records(A, CLAIM_NSID).map((r) => ({ ...r, value: { n: 1 } })),
+          })
+        : undefined;
+    const original = JSON.stringify;
+    let run: Run | undefined;
+    try {
+      JSON.stringify = ((v: unknown, ...rest: never[]) => {
+        if (typeof v === "object" && v !== null && "failures" in v) throw new RangeError("too big");
+        return original(v, ...rest);
+      }) as typeof JSON.stringify;
+      run = await loop(pds, 1, { publish: false });
+    } finally {
+      JSON.stringify = original;
+    }
+    expect(run?.cycles[0]?.code).toBe("state_save_failed");
+  });
+
+  it("a thrown cycle is not hidden by a 429 seen in the same cycle", async () => {
+    const pds = new FakePds();
+    pds.fault = (m) => {
+      if (!m.endsWith("listRepos")) return undefined;
+      const res = reply(429, {});
+      Object.defineProperty(res, "type", {
+        get() {
+          throw new Error("broken response");
+        },
+      });
+      return res;
+    };
+    const run = await loop(pds, 1, { publish: false });
+    expect(run.cycles[0]?.code).toBe("cycle_threw");
+  });
+
+  it("the rate cap survives a rejected sleep: the next caller proceeds", async () => {
+    let first = true;
+    let sent = 0;
+    const limited = rateLimit(
+      async () => {
+        sent++;
+        return reply(200, {});
+      },
+      5,
+      () => 0,
+      async () => {
+        if (first) {
+          first = false;
+          throw new Error("sleep failed");
+        }
+      },
+    );
+    await limited("https://x.example/");
+    await expect(limited("https://x.example/")).rejects.toThrow("sleep failed");
+    await limited("https://x.example/");
+    expect(sent).toBe(2);
+  });
+
+  it.each([
+    ["another PDS", { pdsUrl: "https://other.example" }],
+    ["another collection", { collection: "pub.example.other" }],
+  ])("a saved snapshot for %s is not primed into the reader", async (_, part) => {
+    const poll: PollState = {
+      pdsUrl: PDS,
+      collection: CLAIM_NSID,
+      repos: {
+        [A]: {
+          rev: "rev1",
+          records: [
+            {
+              uri: `at://${A}/${CLAIM_NSID}/r1`,
+              cid: "bafyghost",
+              value: {
+                $type: CLAIM_NSID,
+                subject: "topic:ghost",
+                key: "k",
+                value: "g",
+                createdAt: "2026-01-01T00:00:00Z",
+              },
+            },
+          ],
+        },
+      },
+      failures: {},
+      ...part,
+    };
+    const pds = new FakePds();
+    pds.claim(A, "r2", "topic:other", "o");
+    pds.fault = (m) => (m.endsWith("listRecords") ? reply(500, {}) : undefined);
+    const r = await runCycle({
+      fetch: pds.fetch,
+      pdsUrl: PDS,
+      now: NOW,
+      state: { rejections: new Map(), poll },
+    });
+    expect(r.stale).toEqual([A]);
+    expect(r.planned?.put.map((w) => w.rkey)).not.toContain("s.topic:ghost");
+  });
+
+  it("serve exits 0 only when the loop returns nothing", () => {
+    expect(
+      [undefined, "state_save_failed", "login_rejected", "login_changed"].map(exitCode),
+    ).toEqual([0, 1, 1, 1]);
   });
 });

@@ -8,7 +8,7 @@ import {
   realpathSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { checkOrigin } from "../../src/index.js";
+import { checkOrigin, createSession, type HttpLike, type SessionResult } from "../../src/index.js";
 
 export interface Credentials {
   readonly identifier: string;
@@ -70,3 +70,12 @@ export function readCredentials(path: string, platform = process.platform): Cred
     value: { identifier: found.identifier as string, password: found.password as string, pdsUrl },
   };
 }
+
+export const credentialLogin =
+  (path: string) =>
+  async (fetch: HttpLike, origin?: string): Promise<SessionResult | "login_changed"> => {
+    const c = readCredentials(path);
+    if (!c.ok) return { ok: false, failure: { code: "refused", reason: c.code }, message: c.code };
+    if (origin !== undefined && c.value.pdsUrl !== origin) return "login_changed";
+    return createSession({ fetch, ...c.value });
+  };

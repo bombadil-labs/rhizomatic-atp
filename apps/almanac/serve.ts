@@ -1,7 +1,7 @@
-import { checkOrigin, createSession, type HttpLike, type PollState } from "../../src/index.js";
+import { checkOrigin, type PollState } from "../../src/index.js";
 import { parseArgs } from "./args.js";
-import { readCredentials } from "./env.js";
-import { loadState, rateLimit, saveState, serveLoop, sleepFor } from "./loop.js";
+import { credentialLogin, readCredentials } from "./env.js";
+import { exitCode, loadState, rateLimit, saveState, serveLoop, sleepFor } from "./loop.js";
 
 const USAGE =
   "usage: npm run serve -- (--env <file> | --no-publish --pds <url>) [--state <file>] " +
@@ -64,18 +64,7 @@ const stopped = await serveLoop({
   },
   ...(poll === undefined ? {} : { poll }),
   ...(pdsUrl === undefined ? {} : { pdsUrl }),
-  ...(envPath === undefined
-    ? {}
-    : {
-        login: async (f: HttpLike) => {
-          const c = readCredentials(envPath);
-          if (!c.ok) {
-            const failure = { code: "refused" as const, reason: c.code };
-            return { ok: false as const, failure, message: c.code };
-          }
-          return createSession({ fetch: f, ...c.value });
-        },
-      }),
+  ...(envPath === undefined ? {} : { login: credentialLogin(envPath) }),
 });
 log(`${new Date().toISOString()} stopped${stopped === undefined ? "" : ` ${stopped}`}`);
-process.exit(stopped === undefined ? 0 : 1);
+process.exit(exitCode(stopped));
