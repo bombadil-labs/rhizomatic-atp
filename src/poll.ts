@@ -1,4 +1,4 @@
-import { checkCid, isDid, parseAtUri, type FetchedRecord } from "./lexicon.js";
+import { isDid, isRkey, type FetchedRecord } from "./lexicon.js";
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -36,11 +36,14 @@ const isCount = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
 export const MAX_FAILURES = 1_000_000;
 export const DEADLINE_MS = 30_000;
 
+const MAX_URI_CHARS = 8192;
+
 export function isSnapshotRecord(did: string, collection: string, r: unknown): r is FetchedRecord {
-  if (!isMap(r) || typeof r.uri !== "string" || r.value === undefined) return false;
-  const uri = parseAtUri(r.uri);
+  if (!isMap(r) || typeof r.uri !== "string" || !isText(r.cid) || r.value === undefined)
+    return false;
+  const prefix = `at://${did}/${collection}/`;
   return (
-    uri.ok && uri.value.did === did && uri.value.collection === collection && checkCid(r.cid).ok
+    r.uri.length <= MAX_URI_CHARS && r.uri.startsWith(prefix) && isRkey(r.uri.slice(prefix.length))
   );
 }
 
@@ -65,8 +68,10 @@ export const isPollState = (v: unknown): v is PollState =>
   isText(v.collection) &&
   isMap(v.repos) &&
   isMap(v.failures) &&
-  Object.entries(v.repos).every(([did, r]) => isRepoSnapshot(did, v.collection as string, r)) &&
-  Object.values(v.failures).every(isRepoFailure);
+  Object.entries(v.repos).every(
+    ([did, r]) => isDid(did) && isRepoSnapshot(did, v.collection as string, r),
+  ) &&
+  Object.entries(v.failures).every(([did, f]) => isDid(did) && isRepoFailure(f));
 
 export async function withDeadline<T>(
   ms: number,
@@ -290,6 +295,7 @@ export function normalizePdsUrl(pdsUrl: string): string {
 }
 
 export async function pollRepos(options: PollOptions): Promise<PollResult> {
+  if (!isText(options.collection)) throw new Error("refused: the collection is empty");
   const errors: PollError[] = [];
   const pdsUrl = normalizePdsUrl(options.pdsUrl);
   const bound = options.state?.pdsUrl === pdsUrl && options.state.collection === options.collection;
