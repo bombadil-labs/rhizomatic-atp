@@ -306,7 +306,7 @@ export function seenInViews(items: readonly unknown[], error?: string): ViewsSee
   let complete = error === undefined;
   for (const item of items) {
     const v = isMap(item) ? item.value : undefined;
-    if (!isMap(v) || v.tooLarge === true) {
+    if (!isMap(v) || v.tooLarge === true || "historyTruncated" in v || "omitted" in v) {
       complete = false;
       continue;
     }
@@ -440,6 +440,15 @@ export interface KeyReport {
   readonly disputedClaims: number;
   readonly retractedClaims: number;
   readonly conflict: boolean;
+  readonly answersTruncated?: true;
+}
+
+export interface Cuts {
+  readonly tooLarge?: true;
+  readonly historyTruncated?: number;
+  readonly subjectsTruncated?: number;
+  readonly omitted?: readonly string[];
+  readonly omittedTruncated?: number;
 }
 
 export interface BotReport {
@@ -451,11 +460,13 @@ export interface BotReport {
     readonly staleRepos: readonly string[];
     readonly withheld: number;
     readonly claimedTwice: readonly string[];
+    readonly cuts?: Cuts;
   };
   readonly views: readonly {
     readonly rkey: string;
     readonly subject: string;
     readonly keys: readonly KeyReport[];
+    readonly cuts?: Cuts;
   }[];
   readonly errors: readonly string[];
 }
@@ -470,6 +481,39 @@ export interface StageReport {
 const strings = (v: unknown) => list(v).flatMap((x) => text(x) ?? []);
 const answer = (v: unknown) => text(isMap(v) ? v.value : undefined);
 const disputedAnswer = (v: unknown) => isMap(v) && v.disputed === true;
+const count = (v: unknown) => (typeof v === "number" ? v : undefined);
+
+export function cutsOf(v: { readonly [k: string]: unknown }): Cuts {
+  const omitted = list(v.omitted).flatMap((o) => {
+    const n = isMap(o) ? (count(o.answers) ?? count(o.subjects)) : undefined;
+    const author = isMap(o) ? text(o.author) : undefined;
+    return author === undefined || n === undefined ? [] : [`${author}:${n}`];
+  });
+  const fields = ["historyTruncated", "subjectsTruncated", "omittedTruncated"] as const;
+  return {
+    ...(v.tooLarge === true ? { tooLarge: true } : {}),
+    ...Object.fromEntries(fields.flatMap((f) => (count(v[f]) === undefined ? [] : [[f, v[f]]]))),
+    ...(omitted.length === 0 ? {} : { omitted }),
+  };
+}
+
+const withCuts = (v: { readonly [k: string]: unknown }) => {
+  const cuts = cutsOf(v);
+  return Object.keys(cuts).length === 0 ? {} : { cuts };
+};
+
+const cutsLine = (c: Cuts | undefined): string =>
+  c === undefined
+    ? ""
+    : [
+        c.tooLarge === true ? "tooLarge" : "",
+        c.historyTruncated === undefined ? "" : `historyTruncated=${c.historyTruncated}`,
+        c.subjectsTruncated === undefined ? "" : `subjectsTruncated=${c.subjectsTruncated}`,
+        c.omitted === undefined ? "" : `omitted=[${c.omitted.map(safe).join(" ")}]`,
+        c.omittedTruncated === undefined ? "" : `omittedTruncated=${c.omittedTruncated}`,
+      ]
+        .filter((x) => x !== "")
+        .join(" ");
 
 export function keyReport(k: unknown): KeyReport {
   const m = isMap(k) ? k : {};
@@ -491,6 +535,7 @@ export function keyReport(k: unknown): KeyReport {
     disputedClaims: claims.filter((c) => all(c.disputedBy).length > 0).length,
     retractedClaims: claims.filter((c) => c.retracted === true).length,
     conflict: m.conflict === true,
+    ...(m.answersTruncated === true ? { answersTruncated: true } : {}),
   };
 }
 
@@ -509,6 +554,7 @@ async function botReport(bot: StageAccount, views: Listing): Promise<BotReport> 
         staleRepos: strings(iv.staleRepos),
         withheld: typeof iv.withheld === "number" ? iv.withheld : 0,
         claimedTwice: strings(iv.claimedTwice),
+        ...withCuts(iv),
       }
     : undefined;
   if (views.error !== undefined) errors.push(`views ${views.error}`);
@@ -518,7 +564,8 @@ async function botReport(bot: StageAccount, views: Listing): Promise<BotReport> 
     .flatMap(({ item, rkey }) => {
       const value = isMap(item) ? item.value : undefined;
       if (rkey === INDEX_RKEY || !isMap(value)) return [];
-      return [{ rkey, subject: text(value.subject) ?? "", keys: list(value.keys).map(keyReport) }];
+      const keys = list(value.keys).map(keyReport);
+      return [{ rkey, subject: text(value.subject) ?? "", keys, ...withCuts(value) }];
     });
   return {
     handle: bot.handle,
@@ -601,15 +648,18 @@ export function formatReport(r: StageReport): string {
         `staleRepos=[${i.staleRepos.map(safe).join(" ")}] ` +
         `claimedTwice=[${i.claimedTwice.map(safe).join(" ")}]`,
     );
+    if (cutsLine(i.cuts) !== "") out.push(`  index cut: ${cutsLine(i.cuts)}`);
   }
   for (const v of b.views) {
     out.push(`  view ${quoted(v.subject)} rkey=${safe(v.rkey)}`);
+    if (cutsLine(v.cuts) !== "") out.push(`    cut: ${cutsLine(v.cuts)}`);
     for (const k of v.keys) {
       out.push(
         `    key ${quoted(k.key)}: latest=${quoted(k.latest)} selfFirst=${quoted(k.selfFirst)} ` +
           `keepAll=[${k.keepAll.map(quoted).join(", ")}] disputed=[${k.disputed.join(" ")}] ` +
           `claims=${k.claims} disputed_claims=${k.disputedClaims} ` +
-          `retracted_claims=${k.retractedClaims} conflict=${k.conflict ? "yes" : "no"}`,
+          `retracted_claims=${k.retractedClaims} conflict=${k.conflict ? "yes" : "no"}` +
+          (k.answersTruncated === true ? " answers_truncated" : ""),
       );
     }
   }

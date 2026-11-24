@@ -52,6 +52,8 @@ export interface CycleResult {
   readonly sources: readonly SourceReport[];
   readonly claimedTwice: readonly string[];
   readonly truncated: readonly { readonly rkey: string; readonly count: number }[];
+  readonly answersOmitted: readonly { readonly rkey: string; readonly count: number }[];
+  readonly subjectsOmitted: number;
   readonly errors: readonly string[];
   readonly ms: { readonly poll: number; readonly compute: number; readonly publish: number };
 }
@@ -171,6 +173,8 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
     sources: polled.sources,
     claimedTwice: polled.claimedTwice,
     truncated: views.truncated,
+    answersOmitted: views.answersOmitted,
+    subjectsOmitted: views.subjectsOmitted,
     errors,
     ms: { poll: t1 - t0, compute: t2 - t1, publish: t3 - t2 },
   };

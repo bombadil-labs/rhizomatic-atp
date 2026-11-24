@@ -226,16 +226,17 @@ export class AtReader {
 export function deltaSource(set: DeltaSet): DeltaSource {
   const negators = new Map<string, string[]>();
   const targets = new Map<string, string[]>();
+  const append = (index: Map<string, string[]>, key: string, id: string) => {
+    const list = index.get(key);
+    if (list === undefined) index.set(key, [id]);
+    else list.push(id);
+  };
   for (const d of set) {
     for (const p of d.claims.pointers) {
       if (p.role === "negates" && p.target.kind === "delta") {
-        const t = p.target.deltaRef.delta;
-        negators.set(t, [...(negators.get(t) ?? []), d.id]);
+        append(negators, p.target.deltaRef.delta, d.id);
       }
-      if (p.target.kind === "entity") {
-        const e = p.target.entity.id;
-        targets.set(e, [...(targets.get(e) ?? []), d.id]);
-      }
+      if (p.target.kind === "entity") append(targets, p.target.entity.id, d.id);
     }
   }
   return {
