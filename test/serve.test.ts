@@ -2281,7 +2281,7 @@ describe("round 5", () => {
 });
 
 describe("round 5: npm run poll", () => {
-  it("a fetched snapshot that cannot be saved is state_save_failed and exit 1, not a crash", async () => {
+  it("a state that cannot be saved is state_save_failed and exit 1, not a crash", async () => {
     const pds = new FakePds();
     pds.claim(A, "r1", "topic:x", "v");
     const deep = "[".repeat(200_000) + "]".repeat(200_000);
@@ -2301,7 +2301,7 @@ describe("round 5: npm run poll", () => {
     await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
     try {
       const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-      const statePath = join(tempDir(), "state.json");
+      const statePath = join(tempDir(), "missing", "state.json");
       const r = await new Promise<{ status: number | null; stderr: string }>((ok) => {
         const child = spawn(
           process.execPath,
@@ -2364,5 +2364,67 @@ describe("round 5: a key the PDS refuses to change", () => {
     ]);
     expect(run.cycles[0]?.code).toBe("publish_failed");
     expect(run.waits[0]).toBe(120_000);
+  });
+});
+
+describe("round 5: Neon", () => {
+  it("a listed value that cannot be serialized fails that repository's read; the state still saves and other repositories publish", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    pds.claim(B, "r1", "topic:y", "w");
+    const deep = "[".repeat(20_000) + "]".repeat(20_000);
+    pds.fault = (m, u) =>
+      m.endsWith("listRecords") && u.searchParams.get("repo") === B
+        ? new Response(
+            `{"records":[{"uri":"at://${B}/${CLAIM_NSID}/r1","cid":"bafyreideep","value":${deep}}]}`,
+            { status: 200 },
+          )
+        : undefined;
+    const r = await runCycle({ fetch: pds.fetch, session: await login(pds), now: NOW });
+    expect(r.stale).toEqual([B]);
+    expect(r.state.poll?.failures[B]?.failures).toBe(1);
+    const path = join(tempDir(), "state.json");
+    saveState(path, r.state.poll as PollState);
+    expect(loadState(path)?.repos[A]).toBeDefined();
+    expect(pds.repos.get(ME)?.has(`${VIEW_NSID}/s.topic:x`)).toBe(true);
+  });
+
+  it("the publisher's own listing has the session deadline", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    const fetch: HttpLike = (url, init) =>
+      url.includes("listRecords") && url.includes(VIEW_NSID)
+        ? new Promise(() => {})
+        : pds.fetch(url, init);
+    const session = await createSession({
+      fetch,
+      pdsUrl: PDS,
+      identifier: ME,
+      password: PASSWORD,
+      deadlineMs: 20,
+    });
+    if (!session.ok) throw new Error(session.message);
+    const r = await runCycle({ fetch, session: session.session, now: NOW });
+    expect(r.publish?.refused?.code).toBe("list_failed");
+  });
+
+  it("a stop cuts short the publisher's own listing in flight", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    const stop = new AbortController();
+    let cut = false;
+    const fetch: HttpLike = (url, init) => {
+      if (!(url.includes("listRecords") && url.includes(VIEW_NSID))) return pds.fetch(url, init);
+      setTimeout(() => stop.abort(), 5);
+      return new Promise((_, fail) =>
+        init?.signal?.addEventListener("abort", () => {
+          cut = true;
+          fail(new Error("aborted"));
+        }),
+      );
+    };
+    await runCycle({ fetch, session: await login(pds), now: NOW, signal: stop.signal });
+    expect(cut).toBe(true);
+    expect(pds.count("putRecord")).toBe(0);
   });
 });

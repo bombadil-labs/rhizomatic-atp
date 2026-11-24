@@ -124,7 +124,7 @@ A property test checks this with random records.
 - The poll checks only the AT envelope of each listed record: a URI `at://<did>/<collection>/<rkey>`
   of the requested repository and collection, with a valid record key of up to 512 characters and
   at most 8,192 characters in all, a CID in base32 multibase form (`b` and `a-z2-7`, at most 1,024
-  characters), and a value.
+  characters), and a value that can be serialized again.
 - An entry that fails the envelope check fails the read of that repository. Nothing is dropped. The
   old snapshot stays, the repository is `stale`, the failure is counted, and the new `rev` is not
   saved.
@@ -204,8 +204,8 @@ rkey>`. It ignores the others and never deletes them.
 - Any other failed write (network, timeout, 401 after a refresh, 429, 5xx) stops the batch. The
   rest is `pending`. The next cycle lists again and repairs what is missing or wrong.
 - A failed listing is `list_failed`. Nothing is written, and nothing is deleted.
-- A stop signal is checked after the listing and before each write, and it cuts short a write in
-  flight. After a stop, no further write is sent.
+- The listing has the session's deadline. The stop signal cuts short the listing and a write in
+  flight, and it is checked before each write. After a stop, no further write is sent.
 - The listing bounds follow from the publishing bounds, in `listingFor(PUBLISH_BOUNDS)`. A page
   asks for as many records as fit the page byte bound at the largest record size. The total
   bound is the record bound (10,000) plus a margin for stray records.

@@ -42,9 +42,14 @@ export function isSnapshotRecord(did: string, collection: string, r: unknown): r
   if (!isMap(r) || typeof r.uri !== "string" || !isCidString(r.cid) || r.value === undefined)
     return false;
   const prefix = `at://${did}/${collection}/`;
-  return (
-    r.uri.length <= MAX_URI_CHARS && r.uri.startsWith(prefix) && isRkey(r.uri.slice(prefix.length))
-  );
+  if (r.uri.length > MAX_URI_CHARS || !r.uri.startsWith(prefix)) return false;
+  if (!isRkey(r.uri.slice(prefix.length))) return false;
+  try {
+    JSON.stringify(r.value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const isRepoSnapshot = (did: string, collection: string, v: unknown) =>

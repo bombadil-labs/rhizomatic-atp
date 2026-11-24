@@ -389,7 +389,10 @@ export class Publisher {
     if (!isNsid(collection)) throw new Error("refused: the collection is not an NSID");
   }
 
-  async #held(fetch: HttpLike): Promise<Map<string, { cid: string; json: string }> | undefined> {
+  async #held(
+    fetch: HttpLike,
+    signal?: AbortSignal,
+  ): Promise<Map<string, { cid: string; json: string }> | undefined> {
     const prefix = `at://${this.session.did}/${this.collection}/`;
     const listed = await listCollection(
       {
@@ -397,6 +400,8 @@ export class Publisher {
         pdsUrl: this.session.origin,
         collection: this.collection,
         ...listingFor(this.bounds),
+        deadlineMs: SECRETS.get(this.session)?.deadlineMs ?? DEADLINE_MS,
+        ...(signal === undefined ? {} : { signal }),
       },
       this.session.did,
     );
@@ -442,7 +447,7 @@ export class Publisher {
         };
       }
     }
-    const held = await this.#held(fetch);
+    const held = await this.#held(fetch, signal);
     if (held === undefined) return { ...NOTHING, refused: { code: "list_failed" } };
     const all = writesNeeded(new Map([...held].map(([k, v]) => [k, v.json])), next);
     const writes = {
