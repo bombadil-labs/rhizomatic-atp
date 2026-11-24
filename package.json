@@ -11,6 +11,8 @@
     "serve": "tsx apps/almanac/serve.ts",
     "seed": "tsx apps/almanac/seed.ts",
     "rehearse": "tsx apps/almanac/rehearse.ts",
+    "stage": "tsx apps/almanac/stage.ts",
+    "stage:report": "tsx apps/almanac/stage-report.ts",
     "test:rehearsal": "vitest run test/rehearsal.test.ts"
   },
   "dependencies": {

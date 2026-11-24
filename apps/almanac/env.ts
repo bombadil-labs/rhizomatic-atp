@@ -19,8 +19,14 @@ export interface Credentials {
 export type CredentialsResult = { ok: true; value: Credentials } | { ok: false; code: string };
 
 const KEYS = { ATP_IDENTIFIER: "identifier", ATP_APP_PASSWORD: "password", ATP_PDS_URL: "pdsUrl" };
+const OTHER_TOOLS = new Set([
+  "AT_MCP_HANDLE",
+  "AT_MCP_APP_PASSWORD",
+  "AT_MCP_SERVICE",
+  "AT_MCP_NETWORK",
+]);
 
-function insideGitTree(file: string): boolean {
+export function insideGitTree(file: string): boolean {
   for (let dir = dirname(file); ; dir = dirname(dir)) {
     if (existsSync(join(dir, ".git"))) return true;
     if (dirname(dir) === dir) return false;
@@ -55,7 +61,12 @@ export function readCredentials(path: string, platform = process.platform): Cred
     const line = lines[i] as string;
     if (line.trim() === "" || line.startsWith("#")) continue;
     const m = /^([A-Z_]+)=(.*)$/.exec(line);
-    const field = m === null ? undefined : KEYS[m[1] as keyof typeof KEYS];
+    const field =
+      m === null
+        ? undefined
+        : OTHER_TOOLS.has(m[1] as string)
+          ? m[1]
+          : KEYS[m[1] as keyof typeof KEYS];
     if (m === null || field === undefined) return { ok: false, code: `env_bad_line ${i + 1}` };
     if (field in found) return { ok: false, code: `env_duplicate_key ${i + 1}` };
     found[field] = m[2] as string;

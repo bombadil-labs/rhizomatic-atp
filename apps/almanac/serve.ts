@@ -1,7 +1,7 @@
 import { checkOrigin, sourceList, type SourcesState } from "../../src/index.js";
 import { parseArgs } from "./args.js";
-import { credentialLogin, readCredentials } from "./env.js";
-import { exitCode, loadState, rateLimit, saveState, serveLoop, sleepFor } from "./loop.js";
+import { readCredentials } from "./env.js";
+import { exitCode, loadState, serveFiles } from "./loop.js";
 
 const USAGE =
   "usage: npm run serve -- --source <url> [--source <url> ...] " +
@@ -62,23 +62,17 @@ try {
 
 const controller = new AbortController();
 for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => controller.abort());
-const clock = () => performance.now();
 const log = (line: string) => process.stdout.write(`${line}\n`);
 
-const stopped = await serveLoop({
-  fetch: rateLimit(globalThis.fetch, maxRps, clock, sleepFor, controller.signal),
+const stopped = await serveFiles({
   sources: sources as string[],
   intervalMs,
-  now: () => Date.now(),
-  clock,
-  sleep: sleepFor,
+  maxRps,
   signal: controller.signal,
   log,
-  save: (s) => {
-    if (statePath !== undefined) saveState(statePath, s);
-  },
+  ...(statePath === undefined ? {} : { statePath }),
+  ...(envPath === undefined ? {} : { envPath }),
   ...(poll === undefined ? {} : { poll }),
-  ...(envPath === undefined ? {} : { login: credentialLogin(envPath) }),
 });
 log(`${new Date().toISOString()} stopped${stopped === undefined ? "" : ` ${stopped}`}`);
 process.exit(exitCode(stopped));

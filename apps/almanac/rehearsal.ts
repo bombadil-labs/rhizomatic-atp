@@ -3,8 +3,8 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
-import { TestNetworkNoAppView, TestPds, mockNetworkUtilities } from "@atproto/dev-env";
+import { Server as NetServer, type AddressInfo } from "node:net";
+import { TestPds, TestPlc, mockNetworkUtilities } from "@atproto/dev-env";
 import {
   CLAIM_NSID,
   VIEW_NSID,
@@ -50,6 +50,65 @@ const TID = /^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/;
 
 type Fault = (url: URL) => Response | undefined;
 
+export interface Ports {
+  readonly plc: number;
+  readonly one: number;
+  readonly two: number;
+  readonly appview: number;
+}
+
+const port = (n: number | undefined) => (n === undefined ? {} : { port: n });
+
+const LOOPBACK = "127.0.0.1";
+let wrapping = false;
+
+function loopbackArgs(args: unknown[]): unknown[] {
+  const [first, ...rest] = args;
+  if (first === undefined || typeof first === "function") return [0, LOOPBACK, ...args];
+  if (typeof first === "number" || (typeof first === "string" && /^\d+$/.test(first))) {
+    return [first, LOOPBACK, ...(typeof rest[0] === "string" ? rest.slice(1) : rest)];
+  }
+  const plainObject =
+    typeof first === "object" &&
+    first !== null &&
+    Object.getPrototypeOf(first) === Object.prototype;
+  if (plainObject && !("path" in first) && !("fd" in first) && !("handle" in first)) {
+    return [{ ...first, host: LOOPBACK }, ...rest];
+  }
+  return args;
+}
+
+export async function onLoopback<T>(run: () => Promise<T>): Promise<T> {
+  if (wrapping) throw new Error("local_net_start_in_progress: one start at a time per process");
+  wrapping = true;
+  const listen = NetServer.prototype.listen;
+  const plain = listen as (this: NetServer, ...args: unknown[]) => NetServer;
+  NetServer.prototype.listen = function (this: NetServer, ...args: unknown[]) {
+    return plain.apply(this, loopbackArgs(args));
+  } as typeof listen;
+  try {
+    return await run();
+  } finally {
+    NetServer.prototype.listen = listen;
+    wrapping = false;
+  }
+}
+
+const closeServer = (s: Server) =>
+  new Promise<void>((ok, no) => s.close((e) => (e === undefined ? ok() : no(e))));
+
+async function closeAll(closers: readonly (() => Promise<void>)[]): Promise<unknown[]> {
+  const errors: unknown[] = [];
+  for (const close of closers) {
+    try {
+      await close();
+    } catch (e) {
+      errors.push(e);
+    }
+  }
+  return errors;
+}
+
 interface Raw {
   readonly status: number;
   readonly error?: string;
@@ -62,55 +121,69 @@ export class LocalNet {
   readonly one: LocalPds;
   readonly two: LocalPds;
   private constructor(
-    private readonly net: TestNetworkNoAppView,
+    private readonly plc: TestPlc,
+    private readonly first: TestPds,
     private readonly second: TestPds,
     private readonly appview: Server,
     private readonly dir: string,
     readonly forwarded: string[],
   ) {
-    this.one = new LocalPds(net.pds.url, this.fetch);
+    this.one = new LocalPds(first.url, this.fetch);
     this.two = new LocalPds(second.url, this.fetch);
   }
 
-  static async start(): Promise<LocalNet> {
-    const dir = mkdtempSync(join(tmpdir(), "rhizomatic-atp-rehearsal-"));
-    const forwarded: string[] = [];
-    const appview = createServer((req, res) => {
-      const u = new URL(req.url ?? "/", "http://appview.invalid");
-      const auth = req.headers.authorization === undefined ? "absent" : "present";
-      const keys = [...u.searchParams.keys()].join(",");
-      forwarded.push(`${req.method} ${u.pathname} ${keys}; authorization ${auth}`);
-      res.destroy();
+  static start(ports?: Ports): Promise<LocalNet> {
+    return onLoopback(async () => {
+      const dir = mkdtempSync(join(tmpdir(), "rhizomatic-atp-rehearsal-"));
+      const forwarded: string[] = [];
+      const appview = createServer((req, res) => {
+        const u = new URL(req.url ?? "/", "http://appview.invalid");
+        const auth = req.headers.authorization === undefined ? "absent" : "present";
+        const keys = [...u.searchParams.keys()].join(",");
+        forwarded.push(`${req.method} ${u.pathname} ${keys}; authorization ${auth}`);
+        res.destroy();
+      });
+      const closers: (() => Promise<void>)[] = [];
+      const before = process.env.TMPDIR;
+      process.env.TMPDIR = dir;
+      try {
+        await new Promise<void>((ok, no) => {
+          appview.once("error", no);
+          appview.listen(ports?.appview ?? 0, ok);
+        });
+        closers.push(() => closeServer(appview));
+        const bskyAppViewUrl = `http://${LOOPBACK}:${(appview.address() as AddressInfo).port}`;
+        const plc = await TestPlc.create(port(ports?.plc));
+        closers.unshift(() => plc.close());
+        const pds = (n: number | undefined) =>
+          TestPds.create({ didPlcUrl: plc.url, bskyAppViewUrl, ...port(n) });
+        const first = await pds(ports?.one);
+        closers.unshift(() => first.close());
+        const second = await pds(ports?.two);
+        closers.unshift(() => second.close());
+        mockNetworkUtilities(first);
+        mockNetworkUtilities(second);
+        return new LocalNet(plc, first, second, appview, dir, forwarded);
+      } catch (e) {
+        await closeAll(closers);
+        rmSync(dir, { recursive: true, force: true });
+        throw e;
+      } finally {
+        if (before === undefined) delete process.env.TMPDIR;
+        else process.env.TMPDIR = before;
+      }
     });
-    const before = process.env.TMPDIR;
-    process.env.TMPDIR = dir;
-    let net: TestNetworkNoAppView | undefined;
-    try {
-      await new Promise<void>((ok) => appview.listen(0, "127.0.0.1", ok));
-      const bskyAppViewUrl = `http://127.0.0.1:${(appview.address() as AddressInfo).port}`;
-      net = await TestNetworkNoAppView.create({ pds: { bskyAppViewUrl } });
-      const second = await TestPds.create({ didPlcUrl: net.plc.url, bskyAppViewUrl });
-      mockNetworkUtilities(second);
-      return new LocalNet(net, second, appview, dir, forwarded);
-    } catch (e) {
-      await net?.close();
-      appview.close();
-      rmSync(dir, { recursive: true, force: true });
-      throw e;
-    } finally {
-      if (before === undefined) delete process.env.TMPDIR;
-      else process.env.TMPDIR = before;
-    }
   }
 
   async stop(): Promise<void> {
-    try {
-      await this.second.close();
-      await this.net.close();
-    } finally {
-      this.appview.close();
-      rmSync(this.dir, { recursive: true, force: true });
-    }
+    const errors = await closeAll([
+      () => this.second.close(),
+      () => this.first.close(),
+      () => this.plc.close(),
+      () => closeServer(this.appview),
+    ]);
+    rmSync(this.dir, { recursive: true, force: true });
+    if (errors.length > 0) throw new AggregateError(errors, "local_net_stop_failed");
   }
 
   get sources(): string[] {
