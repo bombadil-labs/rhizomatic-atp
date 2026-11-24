@@ -173,7 +173,7 @@ interface ModelRecord {
   negates?: { uri: string; cid: string };
 }
 
-function model(w: World): Answer[] {
+function track(w: World) {
   const admitted = new Map<string, { record: ModelRecord; raw: string }>();
   type Status = { cid: string | null; stale: boolean; away: boolean };
   let status = new Map<string, Status>();
@@ -182,7 +182,8 @@ function model(w: World): Answer[] {
     const { records: rs, stale, away } = cycle(w, n);
     const next = new Map<string, Status>();
     for (const [uri, s] of status) {
-      if (stale.includes(didOf({ uri }))) next.set(uri, { cid: s.cid, stale: true, away: false });
+      if (stale.includes(didOf({ uri })))
+        next.set(uri, s.away ? s : { cid: s.cid, stale: true, away: false });
       else if (away.includes(didOf({ uri })))
         next.set(uri, { cid: s.cid, stale: false, away: true });
     }
@@ -221,11 +222,16 @@ function model(w: World): Answer[] {
     }
     status = next;
   });
-  const statusOf = (r: ModelRecord) => {
+  const statusOf = (r: { uri: string; cid: string }) => {
     const s = status.get(r.uri);
     if (s === undefined || s.cid !== r.cid || gone.has(`${r.uri} ${r.cid}`)) return "other";
     return s.away ? "away" : s.stale ? "stale" : "live";
   };
+  return { admitted, statusOf };
+}
+
+function model(w: World): Answer[] {
+  const { admitted, statusOf } = track(w);
   const admittedRecords = [...admitted.values()].map((a) => a.record);
   const optedIn = new Set(
     admittedRecords
@@ -332,11 +338,14 @@ describe("reading is a function of the records, not of how they arrive", () => {
       fc.property(world, (w) => {
         const reader = sequence(w);
         const gone = goneVersions(w);
+        const { statusOf } = track(w);
         for (const id of reader.set.ids()) {
           const r = reader.recordOf(id);
           if (r === undefined || r.delta.id !== id) continue;
           const status = reader.statusOf(r);
           if (status === "gone") expect(gone.has(`${r.uri} ${r.cid}`)).toBe(true);
+          const expected = statusOf(r);
+          if (expected === "live" || expected === "away") expect(status).toBe(expected);
         }
       }),
       RUNS,

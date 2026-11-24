@@ -88,13 +88,15 @@ A property test checks this with random records.
   `gone`.
 - `options.fresh` lists DIDs whose records are complete in this call. Their missing URIs are `gone`.
 - `options.stale` lists DIDs whose read failed. Their URIs are `stale`: their claims give no
-  answer, and their negations stay in force.
+  answer, and their negations stay in force. A URI that is `away` stays `away`. Only a record
+  given in the same call makes it `stale`.
 - `options.away` lists DIDs whose account is away: inactive, not listed, or with no source that
   speaks for it. Their URIs are `away`. Their claims give no answer, their negations do not
   hold, their opt-in does not hold, and their claims leave the views. They are not `gone`.
 - When an away account returns with the same versions, they are `live` again.
 - Other missing URIs keep their status.
 - `statusOf(claim)` answers `live`, `replaced`, `gone`, `ambiguous`, `stale` or `away`.
+- The order is: `gone`, then `away`, then `ambiguous`, then `replaced`, then `stale` or `live`.
 - Claim deltas are never removed. A replaced or deleted record keeps its claim delta.
 - An invalid record still counts as seen. So its valid predecessor is `replaced`.
 - A URI listed with two CIDs or two contents in one call is `ambiguous`. All its records are
@@ -198,11 +200,15 @@ Who speaks for a DID:
 - In a settled poll, a pin is dropped when its source does not list the DID, or lists it
   inactive. The next source that lists the DID as active then gets the pin. So an account that
   moves to another source speaks from its new source after one settled poll.
-- When the pin moves to a source that skipped the DID in that poll, that source is polled once
-  more. Its `listRepos` pages are read again.
-- A pin move keeps the saved records. The old snapshot moves to the new source with the revision
-  `moved`, so the new source always reads it again. Until that read succeeds, the DID is `stale`
-  with the old records in force. This holds after a restart too.
+- After the listings and the merge, the pins are final for the poll.
+- When a pin moves to a source that skipped the DID, the poll reads that one repository on the
+  new source. It uses the revision from that source's own listing. No listing is read again, and
+  no other repository is read again.
+- A pin move keeps the saved records. The old snapshot moves to the new source with the flag
+  `reread: true`. A snapshot with that flag is always read again, whatever revision the source
+  lists. Until a read succeeds, the DID is `stale` with the old records in force. This holds
+  after a restart too.
+- A pinned DID that its source does not list, in a poll that is not settled, is `stale`.
 - A pinned DID keeps its saved snapshot while the pin holds, also while its source lists it
   inactive or does not list it. The snapshot leaves the state only when the pin moves and the new
   source reads the DID with success, or when the pin is dropped in a settled poll.
@@ -525,14 +531,22 @@ Each cycle:
 
 Limits:
 
-- After a restart, the reader holds only the records in the saved snapshots, so negations in them
-  stay in force. It loses versions that were replaced or deleted before the save. Their `replaced`
-  and `gone` lines leave the views, so the first cycle can rewrite those views.
-- After a restart, a version that was deleted before the save can be published again if the same
-  URI and CID come back.
+- A new reader, after a restart or a change of the source set, first observes the saved
+  snapshots of the pinned DIDs. Then it observes the poll. So a version deleted after the save
+  and missing from the first read is `gone`.
+- A restart forgets what the reader knew beyond the saved snapshots:
+  - versions that were replaced or deleted before the save, so their `replaced` and `gone`
+    lines leave the views;
+  - the accounts that were `away`, so their versions are read as new when they return;
+  - so a version that was deleted before the save can be published again if the same URI and
+    CID come back.
 - `Retry-After` is the only rate-limit header read. Other headers are ignored.
 - The saved state is one JSON document of at most about 500 MB. A larger network needs a real
   store.
+- Every cycle, also a quiet one, observes every fresh and stale snapshot again, so CPU and memory
+  per cycle grow with the network.
+- A repository deleted or deactivated between its listing and its read must fail its read. A PDS
+  that answers such a read with an empty collection makes its records `gone`.
 - In the first poll that sees a new DID on two sources, both sources read it. From the next poll,
   only the pinned source reads it.
 

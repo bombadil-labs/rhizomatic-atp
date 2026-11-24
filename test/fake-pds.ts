@@ -31,6 +31,7 @@ export class FakePds {
   did = ME;
   cidPrefix = "bafyfake";
   readonly inactive = new Set<string>();
+  readonly revNames = new Map<string, string>();
   escape = false;
   pageCap = Infinity;
   readonly sent: {
@@ -103,10 +104,17 @@ export class FakePds {
       return reply(200, {
         repos: [...this.revs].map(([did, rev]) => ({
           did,
-          rev: `rev${rev}`,
+          rev: this.revNames.get(did) ?? `rev${rev}`,
           active: !this.inactive.has(did),
         })),
       });
+    }
+    if (
+      method === "com.atproto.repo.listRecords" &&
+      repo !== ME &&
+      (!this.revs.has(repo as string) || this.inactive.has(repo as string))
+    ) {
+      return reply(400, { error: "RepoNotFound" });
     }
     if (method === "com.atproto.repo.listRecords") {
       const all = this.records(repo as string, collection as string);

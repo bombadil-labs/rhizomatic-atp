@@ -5,6 +5,7 @@ import {
   isText,
   normalizePdsUrl,
   pollRepos,
+  readOneRepo,
   type PollError,
   type PollOptions,
   type PollResult,
@@ -29,6 +30,7 @@ export interface SourcesOptions extends Omit<PollOptions, "pdsUrl" | "state"> {
 
 export interface SourcesResult {
   readonly records: readonly FetchedRecord[];
+  readonly saved: readonly FetchedRecord[];
   readonly errors: readonly PollError[];
   readonly complete: boolean;
   readonly fresh: readonly string[];
@@ -41,7 +43,6 @@ export interface SourcesResult {
 }
 
 export const MAX_SOURCES = 32;
-export const MOVED = "moved";
 export const MAX_SOURCE_URL_BYTES = 512;
 
 export function sourceList(sources: readonly string[]): string[] {
@@ -97,7 +98,7 @@ function seen(r: PollResult): Seen {
     active: new Set(r.listed.filter((did) => !off.has(did))),
     fresh: new Set(r.fresh),
     stale: new Set(r.stale),
-    skipped: new Set(r.skipped),
+    skipped: new Set(Object.keys(r.skipped)),
   };
 }
 
@@ -133,6 +134,7 @@ function merge(
     else if (v === undefined || v.skipped.has(did) || v.stale.has(did)) stale.add(did);
     else if (v.listed.has(did) && !v.active.has(did)) away.add(did);
     else if (v.fresh.has(did)) fresh.add(did);
+    else stale.add(did);
   }
   return { pins, complete, claimedTwice, fresh, stale, away, views };
 }
@@ -143,68 +145,65 @@ export async function pollSources(options: SourcesOptions): Promise<SourcesResul
   const bound = given !== undefined && boundTo(given, urls, options.collection);
   const saved = new Map(Object.entries(bound ? given.pins : {}));
   const results = new Map<string, PollResult>();
-  const seeded = (url: string, st: PollState | undefined, pins: Map<string, string>) => {
-    if (st === undefined || !bound) return st;
-    const repos = { ...st.repos };
-    for (const [did, at] of pins) {
-      if (at !== url || repos[did] !== undefined) continue;
-      const old = saved.get(did);
-      const snap = old === undefined ? undefined : given.sources[old]?.repos[did];
-      if (snap !== undefined) repos[did] = old === url ? snap : { ...snap, rev: MOVED };
-    }
-    return {
-      ...st,
-      repos: Object.fromEntries(Object.entries(repos).sort(([a], [b]) => (a < b ? -1 : 1))),
-    };
-  };
-  const poll = (url: string, skip: Set<string>, state: PollState | undefined) =>
-    pollRepos({ ...rest, pdsUrl: url, skip, ...(state === undefined ? {} : { state }) });
-  const skipFor = (url: string) =>
-    new Set([...saved].filter(([, at]) => at !== url).map(([did]) => did));
   for (const url of urls) {
-    const r = await poll(url, skipFor(url), bound ? given.sources[url] : undefined);
+    const r = await pollRepos({
+      ...rest,
+      pdsUrl: url,
+      skip: new Set([...saved].filter(([, at]) => at !== url).map(([did]) => did)),
+      ...(bound ? { state: given.sources[url] as PollState } : {}),
+    });
     results.set(url, r);
     if (r.halted !== undefined) break;
   }
-  let m = merge(urls, results, saved, options.signal?.aborted === true);
-  const halted = () =>
-    options.signal?.aborted === true
-      ? "stopped"
-      : [...results.values()].find((r) => r.halted)?.halted;
-  for (const url of halted() === undefined ? urls : []) {
-    const skip = skipFor(url);
-    const moved = [...m.pins].filter(
-      ([did, at]) => at === url && m.views.get(url)?.skipped.has(did),
-    );
-    if (moved.length === 0) continue;
-    for (const [did] of moved) skip.delete(did);
-    const r = await poll(url, skip, seeded(url, results.get(url)?.state, m.pins));
-    results.set(url, r);
-    if (r.halted !== undefined) break;
-  }
-  if (results.size > 0) m = merge(urls, results, saved, options.signal?.aborted === true);
+  const m = merge(urls, results, saved, options.signal?.aborted === true);
   const errors: PollError[] = [];
   if (given !== undefined && !bound) errors.push({ stage: "state", message: "state_mismatch" });
   for (const [url, r] of results) for (const e of r.errors) errors.push({ ...e, source: url });
-  const empty = (url: string): PollState => ({
-    pdsUrl: url,
-    collection: options.collection,
-    repos: {},
-    failures: {},
-  });
+  const states = new Map<string, PollState>();
+  for (const url of urls) {
+    const st = results.get(url)?.state ??
+      (bound ? given.sources[url] : undefined) ?? {
+        pdsUrl: url,
+        collection: options.collection,
+        repos: {},
+        failures: {},
+      };
+    const repos = { ...st.repos };
+    for (const [did, at] of m.pins) {
+      const old = saved.get(did);
+      if (at !== url || repos[did] !== undefined || old === undefined) continue;
+      const snap = given?.sources[old]?.repos[did];
+      if (snap !== undefined) repos[did] = old === url ? snap : { ...snap, reread: true };
+    }
+    states.set(url, { ...st, repos: sortedMap(repos) });
+  }
+  let stop =
+    options.signal?.aborted === true
+      ? "stopped"
+      : [...results.values()].find((r) => r.halted)?.halted;
+  for (const [did, url] of m.pins) {
+    const r = results.get(url);
+    if (stop !== undefined || r === undefined || !Object.hasOwn(r.skipped, did)) continue;
+    const one = await readOneRepo(
+      { ...rest, pdsUrl: url },
+      states.get(url) as PollState,
+      did,
+      r.skipped[did],
+    );
+    states.set(url, one.state);
+    if (one.error !== undefined) errors.push({ ...one.error, source: url });
+    if (one.fresh) {
+      m.stale.delete(did);
+      m.fresh.add(did);
+    }
+    stop = one.halted;
+  }
+  if (options.signal?.aborted === true) stop = "stopped";
   const state: SourcesState = {
     collection: options.collection,
-    sources: Object.fromEntries(
-      urls.map((url) => [
-        url,
-        seeded(url, results.get(url)?.state, m.pins) ??
-          (bound ? given.sources[url] : undefined) ??
-          empty(url),
-      ]),
-    ),
-    pins: Object.fromEntries([...m.pins].sort(([a], [b]) => (a < b ? -1 : 1))),
+    sources: Object.fromEntries(urls.map((url) => [url, states.get(url) as PollState])),
+    pins: sortedMap(Object.fromEntries(m.pins)),
   };
-  const stop = halted();
   const fresh = [...m.fresh].sort();
   const stale = [...m.stale].sort();
   const records: FetchedRecord[] = [];
@@ -212,8 +211,13 @@ export async function pollSources(options: SourcesOptions): Promise<SourcesResul
     const url = m.pins.get(did) as string;
     for (const record of state.sources[url]?.repos[did]?.records ?? []) records.push(record);
   }
+  const before: FetchedRecord[] = [];
+  for (const [did, url] of saved) {
+    for (const record of given?.sources[url]?.repos[did]?.records ?? []) before.push(record);
+  }
   return {
     records,
+    saved: before,
     errors,
     complete: m.complete,
     fresh,
@@ -224,4 +228,8 @@ export async function pollSources(options: SourcesOptions): Promise<SourcesResul
     claimedTwice: [...m.claimedTwice].sort(),
     state,
   };
+}
+
+function sortedMap<T>(m: { readonly [k: string]: T }): { [k: string]: T } {
+  return Object.fromEntries(Object.entries(m).sort(([a], [b]) => (a < b ? -1 : 1)));
 }

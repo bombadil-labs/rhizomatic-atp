@@ -12,6 +12,7 @@ export interface PollError {
 export interface RepoSnapshot {
   readonly rev: string;
   readonly records: readonly FetchedRecord[];
+  readonly reread?: true;
 }
 
 export interface RepoFailure {
@@ -63,6 +64,7 @@ function depthWithin(value: unknown, max: number): boolean {
 const isRepoSnapshot = (did: string, collection: string, v: unknown) =>
   isMap(v) &&
   isText(v.rev) &&
+  (v.reread === undefined || v.reread === true) &&
   Array.isArray(v.records) &&
   v.records.every((r) => isSnapshotRecord(did, collection, r));
 
@@ -111,7 +113,7 @@ export interface PollResult {
   readonly complete: boolean;
   readonly listed: readonly string[];
   readonly inactive: readonly string[];
-  readonly skipped: readonly string[];
+  readonly skipped: { readonly [did: string]: unknown };
   readonly fresh: readonly string[];
   readonly stale: readonly string[];
   readonly halted?: "rate_limited" | "stopped";
@@ -380,10 +382,10 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
     const failed = failedBefore.get(did);
     if (failed !== undefined) failures.set(did, failed);
   }
-  const skipped = new Set<string>();
+  const skipped = new Map<string, unknown>();
   for (const [did, { rev, active }] of entries) {
     if (options.skip?.has(did) === true) {
-      skipped.add(did);
+      skipped.set(did, rev);
       continue;
     }
     if (stale.has(did)) {
@@ -397,7 +399,7 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
       fresh.add(did);
       continue;
     }
-    if (kept !== undefined && kept.rev === rev) {
+    if (kept !== undefined && kept.rev === rev && kept.reread !== true) {
       repos.set(did, kept);
       fresh.add(did);
       continue;
@@ -450,7 +452,7 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
       .filter(([, e]) => !e.active)
       .map(([did]) => did)
       .sort(),
-    skipped: [...skipped].sort(),
+    skipped: Object.fromEntries([...skipped].sort(([a], [b]) => (a < b ? -1 : 1))),
     fresh: [...fresh].sort(),
     stale: [...stale].sort(),
     ...(halted === undefined ? {} : { halted }),
@@ -460,5 +462,47 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
       repos: Object.fromEntries(dids.map((did) => [did, repos.get(did) as RepoSnapshot])),
       failures: Object.fromEntries([...failures].sort(([a], [b]) => (a < b ? -1 : 1))),
     },
+  };
+}
+
+export interface OneRead {
+  readonly state: PollState;
+  readonly fresh: boolean;
+  readonly error?: PollError;
+  readonly halted?: "rate_limited" | "stopped";
+}
+
+export async function readOneRepo(
+  options: ListOptions,
+  state: PollState,
+  did: string,
+  rev: unknown,
+): Promise<OneRead> {
+  const read =
+    typeof rev === "string" && rev !== "" ? await readRepo(options, did) : { error: "no_rev" };
+  const sorted = <T>(m: { readonly [k: string]: T }) =>
+    Object.fromEntries(Object.entries(m).sort(([a], [b]) => (a < b ? -1 : 1)));
+  if (!("error" in read)) {
+    const failures = { ...state.failures };
+    delete failures[did];
+    return {
+      state: {
+        ...state,
+        repos: sorted({ ...state.repos, [did]: { rev: rev as string, records: read.records } }),
+        failures,
+      },
+      fresh: true,
+    };
+  }
+  const stopped = read.error === "stopped" || options.signal?.aborted === true;
+  const halted = stopped ? "stopped" : read.status === 429 ? "rate_limited" : undefined;
+  const counted = halted === undefined && typeof rev === "string" && rev !== "";
+  return {
+    state: counted
+      ? { ...state, failures: sorted({ ...state.failures, [did]: { rev, failures: 1, wait: 1 } }) }
+      : state,
+    fresh: false,
+    ...(stopped ? {} : { error: { stage: "listRecords", did, message: read.error } }),
+    ...(halted === undefined ? {} : { halted }),
   };
 }

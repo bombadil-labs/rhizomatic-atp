@@ -106,7 +106,9 @@ export class AtReader {
       if (listed.has(uri)) continue;
       const did = didOf(uri);
       const was = this.seen.get(uri);
-      if (stale.has(did) && was !== undefined) this.seen.set(uri, { cid: was.cid, stale: true });
+      if (stale.has(did) && was !== undefined && was.away !== true)
+        this.seen.set(uri, { cid: was.cid, stale: true });
+      else if (stale.has(did)) continue;
       else if (away.has(did) && was !== undefined)
         this.seen.set(uri, { cid: was.cid, stale: false, away: true });
       else if (options.complete || fresh.has(did)) {
@@ -182,8 +184,8 @@ export class AtReader {
   statusOf(claim: { uri: string; cid: string }): SourceStatus {
     const now = this.seen.get(claim.uri);
     if (now === undefined || this.goneVersions.has(refKey(claim))) return "gone";
-    if (now.cid === null) return "ambiguous";
     if (now.away === true) return "away";
+    if (now.cid === null) return "ambiguous";
     if (now.cid !== claim.cid) return "replaced";
     return now.stale ? "stale" : "live";
   }

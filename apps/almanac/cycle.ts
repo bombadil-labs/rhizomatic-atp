@@ -89,6 +89,7 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
     errors.push(`poll_${e.stage}_failed${e.source === undefined ? "" : ` ${e.source}`}${did}`);
   }
   const t1 = performance.now();
+  if (kept === undefined) reader.observe(polled.saved, { complete: false });
   const observe = reader.observe(polled.records, {
     complete: false,
     fresh: polled.fresh,

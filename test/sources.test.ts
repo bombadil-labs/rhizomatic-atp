@@ -1090,6 +1090,7 @@ describe("review round 1 fixes", () => {
     expect(values()).toEqual(["right"]);
     n.two.repos.set(A, new Map(n.one.repos.get(A)));
     n.two.revs.set(A, 900);
+    n.two.revNames.set(A, first.state.poll?.sources[ONE]?.repos[A]?.rev as string);
     n.one.inactive.add(A);
     n.one.revs.set(A, 901);
     n.two.fault = (m, u) =>
@@ -1103,6 +1104,11 @@ describe("review round 1 fixes", () => {
     });
     expect(moved.state.poll?.pins[A]).toBe(TWO);
     expect(moved.stale).toEqual([A]);
+    expect(moved.state.poll?.sources[TWO]?.failures[A]).toEqual({
+      rev: first.state.poll?.sources[ONE]?.repos[A]?.rev,
+      failures: 1,
+      wait: 1,
+    });
     expect(values()).toEqual([]);
     expect(lines()).toEqual([
       ["right", "stale", false],
@@ -1183,7 +1189,13 @@ describe("review round 1 fixes", () => {
       const r = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW, state });
       expect(r.stale).toEqual([A]);
       expect(r.skipped).toBeUndefined();
-      expect(viewOf(n.two, "topic:x")?.keys[0]?.latest?.value).not.toBe("wrong");
+      const key = viewOf(n.two, "topic:x")?.keys[0];
+      expect(key?.latest).toBeUndefined();
+      expect(key?.keepAll).toEqual([]);
+      expect(key?.claims.map((c) => [c.value, c.source, c.negated]).sort()).toEqual([
+        ["right", "stale", false],
+        ["wrong", "live", true],
+      ]);
       state = r.state;
     }
   });
@@ -1365,5 +1377,367 @@ describe("a property: account-level events never delete a version", () => {
       ),
       { numRuns: 300 },
     );
+  });
+});
+
+describe("review round 2", () => {
+  const uriOf = (did: string, rkey: string) => `at://${did}/${CLAIM_NSID}/${rkey}`;
+  const keyOn = (pds: FakePds, subject: string) => viewOf(pds, subject)?.keys[0];
+  const wrongAndRight = (n: ReturnType<typeof net>, negator: FakePds) => {
+    const target = n.one.claim(B, "t1", "topic:x", "wrong");
+    const neg = negator.claim(D, "n1", "topic:x", "right", {
+      negates: { uri: uriOf(B, "t1"), cid: target.cid },
+      createdAt: "2026-01-02T00:00:00Z",
+    });
+    return { target, neg };
+  };
+
+  it("S5 (Astra 3): a successful empty read is not undone later in the cycle; the negation stays gone", async () => {
+    const n = net();
+    const { neg } = wrongAndRight(n, n.one);
+    n.two.claim(A, "r1", "topic:y", "moving");
+    const session = await login(n.two, TWO);
+    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    expect(first.state.poll?.pins).toMatchObject({ [A]: TWO, [D]: ONE });
+    expect(keyOn(n.two, "topic:x")?.latest?.value).toBe("right");
+    n.one.repos.get(D)?.delete(`${CLAIM_NSID}/n1`);
+    n.one.revs.set(D, 300);
+    n.one.repos.set(A, new Map(n.two.repos.get(A)));
+    n.one.revs.set(A, 301);
+    n.two.inactive.add(A);
+    n.two.revs.set(A, 302);
+    n.one.sent.length = 0;
+    const moved = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: first.state,
+    });
+    expect(n.one.count("listRepos")).toBe(1);
+    expect(n.one.sent.filter((x) => x.method.endsWith("listRecords")).map((x) => x.repo)).toEqual([
+      D,
+      A,
+    ]);
+    expect(moved.state.poll?.pins[A]).toBe(ONE);
+    expect(moved.state.reader.statusOf({ uri: uriOf(D, "n1"), cid: neg.cid })).toBe("gone");
+    expect(keyOn(n.two, "topic:x")?.latest?.value).toBe("wrong");
+    n.one.revs.set(D, 303);
+    n.one.fault = (m, u) =>
+      m.endsWith("listRecords") && u.searchParams.get("repo") === D ? reply(503, {}) : undefined;
+    const failed = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: moved.state,
+    });
+    expect(failed.stale).toEqual([D]);
+    expect(keyOn(n.two, "topic:x")?.latest?.value).toBe("wrong");
+    n.one.fault = undefined;
+    n.one.repos.get(D)?.set(`${CLAIM_NSID}/n1`, neg);
+    n.one.revs.set(D, 304);
+    await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW, state: failed.state });
+    expect(keyOn(n.two, "topic:x")?.latest?.value).toBe("wrong");
+  });
+
+  it("S5 (Astra 4): a negation read this cycle survives the next move, a failed destination read, and a restart", async () => {
+    const n = net();
+    const target = n.one.claim(B, "t1", "topic:x", "wrong");
+    n.one.claim(D, "d0", "topic:z", "dana");
+    n.two.claim(A, "r1", "topic:y", "moving");
+    const session = await login(n.two, TWO);
+    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    expect(first.state.poll?.pins).toMatchObject({ [A]: TWO, [D]: ONE });
+    n.one.claim(D, "n1", "topic:x", "right", {
+      negates: { uri: uriOf(B, "t1"), cid: target.cid },
+      createdAt: "2026-01-02T00:00:00Z",
+    });
+    n.one.repos.set(A, new Map(n.two.repos.get(A)));
+    n.one.revs.set(A, 310);
+    n.two.inactive.add(A);
+    n.two.revs.set(A, 311);
+    n.two.repos.set(D, new Map(n.one.repos.get(D)));
+    n.two.revs.set(D, 312);
+    n.two.sent.length = 0;
+    const second = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: first.state,
+    });
+    expect(second.state.poll?.pins).toMatchObject({ [A]: ONE, [D]: ONE });
+    expect(second.claimedTwice).toEqual([D]);
+    expect(n.two.count("listRepos")).toBe(1);
+    expect(keyOn(n.two, "topic:x")?.latest?.value).toBe("right");
+    n.one.inactive.add(D);
+    n.one.revs.set(D, 313);
+    n.two.fault = (m, u) =>
+      m.endsWith("listRecords") && u.searchParams.get("repo") === D ? reply(503, {}) : undefined;
+    const third = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: second.state,
+    });
+    expect(third.state.poll?.pins[D]).toBe(TWO);
+    expect(third.stale).toEqual([D]);
+    expect(keyOn(n.two, "topic:x")?.latest).toBeUndefined();
+    const path = join(tempDir(), "state.json");
+    saveState(path, third.state.poll as SourcesState);
+    await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: { rejections: new Map(), poll: loadState(path, [ONE, TWO]) as SourcesState },
+    });
+    expect(keyOn(n.two, "topic:x")?.latest).toBeUndefined();
+    expect(
+      keyOn(n.two, "topic:x")
+        ?.claims.map((c) => [c.value, c.negated])
+        .sort(),
+    ).toEqual([
+      ["right", false],
+      ["wrong", true],
+    ]);
+  });
+
+  it("G1 (Astra 1): an away account whose first read on return fails stays away, and a restart agrees", async () => {
+    const n = net();
+    const { neg } = wrongAndRight(n, n.one);
+    n.one.claim(B, "t2", D, "about dana");
+    const session = await login(n.two, TWO);
+    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    expect(keyOn(n.two, "topic:x")?.latest?.value).toBe("right");
+    expect(keyOn(n.two, D)?.latest?.value).toBe("about dana");
+    n.one.revs.delete(D);
+    const away = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: first.state,
+    });
+    expect(away.state.poll?.pins[D]).toBeUndefined();
+    expect(keyOn(n.two, "topic:x")?.latest?.value).toBe("wrong");
+    n.one.revs.set(D, 320);
+    n.one.fault = (m, u) =>
+      m.endsWith("listRecords") && u.searchParams.get("repo") === D ? reply(503, {}) : undefined;
+    const back = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: away.state,
+    });
+    expect(back.stale).toEqual([D]);
+    expect(back.state.reader.statusOf({ uri: uriOf(D, "n1"), cid: neg.cid })).toBe("away");
+    const running = [viewOf(n.two, "topic:x"), viewOf(n.two, D)];
+    expect(keyOn(n.two, "topic:x")?.latest?.value).toBe("wrong");
+    expect(viewOf(n.two, D)).toBeUndefined();
+    const path = join(tempDir(), "state.json");
+    saveState(path, back.state.poll as SourcesState);
+    n.two.sent.length = 0;
+    await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: { rejections: new Map(), poll: loadState(path, [ONE, TWO]) as SourcesState },
+    });
+    expect([viewOf(n.two, "topic:x"), viewOf(n.two, D)]).toEqual(running);
+    expect(writes(n.two)).toBe(0);
+  });
+
+  it("G2 (Astra 2): a version deleted between the save and the first read after a restart stays unpublished when it returns", async () => {
+    const n = net();
+    const v = n.one.claim(A, "r1", "topic:x", "v");
+    n.one.claim(A, "r2", "topic:y", "bystander");
+    const session = await login(n.two, TWO);
+    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    expect(keyOn(n.two, "topic:x")?.latest?.value).toBe("v");
+    const path = join(tempDir(), "state.json");
+    saveState(path, first.state.poll as SourcesState);
+    n.one.repos.get(A)?.delete(`${CLAIM_NSID}/r1`);
+    n.one.revs.set(A, 330);
+    const restarted = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: { rejections: new Map(), poll: loadState(path, [ONE, TWO]) as SourcesState },
+    });
+    expect(restarted.state.reader.statusOf({ uri: uriOf(A, "r1"), cid: v.cid })).toBe("gone");
+    n.one.repos.get(A)?.set(`${CLAIM_NSID}/r1`, v);
+    n.one.revs.set(A, 331);
+    let state = restarted.state;
+    for (let i = 0; i < 2; i++) {
+      state = (await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW, state }))
+        .state;
+    }
+    expect(viewOf(n.two, "topic:x")).toBeUndefined();
+    expect(keyOn(n.two, "topic:y")?.latest?.value).toBe("bystander");
+  });
+
+  it("G3 (Astra 5): a destination that lists the revision moved is still read", async () => {
+    const n = net();
+    n.one.claim(A, "r1", "topic:x", "kept on one");
+    const session = await login(n.two, TWO);
+    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    n.two.revs.set(A, 340);
+    n.two.revNames.set(A, "moved");
+    n.two.repos.set(A, new Map());
+    n.one.inactive.add(A);
+    n.one.revs.set(A, 341);
+    n.two.sent.length = 0;
+    const r = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: first.state,
+    });
+    expect(n.two.sent.some((x) => x.method.endsWith("listRecords") && x.repo === A)).toBe(true);
+    expect(r.state.poll?.pins[A]).toBe(TWO);
+    expect(viewOf(n.two, "topic:x")).toBeUndefined();
+  });
+
+  it("G3: the saved snapshot shape allows reread true only", () => {
+    const one = (snap: object) => ({
+      collection: CLAIM_NSID,
+      sources: {
+        [ONE]: { pdsUrl: ONE, collection: CLAIM_NSID, repos: { [A]: snap }, failures: {} },
+      },
+      pins: { [A]: ONE },
+    });
+    expect(isSourcesState(one({ rev: "r", records: [], reread: true }))).toBe(true);
+    expect(isSourcesState(one({ rev: "r", records: [] }))).toBe(true);
+    expect(isSourcesState(one({ rev: "r", records: [], reread: false }))).toBe(false);
+    expect(isSourcesState(one({ rev: "r", records: [], reread: "yes" }))).toBe(false);
+  });
+
+  it("G4 (Astra 6): an ambiguous URI whose account is then away leaves the views", async () => {
+    const n = net();
+    n.one.claim(A, "r1", "topic:x", "first");
+    const session = await login(n.two, TWO);
+    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    n.one.revs.set(A, 350);
+    const listed = n.one.records(A, CLAIM_NSID)[0];
+    n.one.fault = (m, u) =>
+      m.endsWith("listRecords") && u.searchParams.get("repo") === A
+        ? reply(200, { records: [listed, { ...listed, cid: "bafyother" }] })
+        : undefined;
+    const ambiguous = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: first.state,
+    });
+    expect(ambiguous.state.reader.statusOf(listed as { uri: string; cid: string })).toBe(
+      "ambiguous",
+    );
+    n.one.fault = undefined;
+    n.one.revs.delete(A);
+    const away = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: ambiguous.state,
+    });
+    expect(away.state.reader.statusOf(listed as { uri: string; cid: string })).toBe("away");
+    expect(viewOf(n.two, "topic:x")).toBeUndefined();
+  });
+
+  it.each([
+    ["gone over away", ["seen", "fresh-empty", "away"], "gone"],
+    ["away over ambiguous", ["seen", "ambiguous", "away"], "away"],
+    ["away over replaced", ["seen", "replaced", "away"], "away"],
+    ["away over stale", ["seen", "stale", "away"], "away"],
+    ["ambiguous over replaced", ["seen", "replaced", "ambiguous"], "ambiguous"],
+    ["replaced over stale", ["seen", "replaced", "stale"], "replaced"],
+    ["stale over live", ["seen", "stale"], "stale"],
+    ["live", ["seen"], "live"],
+  ])("G4: the status order: %s", (_, steps, status) => {
+    const rec = (cid: string) => ({
+      uri: uriOf(A, "r1"),
+      cid,
+      value: {
+        $type: CLAIM_NSID,
+        subject: "topic:x",
+        key: "k",
+        value: cid,
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+    });
+    const reader = new AtReader();
+    for (const s of steps) {
+      if (s === "seen") reader.observe([rec("bafyv")], { complete: false, fresh: [A] });
+      if (s === "fresh-empty") reader.observe([], { complete: false, fresh: [A] });
+      if (s === "replaced") reader.observe([rec("bafyw")], { complete: false, fresh: [A] });
+      if (s === "ambiguous")
+        reader.observe([rec("bafyx"), rec("bafyy")], { complete: false, fresh: [A] });
+      if (s === "stale") reader.observe([], { complete: false, stale: [A] });
+      if (s === "away") reader.observe([], { complete: false, away: [A] });
+    }
+    expect(reader.statusOf({ uri: uriOf(A, "r1"), cid: "bafyv" })).toBe(status);
+  });
+
+  it("a 429 on one targeted read halts the rest of them; the poll publishes nothing", async () => {
+    const n = net();
+    n.one.claim(A, "r1", "topic:x", "a");
+    n.one.claim(B, "r1", "topic:y", "b");
+    const session = await login(n.two, TWO);
+    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    for (const did of [A, B]) {
+      n.two.repos.set(did, new Map(n.one.repos.get(did)));
+      n.two.revs.set(did, 360);
+      n.one.inactive.add(did);
+      n.one.revs.set(did, 361);
+    }
+    n.two.fault = (m, u) =>
+      m.endsWith("listRecords") && [A, B].includes(u.searchParams.get("repo") ?? "")
+        ? reply(429, {})
+        : undefined;
+    n.two.sent.length = 0;
+    const r = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: first.state,
+    });
+    expect(n.two.sent.filter((x) => x.method.endsWith("listRecords") && x.repo !== ME).length).toBe(
+      1,
+    );
+    expect(r.skipped).toBe("rate_limited");
+    expect(r.stale).toEqual([A, B].sort());
+    expect(r.state.poll?.sources[TWO]?.repos[A]?.reread).toBe(true);
+    expect(r.state.poll?.sources[TWO]?.failures).toEqual({});
+  });
+
+  it("a pinned DID that its source omits while another source is incomplete is stale", async () => {
+    const n = net();
+    n.one.claim(A, "r1", "topic:x", "v");
+    const first = await pollSources({
+      fetch: n.fetch,
+      sources: [ONE, TWO],
+      collection: CLAIM_NSID,
+    });
+    n.one.revs.delete(A);
+    n.two.fault = (m) => (m.endsWith("listRepos") ? reply(500, {}) : undefined);
+    const r = await pollSources({
+      fetch: n.fetch,
+      sources: [ONE, TWO],
+      collection: CLAIM_NSID,
+      state: first.state,
+    });
+    expect(r.stale).toEqual([A]);
+    expect(r.state.pins[A]).toBe(ONE);
+    expect(r.records.map((x) => x.uri)).toEqual([uriOf(A, "r1")]);
   });
 });
