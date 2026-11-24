@@ -346,6 +346,40 @@ describe("rule 4: who speaks for a DID", () => {
     expect(indexOf(n.two)?.claimedTwice).toEqual([A]);
   });
 
+  it.each([
+    ["the second source fails to read it: it stays live", TWO, "live"],
+    ["its own source fails to read it: it is stale, whatever the second source says", ONE, "stale"],
+  ])("for a DID claimed twice, %s", async (_, failing, status) => {
+    const n = net();
+    n.one.claim(A, "r1", "topic:x", "one says");
+    n.two.claim(A, "r1", "topic:x", "two says");
+    const session = await login(n.two, TWO);
+    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    n.one.revs.set(A, 900);
+    n.two.revs.set(A, 901);
+    const bad = failing === ONE ? n.one : n.two;
+    bad.fault = (m, u) =>
+      m.endsWith("listRecords") && u.searchParams.get("repo") === A ? reply(500, {}) : undefined;
+    const r = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: first.state,
+    });
+    expect(r.stale).toEqual(status === "stale" ? [A] : []);
+    const claims = viewOf(n.two, "topic:x")?.keys[0]?.claims;
+    expect(claims?.map((c) => [c.value, c.source])).toEqual([["one says", status]]);
+    const polled = await pollSources({
+      fetch: n.fetch,
+      sources: [ONE, TWO],
+      collection: CLAIM_NSID,
+      state: r.state.poll as SourcesState,
+    });
+    expect(polled.fresh.includes(A)).toBe(status === "live");
+    expect(polled.stale.includes(A)).toBe(status === "stale");
+  });
+
   it("the cycle line names a DID claimed twice", async () => {
     const n = net();
     n.one.claim(A, "r1", "topic:x", "one says");
