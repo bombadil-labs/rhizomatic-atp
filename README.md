@@ -61,6 +61,10 @@ the key can give the time. `mapRecord` calls it with the key from the AT URI. Th
 - The writer can choose the key. A key chosen by the writer is trusted for the time exactly as
   much as a `createdAt` chosen by the writer. Neither is verified.
 - A time after `now` is treated the same way from either source.
+- A time outside the years 0000 to 9999 in UTC is refused, after the offset is applied. The
+  reason is `the claim's time falls outside the years 0000 to 9999 in UTC`.
+- So `9999-12-31T23:00:00-01:00` is refused. Its UTC form would need a six-digit year, which is
+  not an AT Protocol datetime.
 - An edit at the same key with no `createdAt` keeps the key's original time. So it does not become
   the latest. To give an edit a new time, write a new record with no key, or set `createdAt`.
 
@@ -332,8 +336,7 @@ rkey>`. It ignores the others and never deletes them.
   the new records of an interrupted batch. It follows short pages to the end. An empty page that
   carries a cursor is a failure, because it makes no progress.
 - So the publisher can always list what it published. It refuses a call with more records than
-  its bound. The almanac publishes at most 9,999 subjects and counts the rest in the index as
-  `subjectsTruncated`.
+  its bound. The almanac publishes at most 9,999 subjects. "Fair bounds" says which ones.
 
 #### What the publisher guarantees
 
@@ -443,12 +446,10 @@ What another account cannot do, and the limits of that promise:
   and `stage` set no alias trust.
 - With aliases on, a merged key is named by its first current spelling. So another account's claim
   can change that name. The values and each claim's own spelling do not change.
-- The size bounds are not fair yet. This limit existed before retraction and dispute.
-- One account can write so many large claims on a subject that its record is `tooLarge`, with no
-  answers.
-- One account can write so many subjects that other subjects fall outside the 9,999 that are
-  published.
-- A later change will make the bounds fair, by cutting an account's own volume first.
+- The size bounds cut an account's own volume first. "Fair bounds", below, gives the rule.
+- So one account cannot push another account's answers out of a record by volume alone.
+- The rule shares space equally among authors. So many accounts together shrink every share.
+  This is not solved here.
 - A record whose chain returns to it makes no negation. An honest PDS cannot make such a chain,
   because each ref names the CID of an earlier record. The bridge does not check CIDs. So a PDS
   that lies can put another account's records on a cycle with a retraction. That retraction then
@@ -525,15 +526,125 @@ split or ordered.
 
 Each record stays within 100,000 encoded bytes, and the bound is deterministic:
 
-- A subject record keeps its answers whole. It keeps the newest claims that fit and adds
-  `historyTruncated` with the count it left out.
-- When the answers alone do not fit, the subject gets a minimal record with `tooLarge: true`.
-  The cycle reports `view_too_large` with the rkey.
-- The index keeps the subjects in sorted order that fit and adds `subjectsTruncated`.
+- A subject record first cuts claim lines. It keeps the newest lines that fit, with all answers,
+  and adds `historyTruncated` with the count it left out.
+- When the answers alone do not fit, it cuts answers by the fair rule below.
+- The index lists published subjects that fit, and adds `subjectsTruncated` with the count of
+  subjects it does not list.
 - It keeps the first `staleRepos` and `claimedTwice` that fit and adds `staleReposTruncated` and
   `claimedTwiceTruncated`.
 - When one subject fails to encode for another reason, the cycle reports `view_skipped` and
   leaves that rkey as it is. All other writes and deletes go ahead.
+
+### Fair bounds
+
+When something must be cut, each author gets an equal share. An author that needs less than its
+share leaves the rest to the others. Each author's own volume is cut first. What is cut is named.
+
+Answers in one subject record:
+
+- An answer is one `keepAll` entry. Its cost is a worst case. No write by another account can
+  change it.
+- The cost is the encoded bytes of one key that holds only this answer, plus one byte for the
+  separator. That key has `key`, `spellings`, `keepAll: [answer]`, `claims: []`,
+  `conflict: false`, `answersTruncated: true`, and copies in `latest` and `selfFirst`.
+- The answer and both copies carry `disputed: true`. `false` is used for `conflict` because it is
+  one byte longer than `true`.
+- So the cost depends only on the answer's author, URI and value, and the key's name and
+  spellings.
+- The frame is the record with no keys and the largest possible metadata. It has
+  `historyTruncated` and `omittedTruncated` at 9,007,199,254,740,991, and ten `omitted` entries.
+  Each entry has a DID of 484 bytes, the longest that a claim URI admits, and the same count.
+- So the frame depends only on the subject. For a short subject it is 5,437 bytes.
+- The budget W is the bound, at most 100,000 bytes, minus the frame. n is the number of authors
+  with an answer on the subject.
+- At the 100,000-byte bound with `did:plc` authors and 13-byte keys, an answer costs about 517
+  bytes with a 1-byte value, 814 with 100 bytes, and 3,586 with 1,024 bytes.
+- So with 1 KiB values each author keeps at least 13 answers when 2 authors share a subject, 2
+  when 10 do, and none is promised when 100 do.
+- An author whose answers cost at most floor(W / n) in all keeps every answer.
+- An author that needs less leaves the rest to the others, round by round.
+- An author that needs more keeps its answers in its own order while they fit its share. The
+  order is the time of the current version of each answer's claim, newest first, then by key.
+  Times are compared as numbers, not as strings.
+- The bytes still free then go to whole answers. The author with the fewest kept bytes goes
+  first.
+- Every real key is at most the sum of the worst-case costs of its kept answers. So a record
+  with cut answers always fits. Such a record holds no claim lines.
+- The reservation does not bound a record that keeps claim lines. That record is checked by its
+  real encoding.
+- When no answer fits its worst-case cost, the almanac tries each answer alone, newest first,
+  with its real metadata. It publishes the first such record that fits.
+- Only when no single answer fits is the record the minimal `tooLarge` record. The cycle
+  reports `view_too_large`.
+- A record with cut answers drops every claim line. `historyTruncated` counts all of them. Spare
+  bytes are not used for claim lines.
+- A key with no kept answer leaves the record.
+- `omitted` lists `{author, answers}` for each author with omitted answers. The most omitted come
+  first, then by DID. It names at most 10 authors. `omittedTruncated` counts the rest.
+
+A key that lost an answer carries `answersTruncated: true`. Its fields mean:
+
+- `keepAll`: only the kept answers, in author order.
+- `latest`: present only when the answer that is `latest` over the full data is kept. It is
+  never replaced by an older answer.
+- `selfFirst`: the same rule.
+- `conflict`: computed over the full data, also over the omitted answers.
+- `claims`: empty.
+- An answer keeps its `disputed` mark.
+- So a reader of a truncated key knows that the answers are partial. A missing `latest` there
+  does not mean that the key has no current claim.
+
+Subjects:
+
+- At most 9,999 subjects are published. A larger `maxSubjects` given to `buildViewRecords` is
+  lowered to 9,999, so the publisher never refuses the batch.
+- n is the number of authors with a claim line on a subject that could be published.
+- Each author orders its own subjects: the newest of its claims on the subject first, then by
+  subject.
+- The almanac takes subjects in rounds. In each round each author, in DID order, takes its next
+  subject that is not taken yet.
+- A subject that several authors wrote is taken once. The others go on to their next subject.
+- An author that has no subject left drops out. So its unused share goes to the others.
+- An author with at most floor(9,999 / n) subjects gets every one of them.
+- The index has `omitted`: `{author, subjects}` for each author with subjects that are not
+  published. It names at most 10 authors, the most omitted first. `omittedTruncated` counts the
+  rest.
+- The subject records that are not published are deleted, as before.
+- The index lists subjects in the same round order, as many as fit. It shows them sorted by
+  subject.
+- The cycle result has `answersOmitted`, by rkey, and `subjectsOmitted`, a count.
+
+The promise, and its limit:
+
+- Take an account A, and any records by other accounts that are not in `aliasTrust`.
+- Let A have at most floor(9,999 / n) subjects. Let A's answers on each subject cost at most
+  floor(W / n) in all. Then every `keepAll` answer of A is published.
+- It is published on the same subject and key, with the same value and URI. Its `disputed` mark
+  follows the dispute rules.
+- Other accounts can add disputes, retract their own claims or add keys. While n on each
+  subject stays the same, A's published answers stay the same.
+- This holds only within the share. An answer kept from spare bytes above the share can be
+  omitted after another account's write.
+- Two property tests check this with small bounds and writes by three other accounts.
+- n counts accounts. An attacker with many accounts makes n large. Then every share is small.
+  This is not solved here.
+- The index lists only as many subjects as fit in 100,000 bytes. Its share is by count, not by
+  bytes. Long subject names of one account make the list shorter for all.
+- With `aliasTrust`, a trusted account can change a key's name and spellings. So it can change
+  an answer's cost.
+
+No record is larger than the bound given to `buildViewRecords`:
+
+- When even the minimal subject record does not fit, the subject gets no record. Its rkey is in
+  `unfit`, and the cycle reports `view_unfit <rkey>`.
+- The index first lists fewer omitted authors and counts the rest in `omittedTruncated`. When
+  even an index with no subjects and no named authors does not fit, there is no index. The
+  cycle reports `view_unfit index`.
+- At the 100,000-byte bound neither case can occur.
+- With a bound too small for a minimal record, the allocation is not exact. Such a subject still
+  takes a subject slot. The index can be unfit although an index with one more field cut would
+  fit.
 
 ### The cycle
 
@@ -659,8 +770,12 @@ Limits:
   store.
 - Every cycle, also a quiet one, observes every fresh and stale snapshot again, so CPU and memory
   per cycle grow with the network.
-- Building a subject's index copies earlier entries for each claim. So the work grows with the
-  square of the number of claims on one subject. This predates retraction and dispute.
+- The work for one subject grows with its number of claims, not with the square. A test runs
+  5,000 claims by one account on one subject, each on its own key.
+- The work is not bounded by the fair shares. Every claim of a heavy writer is still read and
+  computed.
+- With `aliasTrust`, each subject also reads every alias mapping. So that work grows with the
+  number of subjects times the number of alias claims.
 - A repository deleted or deactivated between its listing and its read must fail its read. A PDS
   that answers such a read with an empty collection makes its records `gone`.
 - Each repository read of more than one page costs one more request. A read of a repository
@@ -847,7 +962,8 @@ Each claim record gets the result of the reader's own admission:
   - An answer has no CID. So an edit that keeps the value but changes `createdAt` can show `yes`
     there.
   - `no`: no view names it, and every view was read.
-  - `unknown`: a view could not be read, or a view is `tooLarge`.
+  - `unknown`: a view could not be read, or a view is `tooLarge`, cut its history, or omitted
+    answers or subjects.
 
 Other records:
 
@@ -860,6 +976,9 @@ The bot's views:
 
 - Each key prints `latest`, `selfFirst` and `keepAll`.
 - `disputed=[...]` names each answer marked disputed, such as `latest` or `keepAll[1]`.
+- A key with `answersTruncated` adds `answers_truncated`.
+- A view with a cut prints a `cut:` line: `tooLarge`, `historyTruncated`, `omitted` and
+  `omittedTruncated`. The index prints the same, with `subjectsTruncated`.
 - `disputed_claims` and `retracted_claims` count the claim lines with a dispute and the retracted
   lines.
 

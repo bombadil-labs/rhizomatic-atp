@@ -34,6 +34,7 @@ export interface CycleOptions {
   readonly now: number;
   readonly signal?: AbortSignal;
   readonly aliasTrust?: readonly string[];
+  readonly maxRecordBytes?: number;
   readonly state?: Omit<CycleState, "reader"> & { readonly reader?: AtReader };
 }
 
@@ -52,6 +53,8 @@ export interface CycleResult {
   readonly sources: readonly SourceReport[];
   readonly claimedTwice: readonly string[];
   readonly truncated: readonly { readonly rkey: string; readonly count: number }[];
+  readonly answersOmitted: readonly { readonly rkey: string; readonly count: number }[];
+  readonly subjectsOmitted: number;
   readonly errors: readonly string[];
   readonly ms: { readonly poll: number; readonly compute: number; readonly publish: number };
 }
@@ -113,8 +116,10 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
       sources: polled.sources.map((x) => x.url),
       claimedTwice: polled.claimedTwice,
     },
+    options.maxRecordBytes,
   );
   for (const rkey of views.tooLarge) errors.push(`view_too_large ${rkey}`);
+  for (const rkey of views.unfit) errors.push(`view_unfit ${rkey}`);
   for (const rkey of views.skipped) errors.push(`view_skipped ${rkey}`);
   const t2 = performance.now();
   let publish: ReconcileResult | undefined;
@@ -171,6 +176,8 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
     sources: polled.sources,
     claimedTwice: polled.claimedTwice,
     truncated: views.truncated,
+    answersOmitted: views.answersOmitted,
+    subjectsOmitted: views.subjectsOmitted,
     errors,
     ms: { poll: t1 - t0, compute: t2 - t1, publish: t3 - t2 },
   };

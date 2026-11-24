@@ -8,6 +8,7 @@ import { rkeyFor } from "../apps/almanac/almanac.js";
 import { LocalNet, onLoopback } from "../apps/almanac/rehearsal.js";
 import {
   classifyMember,
+  cutsOf,
   formatReport,
   jsonReport,
   keyReport,
@@ -643,6 +644,57 @@ describe("the report's classification", () => {
     expect(text).toContain(
       'key "fetches_urls": latest="no" selfFirst="yes" keepAll=["no", "yes"] disputed=[selfFirst keepAll[1]] claims=3 disputed_claims=1 retracted_claims=1 conflict=yes',
     );
+  });
+
+  it("a cut view makes in_view unknown, and the report prints each cut: history, omitted answers and subjects, and a truncated key", () => {
+    for (const cut of [{ historyTruncated: 2 }, { omitted: [{ author: BOT, answers: 1 }] }]) {
+      const seen = seenInViews([{ ...viewOf([]), value: { ...viewOf([]).value, ...cut } }]);
+      const r = classifyMember(MEMBER, only([item(CLAIM_NSID, "good", body())]), [], seen);
+      expect(r.claims[0]?.inView).toBe("unknown");
+    }
+    expect(
+      cutsOf({
+        historyTruncated: 4,
+        omitted: [{ author: "did:plc:b", answers: 2 }, { author: 7 }],
+        omittedTruncated: 1,
+        tooLarge: false,
+      }),
+    ).toEqual({ historyTruncated: 4, omitted: ["did:plc:b:2"], omittedTruncated: 1 });
+    expect(cutsOf({ tooLarge: true, subjectsTruncated: 3 })).toEqual({
+      tooLarge: true,
+      subjectsTruncated: 3,
+    });
+    const k = keyReport({ key: "k", keepAll: [], conflict: true, answersTruncated: true });
+    expect(k.answersTruncated).toBe(true);
+    const text = formatReport({
+      pdsOne: "http://localhost:1",
+      pdsTwo: "http://localhost:2",
+      members: [],
+      bot: {
+        handle: "almanac.test",
+        did: BOT,
+        pds: "http://localhost:1",
+        index: {
+          subjects: 1,
+          staleRepos: [],
+          withheld: 0,
+          claimedTwice: [],
+          cuts: { subjectsTruncated: 3, omitted: ["did:plc:b:3"] },
+        },
+        views: [
+          {
+            rkey: "s.tool:x",
+            subject: "tool:x",
+            keys: [k],
+            cuts: { historyTruncated: 4, omitted: ["did:plc:b:2"], omittedTruncated: 1 },
+          },
+        ],
+        errors: [],
+      },
+    });
+    expect(text).toContain("  index cut: subjectsTruncated=3 omitted=[did:plc:b:3]");
+    expect(text).toContain("    cut: historyTruncated=4 omitted=[did:plc:b:2] omittedTruncated=1");
+    expect(text).toContain("conflict=yes answers_truncated");
   });
 
   it("the JSON report escapes C0 and C1 control characters", () => {

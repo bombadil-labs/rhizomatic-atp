@@ -72,13 +72,20 @@ function pds(repos: Map<string, Rec[]>, views: Rec[]) {
   return { fetch, puts, deletes };
 }
 
-const claim = (did: string, n: number, subject: string, value: string, minute = n): Rec => ({
+const claim = (
+  did: string,
+  n: number,
+  subject: string,
+  value: string,
+  minute = n,
+  key = "k",
+): Rec => ({
   uri: `at://${did}/${CLAIM_NSID}/r${n}`,
   cid: `bafyrei${"abcdefghijklmnopqrstuvwxyz"[n % 26]}${n.toString(36).replace(/[0-9]/g, (d) => "abcdefghij"[Number(d)] as string)}`,
   value: {
     $type: CLAIM_NSID,
     subject,
-    key: "k",
+    key,
     value,
     createdAt: new Date(Date.UTC(2026, 0, 1) + minute * 60_000).toISOString(),
   },
@@ -135,7 +142,7 @@ describe("no record content can make a cycle fail", () => {
     expect(JSON.parse(puts.get(rkeyFor("topic:small")) ?? "{}").keys[0].latest.value).toBe("fine");
   });
 
-  it("answers that alone exceed the bound give a minimal tooLarge record, reported; the rest proceeds", async () => {
+  it("answers of 120 authors that alone exceed the bound keep equal shares of whole answers and name the omitted authors; the rest proceeds", async () => {
     const repos = new Map<string, Rec[]>();
     for (let n = 0; n < 120; n++)
       repos.set(`did:plc:boundsauthor${n}`, [
@@ -151,18 +158,76 @@ describe("no record content can make a cycle fail", () => {
       session: await login(fetch),
       now: Date.UTC(2027, 0, 1),
     });
-    expect(r.errors).toEqual([`view_too_large ${rkeyFor("topic:crowd")}`]);
-    expect(JSON.parse(puts.get(rkeyFor("topic:crowd")) ?? "{}")).toEqual({
-      $type: VIEW_NSID,
-      kind: "subject",
-      subject: "topic:crowd",
-      tooLarge: true,
-    });
+    expect(r.errors).toEqual([]);
+    const crowd = puts.get(rkeyFor("topic:crowd")) ?? "";
+    expect(bytes(crowd)).toBeLessThanOrEqual(MAX_RECORD_BYTES);
+    const view = JSON.parse(crowd) as {
+      tooLarge?: true;
+      historyTruncated: number;
+      omitted: { author: string; answers: number }[];
+      omittedTruncated: number;
+      keys: { keepAll: { author: string }[]; answersTruncated: true; claims: unknown[] }[];
+    };
+    expect(view.tooLarge).toBeUndefined();
+    const kept = view.keys[0]?.keepAll.length ?? 0;
+    expect(kept).toBeGreaterThan(0);
+    expect(view.omitted.length + view.omittedTruncated).toBe(120 - kept);
+    expect(view.omitted.every((o) => o.answers === 1)).toBe(true);
+    expect(view.keys[0]?.answersTruncated).toBe(true);
+    expect(view.keys[0]?.claims).toEqual([]);
+    expect(view.historyTruncated).toBe(120);
+    expect(r.answersOmitted).toEqual([{ rkey: rkeyFor("topic:crowd"), count: 120 - kept }]);
     expect(puts.has(rkeyFor("topic:small"))).toBe(true);
     expect(deletes).toEqual([rkeyFor("topic:old")]);
   });
 
-  it("many subjects truncate the index in sorted order with subjectsTruncated; every subject record still publishes", async () => {
+  it("attack 1 through a cycle: one account's 33 answers of 1 KiB leave another account's answer published on the same subject", async () => {
+    const flooder = "did:plc:boundsflood";
+    const victim = "did:plc:boundsvictim";
+    const flood = Array.from({ length: 33 }, (_, n) =>
+      claim(flooder, n, "topic:shared", KIB(n), 100 + n, `k${String(n).padStart(2, "0")}`),
+    );
+    const mine = claim(victim, 1, "topic:shared", KIB(99));
+    const repos = new Map([
+      [flooder, flood],
+      [victim, [mine]],
+    ]);
+    const { fetch, puts } = pds(repos, []);
+    const r = await runCycle({
+      sources: [PDS],
+      fetch,
+      session: await login(fetch),
+      now: Date.UTC(2027, 0, 1),
+    });
+    expect(r.errors).toEqual([]);
+    expect(r.state.reader.set.size).toBe(34);
+    const view = JSON.parse(puts.get(rkeyFor("topic:shared")) ?? "{}") as {
+      keys: { key: string; keepAll: unknown[] }[];
+      omitted: { author: string; answers: number }[];
+    };
+    expect(view.keys.find((k) => k.key === "k")?.keepAll).toEqual([
+      { author: victim, value: KIB(99), uri: mine.uri },
+    ]);
+    expect(view.omitted).toEqual([{ author: flooder, answers: 34 - view.keys.length }]);
+  });
+
+  it("a cycle with a bound too small for a subject's minimal record reports view_unfit and writes nothing over the bound", async () => {
+    const author = "did:plc:boundsunfit";
+    const repos = new Map([[author, [claim(author, 1, "topic:x", "v")]]]);
+    const { fetch, puts } = pds(repos, []);
+    const r = await runCycle({
+      sources: [PDS],
+      fetch,
+      session: await login(fetch),
+      now: Date.UTC(2027, 0, 1),
+      maxRecordBytes: 91,
+    });
+    expect(r.errors).toContain(`view_unfit ${rkeyFor("topic:x")}`);
+    expect(puts.has(rkeyFor("topic:x"))).toBe(false);
+    for (const json of puts.values()) expect(bytes(json)).toBeLessThanOrEqual(91);
+  });
+
+  it("many subjects by one author truncate the index to that author's newest subjects, listed in sorted order, with subjectsTruncated; every subject record still publishes", async () => {
     const author = "did:plc:boundsmany";
     const subjects = Array.from(
       { length: 450 },
@@ -186,7 +251,7 @@ describe("no record content can make a cycle fail", () => {
     expect(parsed.subjectsTruncated).toBeGreaterThan(0);
     expect(parsed.subjects.length + parsed.subjectsTruncated).toBe(450);
     expect(parsed.subjects.map((x) => x.subject)).toEqual(
-      subjects.slice(0, parsed.subjects.length),
+      subjects.slice(450 - parsed.subjects.length),
     );
     expect(puts.size).toBe(451);
     expect(deletes).toEqual([rkeyFor("topic:old")]);
