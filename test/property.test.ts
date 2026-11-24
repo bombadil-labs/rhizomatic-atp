@@ -425,7 +425,7 @@ describe("reading is a function of the records, not of how they arrive", () => {
     );
   });
 
-  it("property M: the current answers equal a naive reference model of the final state (no aliases)", () => {
+  it("property M: the current answers equal a naive reference model of the final state (no aliases; the generator's chains hold at most 8 records, so the 32-level cap of a negation is never reached)", () => {
     fc.assert(
       fc.property(world, (w) => {
         expect(current(almanac(sequence(w), PLAIN))).toEqual(model(w));

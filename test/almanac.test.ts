@@ -1102,7 +1102,10 @@ describe("a negation retracts only its author's own claim; any other negation is
     );
     const k = keyOf(read(chain), "topic:long", "k");
     expect(k.keepAll).toEqual([{ author: FERN, value: "v1000", uri: chain[1_000]?.uri }]);
-    expect(k.claims.find((c) => c.value === "v999")?.retracted).toBe(true);
+    for (let d = 0; d <= 1_000; d++) {
+      const retracted = k.claims.find((c) => c.value === `v${1_000 - d}`)?.retracted;
+      expect(retracted, `distance ${d}`).toBe(Math.min(d, 32) % 2 === 1);
+    }
   }, 30_000);
 
   it("a record withheld by opt-in keeps its retraction in force, and its dispute marks nothing", () => {

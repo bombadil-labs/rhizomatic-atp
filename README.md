@@ -86,7 +86,7 @@ negating record.
 
 - A `live` or `stale` record makes negation deltas. A stale record was not read this cycle. Its
   last admitted version still negates, so a failed read never brings a corrected claim back.
-- It negates every delta of a `live` or `stale` target: the claim and the target's own negations.
+- It negates the claim of a `live` or `stale` target, and the target's own negations.
 - So a record that negates a negating record reinstates the first target (SPEC-2 §4.3).
 - For any other target, it negates only the target's claim.
 - The reader needs that exact URI and CID. Otherwise the ref is `dangling`, reason `unseen`.
@@ -94,8 +94,10 @@ negating record.
 - A record whose chain of refs through `live` or `stale` records returns to it is `cycle`. It
   makes no negation. A record whose chain only enters a cycle still negates its own target.
 - A chain of any length still makes each direct negation. A long chain is not an error.
-- A negation also negates its target's own negations, down to 32 levels (`MAX_NEGATION_CHAIN`).
-  Past 32 levels, a record does not cancel the effect of a record further down the chain.
+- A record cancels its target's negations only 32 levels down (`MAX_NEGATION_CHAIN`). Past 32
+  levels, a record does not cancel the effect of a record further down the chain.
+- So in a chain of one author's own retractions, take a claim at distance d from the newest
+  record. It is retracted exactly when min(d, 32) is odd.
 - So each record makes at most 33 deltas, and the work is linear in the length of a chain.
 - A record may negate an earlier CID at its own URI. It may not negate its own URI and CID.
 - To edit a correction in place, keep `negates` on the ORIGINAL claim. A replacement that
@@ -431,6 +433,9 @@ The almanac never picks a winner. A negation has one of two effects. Its author 
 What another account cannot do, and the limits of that promise:
 
 - An account that is not in `aliasTrust` cannot remove another account's claim from `keepAll`.
+- This covers claims about any subject other than that account's own DID.
+- A claim whose subject is account B's DID is shown only while B has a claim of its own that counts
+  now. B controls that.
 - It cannot change whether that claim's value is present, or whether that claim is retracted.
 - An account in `aliasTrust` can merge two keys. Then each author has one value for the merged
   key, the newest. So an older value of another author leaves `keepAll` for that key.
@@ -654,6 +659,8 @@ Limits:
   store.
 - Every cycle, also a quiet one, observes every fresh and stale snapshot again, so CPU and memory
   per cycle grow with the network.
+- Building a subject's index copies earlier entries for each claim. So the work grows with the
+  square of the number of claims on one subject. This predates retraction and dispute.
 - A repository deleted or deactivated between its listing and its read must fail its read. A PDS
   that answers such a read with an empty collection makes its records `gone`.
 - Each repository read of more than one page costs one more request. A read of a repository
