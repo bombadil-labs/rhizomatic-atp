@@ -220,7 +220,9 @@ function model(w: World): Answer[] {
   };
   const admittedRecords = [...admitted.values()].map((a) => a.record);
   const optedIn = new Set(
-    admittedRecords.filter((r) => statusOf(r) === "live" && r.at <= NOW).map((r) => r.did),
+    admittedRecords
+      .filter((r) => ["live", "stale"].includes(statusOf(r)) && r.at <= NOW)
+      .map((r) => r.did),
   );
   const all = admittedRecords;
   const published = (r: ModelRecord) =>

@@ -121,7 +121,7 @@ function failureCode(r: CycleResult): string | undefined {
   const p = r.publish;
   if (p?.refused !== undefined) return `publish_${p.refused.code}`;
   if (p !== undefined && p.pending.length === 0 && p.failed.length > 0) {
-    if (p.failed.every((f) => f.name === "InvalidSwap")) return "swap_refused";
+    if (p.failed.every((f) => f.code === "swap_refused")) return "swap_refused";
   }
   if (p !== undefined && (p.failed.length > 0 || p.pending.length > 0)) return "publish_failed";
   return undefined;

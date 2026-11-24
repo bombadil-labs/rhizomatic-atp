@@ -123,8 +123,8 @@ A property test checks this with random records.
   saved failure and wait.
 - The poll checks only the AT envelope of each listed record: a URI `at://<did>/<collection>/<rkey>`
   of the requested repository and collection, with a valid record key of up to 512 characters and
-  at most 8,192 characters in all, a CID in base32 multibase form (`b` and `a-z2-7`, at most 1,024
-  characters), and a value that can be serialized again.
+  at most 8,192 characters in all, a CID that `checkCid` accepts (`b` and `a-z2-7`, at most 128
+  characters, the same rule as admission), and a value nested at most 1,000 levels deep.
 - An entry that fails the envelope check fails the read of that repository. Nothing is dropped. The
   old snapshot stays, the repository is `stale`, the failure is counted, and the new `rev` is not
   saved.
@@ -193,22 +193,27 @@ A property test checks this with random records.
 rkey>`. It ignores the others and never deletes them.
 - The almanac owns its view collection wholly. A record there that the current run does not
   produce is stale, and the almanac deletes it.
-- It refuses the whole call, and sends nothing, when a record's `$type` is not its collection or
-  an rkey is not valid.
+- It refuses the whole call, and sends nothing, when a record's `$type` is not its collection, an
+  rkey is not valid, or a record is larger than the record bound.
 - Every write is conditional. A `putRecord` carries `swapRecord`: the CID just listed, or `null`
   for an rkey that must not exist yet. A `deleteRecord` carries the CID just listed.
 - So a write that arrives late cannot overwrite newer content. The PDS refuses it with
   `InvalidSwap`.
-- An `InvalidSwap` on one key skips that key. The other writes go on. The skipped key is reported
-  as a failure, so the cycle counts as failed.
+- It sends its deletes before its puts. So an interrupted batch leaves fewer records, never more.
+- A refused swap is an HTTP 400 whose error name is exactly `InvalidSwap`, read before the name is
+  checked for display. It skips that key as `swap_refused`. The other writes go on. Any other
+  status keeps its own handling, whatever its error name.
 - Any other failed write (network, timeout, 401 after a refresh, 429, 5xx) stops the batch. The
   rest is `pending`. The next cycle lists again and repairs what is missing or wrong.
 - A failed listing is `list_failed`. Nothing is written, and nothing is deleted.
 - The listing has the session's deadline. The stop signal cuts short the listing and a write in
   flight, and it is checked before each write. After a stop, no further write is sent.
-- The listing bounds follow from the publishing bounds, in `listingFor(PUBLISH_BOUNDS)`. A page
-  asks for as many records as fit the page byte bound at the largest record size. The total
-  bound is the record bound (10,000) plus a margin for stray records.
+- The listing of its own views cannot lock itself out. It asks for 50 records a page. A page over
+  the byte bound is asked again with half the limit, down to 1. Only one record that alone exceeds
+  the page bound fails the listing.
+- The listing accepts up to twice the record bound plus 100 records, so it can read the old and
+  the new records of an interrupted batch. It follows short pages to the end. An empty page that
+  carries a cursor is a failure, because it makes no progress.
 - So the publisher can always list what it published. It refuses a call with more records than
   its bound. The almanac publishes at most 9,999 subjects and counts the rest in the index as
   `subjectsTruncated`.
@@ -221,9 +226,14 @@ rkey>`. It ignores the others and never deletes them.
   computed views.
 - Between those two points, a view can be missing or old. After a write that timed out and
   committed late, a view can be wrong for up to one cycle.
-- A read or listing problem never causes a delete.
+- An incomplete account listing never causes a delete or a write.
+- A repository that cannot be read keeps its last saved records in force. Its claims give no
+  current answer, its negations hold, and its opt-in holds. A view whose only claim is in such a
+  repository stays, with that claim marked `stale`.
+- A repository that was never read with success contributes nothing. So with a new or deleted
+  state file, a view can be missing until that repository is read.
 - A record that the PDS refuses to change (`InvalidSwap` every time) stays as it is. Every cycle
-  line names it, with the code `swap_refused`. All other views still converge, and the loop keeps
+  line has the code `swap_refused` and names up to 20 such keys, then counts the rest. All other views still converge, and the loop keeps
   its normal interval for such a cycle.
 - A 401, `ExpiredToken` or `InvalidToken` is an expired access token. This is decided before the
   error name is checked for display. A 429 is never an expired token, whatever its name.
@@ -293,8 +303,9 @@ each part.
 - A version once seen as deleted stays unpublished for good, also when its URI is used again.
 - A subject whose only claims are deleted has no view record. It leaves the index.
 - A claim about an account, when the account has not opted in. A claim whose `subject` is a DID
-  other than its author is published only while that DID has at least one live, valid claim
-  record of its own, dated at or before `now`. A negation of that record does not revoke the
+  other than its author is published only while that DID has at least one live or stale, valid
+  claim record of its own, dated at or before `now`. A stale opt-in holds, because a repository
+  that cannot be read has not withdrawn it. A negation of that record does not revoke the
   opt-in: no other account can opt someone in or out.
 - Such a claim is withheld from the answers and the claims list. Its negations do not count. The
   index counts withheld claims in `withheld`, as a number only.
@@ -376,7 +387,8 @@ Arguments:
 - `--env <file>` names the credential file. It holds `ATP_IDENTIFIER`, `ATP_APP_PASSWORD` and
   `ATP_PDS_URL`, one `KEY=value` per line. Lines that start with `#` are ignored.
 - `--no-publish --pds <url>` reads and computes only. It needs no credentials and logs in to nothing.
-- `--state <file>` keeps the poll state between runs. A state file the loader refuses, also one
+- `--state <file>` keeps the poll state between runs. It is required when publishing, so a
+  publishing reader never starts cold while a saved snapshot could exist. A state file the loader refuses, also one
   that parses but cannot be written back, stops the process with exit 2. Delete the file to start
   again.
 - `--interval <seconds>` sets the wait between cycles: 1 to 86,400. The default is 60.
@@ -431,6 +443,8 @@ Limits:
 - After a restart, a version that was deleted before the save can be published again if the same
   URI and CID come back.
 - `Retry-After` is the only rate-limit header read. Other headers are ignored.
+- The saved state is one JSON document of at most about 500 MB. A larger network needs a real
+  store.
 
 ## Seed claims
 
@@ -496,7 +510,7 @@ What the rehearsal does not prove:
 - `npm run poll -- <pds-url> [--state <file>] [alias-trusted-did ...]`: poll a PDS and print
   the view records. `--state` keeps the poll state in a JSON file between runs.
   The command exits 1 when the poll reported an error.
-- `npm run serve -- (--env <file> | --no-publish --pds <url>) [--state <file>] [--interval <s>] [--max-rps <n>]`:
+- `npm run serve -- (--env <file> --state <file> | --no-publish --pds <url> [--state <file>]) [--interval <s>] [--max-rps <n>]`:
   run the serve loop.
 - `npm run seed -- --file <seeds.json> (--env <file> | --dry-run)`: write seed claims.
 

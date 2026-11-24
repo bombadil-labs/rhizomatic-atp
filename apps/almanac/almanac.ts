@@ -244,7 +244,8 @@ function publishable(
   const optedIn = new Set<string>();
   for (const d of reader.set) {
     const record = reader.recordOf(d.id);
-    if (reader.isLive(d.id) && record !== undefined && record.at <= now) {
+    const status = record === undefined ? undefined : reader.statusOf(record);
+    if ((status === "live" || status === "stale") && record !== undefined && record.at <= now) {
       optedIn.add(d.claims.author);
     }
   }

@@ -20,6 +20,8 @@ import {
   CLAIM_NSID,
   VIEW_NSID,
   MAX_FAILURES,
+  MAX_PAGE_BYTES,
+  MAX_VALUE_DEPTH,
   MAX_RECORD_BYTES,
   PUBLISH_BOUNDS,
   Publisher,
@@ -82,6 +84,8 @@ class FakePds {
   readonly repos = new Map<string, Map<string, Held>>();
   readonly revs = new Map<string, number>();
   did = ME;
+  escape = false;
+  pageCap = Infinity;
   readonly sent: {
     method: string;
     repo?: string;
@@ -156,11 +160,20 @@ class FakePds {
     if (method === "com.atproto.repo.listRecords") {
       const all = this.records(repo as string, collection as string);
       const start = Number(u.searchParams.get("cursor") ?? 0);
-      const end = start + Number(u.searchParams.get("limit") ?? 50);
-      return reply(200, {
+      const end = start + Math.min(this.pageCap, Number(u.searchParams.get("limit") ?? 50));
+      const text = JSON.stringify({
         records: all.slice(start, end),
         ...(end < all.length ? { cursor: String(end) } : {}),
       });
+      return new Response(
+        this.escape
+          ? text.replace(
+              /[\u0080-\uffff]/g,
+              (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+            )
+          : text,
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
     }
     const write = ["putRecord", "createRecord", "deleteRecord"].find((m) => method.endsWith(m));
     if (write === undefined) return reply(400, { error: "Unknown" });
@@ -714,7 +727,7 @@ describe("the seed writer", () => {
     pds.fault = (m) => (m.endsWith("putRecord") ? reply(400, { error: "InvalidSwap" }) : undefined);
     const r = await writeSeeds(pds.fetch, s, seeds({ ...river, value: "changed" }, tool), 0);
     expect(r.failed).toEqual({
-      code: "write_rejected",
+      code: "swap_refused",
       status: 400,
       name: "InvalidSwap",
       op: "put",
@@ -1186,7 +1199,7 @@ describe("round 1: the seed writer", () => {
     };
     const r = await writeSeeds(pds.fetch, s, [{ ...river, value: "43 km" }], NOW);
     expect(r.failed).toMatchObject({
-      code: "write_rejected",
+      code: "swap_refused",
       name: "InvalidSwap",
       rkey: rk(river),
     });
@@ -2072,7 +2085,13 @@ describe("round 4: the CLIs against a loopback server", () => {
         `ATP_IDENTIFIER=${ME}\nATP_APP_PASSWORD=${PASSWORD}\nATP_PDS_URL=${url}\n`,
         { mode: 0o600 },
       );
-      const r = await runAsync("apps/almanac/serve.ts", "--env", env);
+      const r = await runAsync(
+        "apps/almanac/serve.ts",
+        "--env",
+        env,
+        "--state",
+        join(tempDir(), "state.json"),
+      );
       expect(r.status).toBe(1);
       expect(r.stdout).toContain("stopped login_rejected");
     } finally {
@@ -2426,5 +2445,220 @@ describe("round 5: Neon", () => {
     await runCycle({ fetch, session: await login(pds), now: NOW, signal: stop.signal });
     expect(cut).toBe(true);
     expect(pds.count("putRecord")).toBe(0);
+  });
+});
+
+describe("round 6", () => {
+  const views = (n: number, body: string, prefix = "v") =>
+    new Map(Array.from({ length: n }, (_, i) => [`${prefix}${i}`, body]));
+
+  it("39 near-limit views whose listing bytes are inflated by escaping list successfully by halving the page", async () => {
+    const pds = new FakePds();
+    pds.escape = true;
+    const session = await login(pds);
+    const big = encodeRecord({
+      $type: VIEW_NSID,
+      pad: Array.from({ length: 24 }, () => "é".repeat(2000)),
+    });
+    expect(Buffer.byteLength(big)).toBeLessThanOrEqual(MAX_RECORD_BYTES);
+    const next = views(39, big);
+    const p = new Publisher(session, VIEW_NSID);
+    expect((await p.reconcile(pds.fetch, next)).put.length).toBe(39);
+    const again = await p.reconcile(pds.fetch, next);
+    expect([again.refused, again.writes]).toEqual([undefined, { put: [], delete: [] }]);
+  });
+
+  it("a PDS that returns short pages still lists the whole collection", async () => {
+    const pds = new FakePds();
+    pds.pageCap = 3;
+    const session = await login(pds);
+    const bounds = { recordBytes: 1_000, pageBytes: MAX_PAGE_BYTES, records: 100 };
+    const next = views(100, encodeRecord({ $type: VIEW_NSID, n: 1 }));
+    const p = new Publisher(session, VIEW_NSID, bounds);
+    expect((await p.reconcile(pds.fetch, next)).put.length).toBe(100);
+    const again = await p.reconcile(pds.fetch, next);
+    expect([again.refused, again.writes]).toEqual([undefined, { put: [], delete: [] }]);
+  });
+
+  it("a collection that holds old and new records after an interrupted batch lists and is cleaned up", async () => {
+    const pds = new FakePds();
+    const session = await login(pds);
+    const body = encodeRecord({ $type: VIEW_NSID, n: 1 });
+    for (let i = 0; i < 230; i++) pds.put(ME, VIEW_NSID, `old${i}`, JSON.parse(body));
+    const bounds = { recordBytes: 1_000, pageBytes: MAX_PAGE_BYTES, records: 120 };
+    const r = await new Publisher(session, VIEW_NSID, bounds).reconcile(
+      pds.fetch,
+      views(120, body),
+    );
+    expect([r.refused, r.put.length, r.deleted.length]).toEqual([undefined, 120, 230]);
+  });
+
+  it("refuses, before any request, a desired record larger than the record bound", async () => {
+    const pds = new FakePds();
+    const session = await login(pds);
+    pds.sent.length = 0;
+    const r = await new Publisher(session, VIEW_NSID, {
+      recordBytes: 50,
+      pageBytes: MAX_PAGE_BYTES,
+      records: 5,
+    }).reconcile(pds.fetch, views(1, encodeRecord({ $type: VIEW_NSID, pad: "x".repeat(60) })));
+    expect(r.refused?.code).toBe("refused");
+    expect(pds.sent).toEqual([]);
+  });
+
+  it("an opt-in in a repository that cannot be read still holds: the account's view stays with the other author's claim", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:z", "opt in");
+    pds.claim(B, "r1", A, "about A");
+    const session = await login(pds);
+    const first = await runCycle({ fetch: pds.fetch, session, now: NOW });
+    const rkey = `s.${A}`;
+    const before = pds.repos.get(ME)?.get(`${VIEW_NSID}/${rkey}`)?.value as {
+      keys: { latest?: { value: string } }[];
+    };
+    expect(before.keys[0]?.latest?.value).toBe("about A");
+    pds.claim(A, "r2", "topic:q", "more");
+    pds.fault = (m, u) =>
+      m.endsWith("listRecords") && u.searchParams.get("repo") === A ? reply(500, {}) : undefined;
+    const next = await runCycle({ fetch: pds.fetch, session, now: NOW, state: first.state });
+    expect(next.stale).toEqual([A]);
+    expect(next.publish?.writes.delete).toEqual([]);
+    const after = pds.repos.get(ME)?.get(`${VIEW_NSID}/${rkey}`)?.value as {
+      keys: { latest?: { value: string } }[];
+    };
+    expect(after.keys[0]?.latest?.value).toBe("about A");
+  });
+
+  it("serve refuses to publish without --state", () => {
+    const env = join(tempDir(), "almanac.env");
+    writeFileSync(
+      env,
+      `ATP_IDENTIFIER=${ME}\nATP_APP_PASSWORD=${PASSWORD}\nATP_PDS_URL=http://127.0.0.1:1\n`,
+      { mode: 0o600 },
+    );
+    const r = runTs("apps/almanac/serve.ts", "--env", env);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("--state");
+  });
+
+  it("a negation relisted with a CID longer than the CID bound fails the read; the negation holds", async () => {
+    const pds = new FakePds();
+    const wrong = pds.claim(A, "r1", "topic:x", "wrong");
+    pds.claim(B, "r1", "topic:x", "right", {
+      negates: { uri: `at://${A}/${CLAIM_NSID}/r1`, cid: wrong.cid },
+      createdAt: "2026-01-02T00:00:00Z",
+    });
+    const session = await login(pds);
+    const first = await runCycle({ fetch: pds.fetch, session, now: NOW });
+    pds.claim(B, "r2", "topic:y", "unrelated");
+    pds.fault = (m, u) =>
+      m.endsWith("listRecords") && u.searchParams.get("repo") === B
+        ? reply(200, {
+            records: pds
+              .records(B, CLAIM_NSID)
+              .map((r) => (r.uri.endsWith("/r1") ? { ...r, cid: `b${"a".repeat(128)}` } : r)),
+          })
+        : undefined;
+    const next = await runCycle({ fetch: pds.fetch, session, now: NOW, state: first.state });
+    expect(next.stale).toEqual([B]);
+    const view = pds.repos.get(ME)?.get(`${VIEW_NSID}/s.topic:x`)?.value as {
+      keys: { latest?: { value: string } }[];
+    };
+    expect(view.keys[0]?.latest?.value).not.toBe("wrong");
+  });
+
+  it.each([
+    [503, "a 503"],
+    [429, "a 429"],
+  ])("%s carrying error InvalidSwap stops the batch", async (status) => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    const fetch: HttpLike = async (url, init) => {
+      const body =
+        init?.body === undefined ? {} : (JSON.parse(String(init.body)) as { rkey?: string });
+      if (url.endsWith("putRecord") && body.rkey === "index")
+        return reply(status, { error: "InvalidSwap" });
+      return pds.fetch(url, init);
+    };
+    const r = await runCycle({ fetch, session: await login(pds), now: NOW });
+    expect(r.publish?.pending).toEqual(["s.topic:x"]);
+  });
+
+  it("a real 400 InvalidSwap is a refused swap even when its name is redacted for display", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    const fetch: HttpLike = async (url, init) => {
+      const body =
+        init?.body === undefined ? {} : (JSON.parse(String(init.body)) as { rkey?: string });
+      if (url.endsWith("putRecord") && body.rkey === "index")
+        return reply(400, { error: "InvalidSwap" });
+      return pds.fetch(url, init);
+    };
+    const logged = await createSession({ fetch, pdsUrl: PDS, identifier: ME, password: "Swap" });
+    if (!logged.ok) throw new Error(logged.message);
+    const r = await runCycle({ fetch, session: logged.session, now: NOW });
+    expect(r.publish?.failed[0]?.name).toBeUndefined();
+    expect(r.publish?.put).toEqual(["s.topic:x"]);
+  });
+});
+
+describe("round 6: Neon", () => {
+  const nest = (n: number) => "[".repeat(n) + "]".repeat(n);
+  const listing = (value: string) =>
+    new Response(
+      `{"records":[{"uri":"at://${A}/${CLAIM_NSID}/r1","cid":"bafyreideep","value":${value}}]}`,
+      {
+        status: 200,
+      },
+    );
+
+  it.each([
+    [MAX_VALUE_DEPTH, []],
+    [MAX_VALUE_DEPTH + 1, [A]],
+  ])(
+    "a listed value nested %i levels deep gives stale %j, and the state always saves",
+    async (depth, stale) => {
+      const pds = new FakePds();
+      pds.claim(A, "r1", "topic:x", "v");
+      pds.fault = (m) => (m.endsWith("listRecords") ? listing(nest(depth)) : undefined);
+      const r = await pollRepos({ fetch: pds.fetch, pdsUrl: PDS, collection: CLAIM_NSID });
+      expect(r.stale).toEqual(stale);
+      const path = join(tempDir(), "state.json");
+      saveState(path, r.state);
+      expect(loadState(path)?.pdsUrl).toBe(PDS);
+    },
+  );
+
+  it("a batch sends its deletes before its puts", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    const session = await login(pds);
+    const first = await runCycle({ fetch: pds.fetch, session, now: NOW });
+    pds.repos.get(A)?.delete(`${CLAIM_NSID}/r1`);
+    pds.claim(A, "r2", "topic:y", "w");
+    pds.sent.length = 0;
+    await runCycle({ fetch: pds.fetch, session, now: NOW, state: first.state });
+    const writes = pds.sent
+      .filter((x) => /(put|delete)Record$/.test(x.method))
+      .map((x) => x.method.slice(17));
+    expect(writes).toEqual(["deleteRecord", "putRecord", "putRecord"]);
+  });
+});
+
+describe("round 6: no progress", () => {
+  it("an empty page that carries a cursor fails the publisher's listing at once", async () => {
+    const pds = new FakePds();
+    const session = await login(pds);
+    let n = 0;
+    const fetch: HttpLike = (url, init) =>
+      url.includes("listRecords")
+        ? Promise.resolve(reply(200, { records: [], cursor: `c${++n}` }))
+        : pds.fetch(url, init);
+    const r = await new Publisher(session, VIEW_NSID, {
+      recordBytes: 1_000,
+      pageBytes: MAX_PAGE_BYTES,
+      records: 5,
+    }).reconcile(fetch, new Map());
+    expect([r.refused?.code, n]).toEqual(["list_failed", 1]);
   });
 });

@@ -29,6 +29,7 @@ export type FailureCode =
   | "login_timeout"
   | "write_timeout"
   | "write_stopped"
+  | "swap_refused"
   | "refresh_timeout"
   | "refused"
   | "list_failed";
@@ -127,7 +128,7 @@ type Refused = {
   status?: number;
   name?: string;
   expired: boolean;
-  kind: "rejected" | "redirect" | "network" | "bad" | "timeout" | "stopped";
+  kind: "rejected" | "redirect" | "network" | "bad" | "timeout" | "stopped" | "swap";
 };
 type Posted = { ok: true; value: Record<string, unknown> } | Refused;
 
@@ -171,7 +172,8 @@ async function post(
       a.status !== 429 &&
       (a.status === 401 || (typeof name === "string" && EXPIRED_NAMES.has(name)));
     const safe = typeof name === "string" && ERROR_NAME.test(name) && !echoes(name);
-    return { ok: false, kind: "rejected", status: a.status, expired, ...(safe ? { name } : {}) };
+    const kind = a.status === 400 && name === "InvalidSwap" ? "swap" : "rejected";
+    return { ok: false, kind, status: a.status, expired, ...(safe ? { name } : {}) };
   }
   if (obj === undefined) {
     return {
@@ -186,8 +188,8 @@ async function post(
 
 function failureOf(prefix: "login" | "write" | "refresh", p: Refused): Failure {
   const code =
-    p.kind === "redirect"
-      ? "redirect_refused"
+    p.kind === "redirect" || p.kind === "swap"
+      ? (`${p.kind}_refused` as const)
       : (`${prefix}_${p.kind === "bad" ? "bad_response" : p.kind}` as FailureCode);
   return {
     code,
@@ -359,25 +361,25 @@ const NOTHING = { writes: { put: [], delete: [] }, put: [], deleted: [], failed:
 
 export interface PublishBounds {
   readonly recordBytes: number;
-  readonly envelopeBytes: number;
   readonly pageBytes: number;
   readonly records: number;
 }
 
 export const PUBLISH_BOUNDS: PublishBounds = {
   recordBytes: MAX_RECORD_BYTES,
-  envelopeBytes: 2_048,
   pageBytes: MAX_PAGE_BYTES,
   records: 10_000,
 };
 
-const STRAY_RECORDS = 100;
-
 export function listingFor(b: PublishBounds) {
-  const pageLimit = Math.max(1, Math.floor(b.pageBytes / (b.recordBytes + b.envelopeBytes)));
-  const maxRecordsPerRepo = b.records + STRAY_RECORDS;
-  const maxPages = Math.ceil(maxRecordsPerRepo / pageLimit) + 1;
-  return { pageLimit, maxPageBytes: b.pageBytes, maxRecordsPerRepo, maxPages };
+  const maxRecordsPerRepo = 2 * b.records + 100;
+  return {
+    pageLimit: 50,
+    shrink: true,
+    maxPageBytes: b.pageBytes,
+    maxRecordsPerRepo,
+    maxPages: maxRecordsPerRepo + 1,
+  };
 }
 
 export class Publisher {
@@ -446,6 +448,9 @@ export class Publisher {
           refused: { code: "refused", reason: "a record is not of this collection" },
         };
       }
+      if (Buffer.byteLength(json) > this.bounds.recordBytes) {
+        return { ...NOTHING, refused: { code: "refused", reason: "a record is over the bound" } };
+      }
     }
     const held = await this.#held(fetch, signal);
     if (held === undefined) return { ...NOTHING, refused: { code: "list_failed" } };
@@ -457,8 +462,8 @@ export class Publisher {
     const repo = this.session.did;
     const collection = this.collection;
     const ops = [
-      ...writes.put.map((w) => ({ op: "put" as const, rkey: w.rkey, json: w.json })),
       ...writes.delete.map((rkey) => ({ op: "delete" as const, rkey, json: "" })),
+      ...writes.put.map((w) => ({ op: "put" as const, rkey: w.rkey, json: w.json })),
     ];
     const put: string[] = [];
     const deleted: string[] = [];
@@ -503,7 +508,7 @@ export class Publisher {
           ? { code: "write_bad_response" }
           : undefined;
       if (failure !== undefined) failed.push({ ...failure, op, rkey });
-      if (failure?.name === "InvalidSwap") continue;
+      if (failure?.code === "swap_refused") continue;
       if (failure !== undefined) {
         return { writes, put, deleted, failed, pending: ops.slice(i + 1).map((o) => o.rkey) };
       }

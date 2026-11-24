@@ -1,4 +1,4 @@
-import { isCidString, isDid, isRkey, type FetchedRecord } from "./lexicon.js";
+import { checkCid, isDid, isRkey, type FetchedRecord } from "./lexicon.js";
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -39,17 +39,24 @@ export const DEADLINE_MS = 30_000;
 const MAX_URI_CHARS = 8192;
 
 export function isSnapshotRecord(did: string, collection: string, r: unknown): r is FetchedRecord {
-  if (!isMap(r) || typeof r.uri !== "string" || !isCidString(r.cid) || r.value === undefined)
+  if (!isMap(r) || typeof r.uri !== "string" || !checkCid(r.cid).ok || r.value === undefined)
     return false;
   const prefix = `at://${did}/${collection}/`;
   if (r.uri.length > MAX_URI_CHARS || !r.uri.startsWith(prefix)) return false;
-  if (!isRkey(r.uri.slice(prefix.length))) return false;
-  try {
-    JSON.stringify(r.value);
-    return true;
-  } catch {
-    return false;
+  return isRkey(r.uri.slice(prefix.length)) && depthWithin(r.value, MAX_VALUE_DEPTH);
+}
+
+export const MAX_VALUE_DEPTH = 1_000;
+
+function depthWithin(value: unknown, max: number): boolean {
+  const stack: [unknown, number][] = [[value, 1]];
+  for (let top = stack.pop(); top !== undefined; top = stack.pop()) {
+    const [v, depth] = top;
+    if (typeof v !== "object" || v === null) continue;
+    if (depth > max) return false;
+    for (const child of Object.values(v)) stack.push([child, depth + 1]);
   }
+  return true;
 }
 
 const isRepoSnapshot = (did: string, collection: string, v: unknown) =>
@@ -116,6 +123,7 @@ export interface PollOptions {
   readonly maxPages?: number;
   readonly maxPageBytes?: number;
   readonly maxRecordsPerRepo?: number;
+  readonly shrink?: boolean;
   readonly signal?: AbortSignal;
   readonly deadlineMs?: number;
 }
@@ -239,11 +247,16 @@ async function listAll(
   const seen = new Set<string>();
   const out: unknown[] = [];
   let cursor: string | undefined;
-  for (let n = 0; n < maxPages; n++) {
+  for (let n = 0; n < maxPages;) {
     if (options.signal?.aborted === true) return { items: out, error: "stopped" };
     const query = new URLSearchParams({ ...params, limit: String(limit) });
     if (cursor !== undefined) query.set("cursor", cursor);
     const page = await getPage(options, `${base}/xrpc/${method}?${query}`, maxBytes);
+    if (!page.ok && options.shrink === true && page.message === "page_too_large" && limit > 1) {
+      limit = Math.floor(limit / 2);
+      continue;
+    }
+    n++;
     if (!page.ok) {
       return {
         items: out,
@@ -258,6 +271,7 @@ async function listAll(
     if (out.length > maxItems) return { items: out, error: "too_many_items" };
     const next = page.body.cursor;
     if (next === undefined) return { items: out };
+    if (options.shrink === true && list.length === 0) return { items: out, error: "no_progress" };
     if (typeof next !== "string" || next === "") return { items: out, error: "bad_cursor" };
     if (seen.has(next)) return { items: out, error: "repeated_cursor" };
     seen.add(next);

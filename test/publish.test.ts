@@ -321,15 +321,15 @@ describe("the publisher", () => {
     expect(() => new Publisher(s, "../x")).toThrow(/NSID/);
   });
 
-  it("sends each put and delete with the bearer token to the session's repo and its own collection", async () => {
+  it("sends each delete, then each put, with the bearer token to the session's repo and its own collection", async () => {
     const s = await session();
     const { fetch, sent } = fake(listing(VIEW_NSID, [viewItem("old", 0)]), putOk, deleteOk);
     const r = await new Publisher(s, VIEW_NSID).reconcile(fetch, new Map([["a", view(1)]]));
     expect([r.put, r.deleted, r.failed]).toEqual([["a"], ["old"], []]);
     const writes = sent.filter((x) => x.method === "POST");
     expect(writes.map((x) => x.url.pathname)).toEqual([
-      "/xrpc/com.atproto.repo.putRecord",
       "/xrpc/com.atproto.repo.deleteRecord",
+      "/xrpc/com.atproto.repo.putRecord",
     ]);
     for (const x of writes) {
       expect(x.headers.authorization).toBe(`Bearer ${ACCESS}`);

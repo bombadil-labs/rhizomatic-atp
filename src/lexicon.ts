@@ -46,9 +46,6 @@ const NSID = /^[a-zA-Z]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a
 const RKEY = /^[A-Za-z0-9._:~-]{1,512}$/;
 const CID = /^b[a-z2-7]+$/;
 const SOURCE = /^(https?:\/\/|at:\/\/)\S+$/;
-export const isCidString = (s: unknown): s is string =>
-  typeof s === "string" && s.length <= 1024 && CID.test(s);
-
 export const isDid = (s: unknown): s is string =>
   typeof s === "string" && s.length <= 2048 && DID.test(s);
 

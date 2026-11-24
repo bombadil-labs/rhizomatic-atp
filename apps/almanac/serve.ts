@@ -4,7 +4,7 @@ import { credentialLogin, readCredentials } from "./env.js";
 import { exitCode, loadState, rateLimit, saveState, serveLoop, sleepFor } from "./loop.js";
 
 const USAGE =
-  "usage: npm run serve -- (--env <file> | --no-publish --pds <url>) [--state <file>] " +
+  "usage: npm run serve -- (--env <file> --state <file> | --no-publish --pds <url> [--state <file>]) " +
   "[--interval <1-86400 seconds>] [--max-rps <0.1-50>]\n";
 
 function fail(message: string): never {
@@ -35,6 +35,7 @@ if ("--no-publish" in flags) {
 } else {
   if (envPath === undefined) fail("--env is required unless --no-publish is given");
   if ("--pds" in flags) fail("--pds is read from the --env file when publishing");
+  if (statePath === undefined) fail("--state is required when publishing");
   const checked = readCredentials(envPath);
   if (!checked.ok) fail(checked.code);
 }
