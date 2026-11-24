@@ -196,12 +196,13 @@ describe("the time of a claim", () => {
     expect(tidMs("2222222222222")).toBe(0);
     expect(tidMs("3n2y3ep66m22b")).toBe(Date.UTC(2026, 10, 23, 12, 0, 0, 123));
     expect(tidOf(NOW_US, 7)).toBe("3n2y3ep66m22b");
-    for (const us of [0, 999, 1000, NOW_US, 2 ** 53]) {
+    for (const us of [0, 999, 1000, NOW_US, 2 ** 53 - 1]) {
       for (const clock of [0, 1, 1023]) {
         expect(tidMs(tidOf(us, clock))).toBe(Math.floor(us / 1000));
       }
     }
-    expect(tidMs("jzzzzzzzzzzzz")).toBe(Number((2n ** 54n - 1n) / 1000n));
+    expect(tidMs("bzzzzzzzzzzzz")).toBe(9007199254740);
+    expect(Number((2n ** 53n - 1n) / 1000n)).toBe(9007199254740);
   });
 
   it("refuses a record key that is not a TID", () => {
@@ -210,6 +211,8 @@ describe("the time of a claim", () => {
       "222222222222",
       "22222222222222",
       "k222222222222",
+      "c222222222222",
+      "jzzzzzzzzzzzz",
       "z222222222222",
       "1222222222222",
       "2222222222220",
@@ -242,6 +245,13 @@ describe("the time of a claim", () => {
     expect(validateClaim(keyless, "r1")).toEqual({ ok: false, reason: NO_TIME });
     expect(mapRecord(tidRec("r1"))).toEqual({ ok: false, reason: NO_TIME });
     expect(mapRecord(tidRec("k222222222222"))).toEqual({ ok: false, reason: NO_TIME });
+  });
+
+  it("a key whose top bit is set is a legal record key but gives no time", () => {
+    expect(mapRecord(tidRec("c222222222222"))).toEqual({ ok: false, reason: NO_TIME });
+    const m = mapRecord(tidRec("c222222222222", "bafyt", base));
+    if (!m.ok) throw new Error(m.reason);
+    expect([m.value.at, m.value.timeFrom]).toEqual([10, "record"]);
   });
 
   it("a claim with both a createdAt and a TID key takes the createdAt", () => {

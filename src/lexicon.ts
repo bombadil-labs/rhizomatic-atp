@@ -120,7 +120,7 @@ export function datetimeMs(s: string): number | undefined {
 export const msToDatetime = (ms: number): string => new Date(ms).toISOString();
 
 const S32 = "234567abcdefghijklmnopqrstuvwxyz";
-const TID = /^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/;
+const TID = /^[234567ab][234567abcdefghijklmnopqrstuvwxyz]{12}$/;
 
 export function tidMs(rkey: string): number | undefined {
   if (!TID.test(rkey)) return undefined;

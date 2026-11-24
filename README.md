@@ -49,7 +49,9 @@ the key can give the time. `mapRecord` calls it with the key from the AT URI. Th
 - A record with no `createdAt` takes the time of its record key, when the key is a TID.
   `timeFrom` is `key`.
 - A TID has 13 characters of `234567abcdefghijklmnopqrstuvwxyz`. The first is one of
-  `234567abcdefghij`. This is the rule of `@atproto/syntax`.
+  `234567ab`, because the top bit of a TID is reserved and must be 0.
+- `@atproto/syntax` also accepts a first character from `c` to `j`. Such a key is a legal record
+  key, but it gives no time.
 - The first 11 characters give microseconds since the Unix epoch. The last 2 give a clock id.
   The time is cut to whole milliseconds.
 - A record with no `createdAt` and a key that is not a TID is rejected. The reason is
@@ -59,6 +61,8 @@ the key can give the time. `mapRecord` calls it with the key from the AT URI. Th
 - The writer can choose the key. A key chosen by the writer is trusted for the time exactly as
   much as a `createdAt` chosen by the writer. Neither is verified.
 - A time after `now` is treated the same way from either source.
+- An edit at the same key with no `createdAt` keeps the key's original time. So it does not become
+  the latest. To give an edit a new time, write a new record with no key, or set `createdAt`.
 
 ### How a record maps to a delta
 
