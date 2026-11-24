@@ -22,10 +22,10 @@ import {
   isHandle,
   isMap,
   isNsid,
+  isSnapshotRecord,
   listCollection,
-  parseAtUri,
+  mapRecord,
   request,
-  validateClaim,
 } from "../../src/index.js";
 import { INDEX_RKEY } from "./almanac.js";
 import { insideGitTree } from "./env.js";
@@ -61,6 +61,7 @@ export interface StageOptions {
   readonly intervalMs: number;
   readonly maxRps?: number;
   readonly clean?: boolean;
+  readonly signal?: AbortSignal;
   readonly log: (line: string) => void;
 }
 
@@ -109,9 +110,14 @@ export async function startStage(o: StageOptions): Promise<Stage> {
   }
   mkdirSync(join(dir, "accounts"), { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
+  const halt = () => {
+    if (o.signal?.aborted === true) throw new Error("stage_stopped");
+  };
   let net: LocalNet | undefined;
   try {
+    halt();
     const n = (net = await LocalNet.start(ports));
+    halt();
     const home = o.botPds === "two" ? n.two : n.one;
     const account = async (a: Agent, pds: string): Promise<StageAccount> => {
       const made = await call(a.session, fetch, "com.atproto.server.createAppPassword", {
@@ -160,6 +166,7 @@ export async function startStage(o: StageOptions): Promise<Stage> {
       if (r.occupied.length > 0) throw new Error("stage_seeds_failed seed_rkey_occupied");
       o.log(`seeds created=${r.created.length}`);
     }
+    halt();
     o.log(`stage ready dir=${dir} pds_one=${n.one.url} pds_two=${n.two.url} bot=${bot.did}`);
     const controller = new AbortController();
     const done = serveFiles({
@@ -175,14 +182,17 @@ export async function startStage(o: StageOptions): Promise<Stage> {
     const stop = () =>
       (stopping ??= (async () => {
         controller.abort();
-        const code = await done;
-        await n.stop();
+        let code = await done.catch(() => "loop_threw");
+        await n.stop().catch(() => {
+          code ??= "stop_failed";
+        });
         if (o.clean === true) rmSync(dir, { recursive: true, force: true });
         return code;
       })());
+    o.signal?.addEventListener("abort", () => void stop(), { once: true });
     return { info, done, stop };
   } catch (e) {
-    await net?.stop();
+    await net?.stop().catch(() => undefined);
     rmSync(dir, { recursive: true, force: true });
     throw e;
   }
@@ -190,12 +200,16 @@ export async function startStage(o: StageOptions): Promise<Stage> {
 
 const TEXT = 200;
 const MAX_LIST = 1000;
+const MAX_VIEWS = 10_001;
 const MAX_COLLECTIONS = 64;
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const ENVELOPE = "poll_envelope: the poll refuses this entry, so the read of this repository fails";
 
 const text = (v: unknown): string | undefined =>
   typeof v === "string" ? v.slice(0, TEXT) : undefined;
 const list = (v: unknown): unknown[] => (Array.isArray(v) ? v.slice(0, MAX_LIST) : []);
+const all = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 function loopback(v: unknown): string {
   const origin = typeof v === "string" ? checkOrigin(v) : undefined;
@@ -249,32 +263,92 @@ async function getJson(
   }
 }
 
-async function records(pds: string, did: string, collection: string) {
+export interface Listing {
+  readonly records: readonly unknown[];
+  readonly error?: string;
+}
+
+async function readCollection(pds: string, did: string, collection: string, max = MAX_LIST) {
   const listed = await listCollection(
     {
       fetch,
       pdsUrl: pds,
       collection,
-      maxRecordsPerRepo: MAX_LIST,
-      maxPages: 20,
+      maxRecordsPerRepo: max,
+      shrink: true,
+      maxPages: Math.ceil(max / 100) + 2,
       deadlineMs: 10_000,
     },
     did,
   );
-  const out = listed.items.slice(0, MAX_LIST).map((item) => {
-    const r = isMap(item) ? item : {};
-    const uri = typeof r.uri === "string" ? parseAtUri(r.uri) : undefined;
-    return { rkey: uri?.ok === true ? uri.value.rkey : "unreadable", value: r.value };
-  });
-  out.sort((a, b) => (a.rkey < b.rkey ? -1 : a.rkey > b.rkey ? 1 : 0));
-  return { records: out, ...(listed.error === undefined ? {} : { error: listed.error }) };
+  const records = listed.items.slice(0, max);
+  return listed.error === undefined ? { records } : { records, error: listed.error };
+}
+
+function rkeyOf(item: unknown, did: string, collection: string): string {
+  const uri = isMap(item) ? item.uri : undefined;
+  if (typeof uri !== "string") return "";
+  const prefix = `at://${did}/${collection}/`;
+  return (uri.startsWith(prefix) ? uri.slice(prefix.length) : uri).slice(0, 1024);
+}
+
+export interface ViewsSeen {
+  readonly lines: ReadonlySet<string>;
+  readonly lineUris: ReadonlySet<string>;
+  readonly answers: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly complete: boolean;
+}
+
+export function seenInViews(items: readonly unknown[], error?: string): ViewsSeen {
+  const lines = new Set<string>();
+  const lineUris = new Set<string>();
+  const answers = new Map<string, Set<string>>();
+  let complete = error === undefined;
+  for (const item of items) {
+    const v = isMap(item) ? item.value : undefined;
+    if (!isMap(v) || v.tooLarge === true) {
+      complete = false;
+      continue;
+    }
+    for (const k of all(v.keys)) {
+      const key = isMap(k) ? k : {};
+      for (const c of all(key.claims)) {
+        if (isMap(c) && typeof c.uri === "string" && typeof c.cid === "string") {
+          lines.add(`${c.uri} ${c.cid}`);
+          lineUris.add(c.uri);
+        }
+      }
+      for (const a of [key.latest, key.selfFirst, ...all(key.keepAll)]) {
+        if (isMap(a) && typeof a.uri === "string" && typeof a.value === "string") {
+          const values = answers.get(a.uri) ?? new Set<string>();
+          answers.set(a.uri, values.add(a.value));
+        }
+      }
+    }
+  }
+  return { lines, lineUris, answers, complete };
+}
+
+export type InView = "yes" | "old_version" | "no" | "unknown";
+
+function inViewOf(seen: ViewsSeen, uri: string, cid: string, value: string): InView {
+  if (seen.lines.has(`${uri} ${cid}`)) return "yes";
+  if (seen.lineUris.has(uri)) return "old_version";
+  const answered = seen.answers.get(uri);
+  if (answered !== undefined) return answered.has(value) ? "yes" : "old_version";
+  return seen.complete ? "no" : "unknown";
 }
 
 export interface ClaimEntry {
   readonly rkey: string;
   readonly valid: boolean;
   readonly error?: string;
-  readonly inView?: boolean;
+  readonly inView?: InView;
+}
+
+export interface RecordRef {
+  readonly collection: string;
+  readonly rkey: string;
 }
 
 export interface MemberReport {
@@ -283,13 +357,76 @@ export interface MemberReport {
   readonly pds: string;
   readonly collections: readonly string[];
   readonly claims: readonly ClaimEntry[];
-  readonly wrongCollection: readonly { readonly collection: string; readonly rkey: string }[];
-  readonly errors: readonly string[];
+  readonly wrongCollection: readonly RecordRef[];
+  readonly otherNamespace: readonly RecordRef[];
   readonly summary: {
+    readonly scan: string;
     readonly valid: number;
     readonly invalid: number;
     readonly wrongCollection: number;
-    readonly inView: boolean;
+    readonly otherNamespace: number;
+    readonly inView: InView;
+  };
+}
+
+function classifyClaim(did: string, item: unknown, rkey: string, seen: ViewsSeen): ClaimEntry {
+  if (!isSnapshotRecord(did, CLAIM_NSID, item)) return { rkey, valid: false, error: ENVELOPE };
+  const mapped = mapRecord(item);
+  if (!mapped.ok) return { rkey, valid: false, error: mapped.reason.slice(0, TEXT) };
+  const { uri, cid, record } = mapped.value;
+  return { rkey, valid: true, inView: inViewOf(seen, uri, cid, record.value) };
+}
+
+export function classifyMember(
+  m: StageAccount,
+  read: ReadonlyMap<string, Listing>,
+  incomplete: readonly string[],
+  seen: ViewsSeen,
+  collections: readonly string[] = [...read.keys()].sort(cmp),
+): MemberReport {
+  const reasons = [...incomplete];
+  const claims: ClaimEntry[] = [];
+  const wrongCollection: RecordRef[] = [];
+  const otherNamespace: RecordRef[] = [];
+  for (const [collection, listing] of [...read].sort(([a], [b]) => cmp(a, b))) {
+    if (listing.error !== undefined) reasons.push(`listRecords ${collection} ${listing.error}`);
+    const entries = listing.records
+      .map((item) => ({ item, rkey: rkeyOf(item, m.did, collection) }))
+      .sort((a, b) => cmp(a.rkey, b.rkey));
+    for (const { item, rkey } of entries) {
+      const value = isMap(item) ? item.value : undefined;
+      if (collection === CLAIM_NSID) claims.push(classifyClaim(m.did, item, rkey, seen));
+      else if (isMap(value) && "subject" in value && "key" in value) {
+        wrongCollection.push({ collection, rkey });
+      } else if (collection.startsWith("pub.rhizomatic.")) {
+        otherNamespace.push({ collection, rkey });
+      }
+    }
+  }
+  const states = claims.flatMap((c) => (c.valid && c.inView !== undefined ? [c.inView] : []));
+  const inView: InView = states.includes("yes")
+    ? "yes"
+    : reasons.length > 0 || states.includes("unknown")
+      ? "unknown"
+      : states.includes("old_version")
+        ? "old_version"
+        : "no";
+  return {
+    handle: m.handle,
+    did: m.did,
+    pds: m.pds,
+    collections,
+    claims,
+    wrongCollection,
+    otherNamespace,
+    summary: {
+      scan: reasons.length === 0 ? "complete" : `incomplete (${reasons.join(", ")})`,
+      valid: states.length,
+      invalid: claims.length - states.length,
+      wrongCollection: wrongCollection.length,
+      otherNamespace: otherNamespace.length,
+      inView,
+    },
   };
 }
 
@@ -330,107 +467,91 @@ export interface StageReport {
 const strings = (v: unknown) => list(v).flatMap((x) => text(x) ?? []);
 const answer = (v: unknown) => text(isMap(v) ? v.value : undefined);
 
-async function botReport(bot: StageAccount, seen: Set<string>): Promise<BotReport> {
+async function botReport(bot: StageAccount, views: Listing): Promise<BotReport> {
   const errors: string[] = [];
   const got = await getJson(bot.pds, "com.atproto.repo.getRecord", {
     repo: bot.did,
     collection: VIEW_NSID,
     rkey: INDEX_RKEY,
   });
-  const iv = typeof got === "string" ? undefined : got.value;
   if (typeof got === "string") errors.push(`index ${got}`);
+  const iv = typeof got === "string" ? undefined : got.value;
   const index = isMap(iv)
     ? {
-        subjects: list(iv.subjects).length,
+        subjects: all(iv.subjects).length,
         staleRepos: strings(iv.staleRepos),
         withheld: typeof iv.withheld === "number" ? iv.withheld : 0,
         claimedTwice: strings(iv.claimedTwice),
       }
     : undefined;
-  const listed = await records(bot.pds, bot.did, VIEW_NSID);
-  if (listed.error !== undefined) errors.push(`views ${listed.error}`);
-  const views = listed.records.flatMap(({ rkey, value }) => {
-    if (rkey === INDEX_RKEY || !isMap(value)) return [];
-    const keys = list(value.keys).map((k): KeyReport => {
-      const m = isMap(k) ? k : {};
-      const claims = list(m.claims);
-      for (const c of claims) if (isMap(c) && typeof c.uri === "string") seen.add(c.uri);
-      const latest = answer(m.latest);
-      const selfFirst = answer(m.selfFirst);
-      return {
-        key: text(m.key) ?? "",
-        ...(latest === undefined ? {} : { latest }),
-        ...(selfFirst === undefined ? {} : { selfFirst }),
-        keepAll: list(m.keepAll).flatMap((x) => answer(x) ?? []),
-        claims: claims.length,
-        conflict: m.conflict === true,
-      };
+  if (views.error !== undefined) errors.push(`views ${views.error}`);
+  const shown = views.records
+    .map((item) => ({ item, rkey: rkeyOf(item, bot.did, VIEW_NSID) }))
+    .sort((a, b) => cmp(a.rkey, b.rkey))
+    .flatMap(({ item, rkey }) => {
+      const value = isMap(item) ? item.value : undefined;
+      if (rkey === INDEX_RKEY || !isMap(value)) return [];
+      const keys = list(value.keys).map((k): KeyReport => {
+        const m = isMap(k) ? k : {};
+        const latest = answer(m.latest);
+        const selfFirst = answer(m.selfFirst);
+        return {
+          key: text(m.key) ?? "",
+          ...(latest === undefined ? {} : { latest }),
+          ...(selfFirst === undefined ? {} : { selfFirst }),
+          keepAll: list(m.keepAll).flatMap((x) => answer(x) ?? []),
+          claims: all(m.claims).length,
+          conflict: m.conflict === true,
+        };
+      });
+      return [{ rkey, subject: text(value.subject) ?? "", keys }];
     });
-    return [{ rkey, subject: text(value.subject) ?? "", keys }];
-  });
   return {
     handle: bot.handle,
     did: bot.did,
     pds: bot.pds,
     ...(index === undefined ? {} : { index }),
-    views,
+    views: shown,
     errors,
   };
 }
 
-async function memberReport(m: StageAccount, seen: ReadonlySet<string>): Promise<MemberReport> {
-  const errors: string[] = [];
+async function memberReport(m: StageAccount, seen: ViewsSeen, max: number) {
+  const incomplete: string[] = [];
   const described = await getJson(m.pds, "com.atproto.repo.describeRepo", { repo: m.did });
-  if (typeof described === "string") errors.push(`describeRepo ${described}`);
-  const all = typeof described === "string" ? [] : list(described.collections).filter(isNsid);
-  const collections = [...new Set(all)].sort().slice(0, MAX_COLLECTIONS);
-  const claims: ClaimEntry[] = [];
-  const wrongCollection: { collection: string; rkey: string }[] = [];
-  for (const collection of collections) {
-    const listed = await records(m.pds, m.did, collection);
-    if (listed.error !== undefined) errors.push(`listRecords ${collection} ${listed.error}`);
-    for (const { rkey, value } of listed.records) {
-      if (collection === CLAIM_NSID) {
-        const checked = validateClaim(value);
-        claims.push(
-          checked.ok
-            ? { rkey, valid: true, inView: seen.has(`at://${m.did}/${CLAIM_NSID}/${rkey}`) }
-            : { rkey, valid: false, error: checked.reason.slice(0, TEXT) },
-        );
-      } else if (
-        collection.startsWith("pub.rhizomatic") ||
-        (isMap(value) && "subject" in value && "key" in value)
-      ) {
-        wrongCollection.push({ collection, rkey });
-      }
-    }
+  if (typeof described === "string") incomplete.push(`describeRepo ${described}`);
+  else if (!Array.isArray(described.collections)) incomplete.push("describeRepo no_collections");
+  const named = typeof described === "string" ? [] : all(described.collections).filter(isNsid);
+  const collections = [...new Set(named)].sort(cmp);
+  const others = collections.filter((c) => c !== CLAIM_NSID && c !== VIEW_NSID);
+  if (others.length > max) incomplete.push(`more than ${max} other collections`);
+  const read = new Map<string, Listing>();
+  for (const c of [CLAIM_NSID, VIEW_NSID, ...others.slice(0, max)]) {
+    read.set(c, await readCollection(m.pds, m.did, c));
   }
-  const valid = claims.filter((c) => c.valid);
-  return {
-    handle: m.handle,
-    did: m.did,
-    pds: m.pds,
-    collections,
-    claims,
-    wrongCollection,
-    errors,
-    summary: {
-      valid: valid.length,
-      invalid: claims.length - valid.length,
-      wrongCollection: wrongCollection.length,
-      inView: valid.some((c) => c.inView === true),
-    },
-  };
+  return classifyMember(m, read, incomplete, seen, collections);
 }
 
-export async function stageReport(dir: string): Promise<StageReport> {
+export async function stageReport(
+  dir: string,
+  options: { readonly maxCollections?: number } = {},
+): Promise<StageReport> {
   const info = readInfo(dir);
-  const seen = new Set<string>();
-  const bot = await botReport(info.bot, seen);
+  const views = await readCollection(info.bot.pds, info.bot.did, VIEW_NSID, MAX_VIEWS);
+  const seen = seenInViews(views.records, views.error);
+  const bot = await botReport(info.bot, views);
   const members: MemberReport[] = [];
-  for (const m of info.members) members.push(await memberReport(m, seen));
+  for (const m of info.members) {
+    members.push(await memberReport(m, seen, options.maxCollections ?? MAX_COLLECTIONS));
+  }
   return { pdsOne: info.pdsOne, pdsTwo: info.pdsTwo, members, bot };
 }
+
+export const jsonReport = (r: StageReport): string =>
+  JSON.stringify(r, null, 2).replace(
+    /[\u007f-\u009f]/g,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
 
 const safe = (s: string) =>
   s.replace(/[^\x20-\x7e]/gu, (c) => `\\u{${(c.codePointAt(0) ?? 0).toString(16)}}`);
@@ -440,18 +561,21 @@ export function formatReport(r: StageReport): string {
   const out = [`stage pds_one=${r.pdsOne} pds_two=${r.pdsTwo}`];
   for (const m of r.members) {
     out.push(`member ${m.handle} ${m.did} pds=${m.pds}`);
+    out.push(`  scan: ${safe(m.summary.scan)}`);
     out.push(`  collections: ${m.collections.join(", ") || "none"}`);
     for (const c of m.claims) {
       out.push(
         c.valid
-          ? `  claim ${safe(c.rkey)}: valid, ${c.inView === true ? "in a view" : "not in a view"}`
+          ? `  claim ${safe(c.rkey)}: valid, in_view=${c.inView ?? "unknown"}`
           : `  claim ${safe(c.rkey)}: invalid: ${safe(c.error ?? "")}`,
       );
     }
     for (const w of m.wrongCollection) {
       out.push(`  claim attempt in the wrong collection: ${w.collection} ${safe(w.rkey)}`);
     }
-    for (const e of m.errors) out.push(`  error: ${e}`);
+    for (const w of m.otherNamespace) {
+      out.push(`  record in another pub.rhizomatic. collection: ${w.collection} ${safe(w.rkey)}`);
+    }
   }
   const b = r.bot;
   out.push(`bot ${b.handle} ${b.did} pds=${b.pds}`);
@@ -478,9 +602,11 @@ export function formatReport(r: StageReport): string {
   out.push("summary");
   for (const m of r.members) {
     const s = m.summary;
+    const n = (name: string, v: number) => `${name}${s.scan === "complete" ? "=" : ">="}${v}`;
     out.push(
-      `  ${m.handle} summary: valid=${s.valid} invalid=${s.invalid} ` +
-        `wrong_collection=${s.wrongCollection} in_view=${s.inView ? "yes" : "no"}`,
+      `  ${m.handle} summary: scan=${safe(s.scan)} ${n("valid", s.valid)} ${n("invalid", s.invalid)} ` +
+        `${n("wrong_collection", s.wrongCollection)} ` +
+        `${n("other_namespace_records", s.otherNamespace)} in_view=${s.inView}`,
     );
   }
   return out.join("\n");

@@ -1,17 +1,24 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { connect, createServer } from "node:net";
+import { Server as NetServer, connect, createServer, type AddressInfo } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { CLAIM_NSID, VIEW_NSID } from "../src/index.js";
 import { rkeyFor } from "../apps/almanac/almanac.js";
+import { LocalNet, onLoopback } from "../apps/almanac/rehearsal.js";
 import {
+  classifyMember,
   formatReport,
+  jsonReport,
   portFree,
+  seenInViews,
   stageReport,
   startStage,
   type Stage,
+  type StageReport,
 } from "../apps/almanac/staging.js";
+
+const LISTEN = NetServer.prototype.listen;
 
 const BASE = 20_000 + 4 * Math.floor(Math.random() * 2_000);
 const PORTS = [BASE, BASE + 1, BASE + 2, BASE + 3];
@@ -167,6 +174,7 @@ describe("the stage", () => {
     expect((await put("app.example.post", "shaped", { subject: "x", key: "y" })).status).toBe(200);
     expect((await put("pub.rhizomatic.note", "note", { text: "hello" })).status).toBe(200);
     expect((await put("app.example.other", "plain", { text: "hello" })).status).toBe(200);
+    expect((await put("pub.rhizomatician.note", "near", { text: "hello" })).status).toBe(200);
 
     const viewUrl =
       `${info.bot.pds}/xrpc/com.atproto.repo.getRecord?` +
@@ -196,6 +204,7 @@ describe("the stage", () => {
       "pub.rhizomatic.claim",
       "pub.rhizomatic.claims",
       "pub.rhizomatic.note",
+      "pub.rhizomatician.note",
     ]);
     expect(r1?.claims).toEqual([
       {
@@ -203,18 +212,38 @@ describe("the stage", () => {
         valid: false,
         error: "createdAt must be an AT Protocol datetime string, such as 2026-11-22T10:00:00Z",
       },
-      { rkey: "good", valid: true, inView: true },
+      { rkey: "good", valid: true, inView: "yes" },
     ]);
     expect(r1?.wrongCollection).toEqual([
       { collection: "app.example.post", rkey: "shaped" },
       { collection: "pub.rhizomatic.claims", rkey: "lost" },
-      { collection: "pub.rhizomatic.note", rkey: "note" },
     ]);
-    expect(r1?.errors).toEqual([]);
+    expect(r1?.otherNamespace).toEqual([{ collection: "pub.rhizomatic.note", rkey: "note" }]);
     expect(report.bot.errors).toEqual([]);
-    expect(r1?.summary).toEqual({ valid: 1, invalid: 1, wrongCollection: 3, inView: true });
+    expect(r1?.summary).toEqual({
+      scan: "complete",
+      valid: 1,
+      invalid: 1,
+      wrongCollection: 2,
+      otherNamespace: 1,
+      inView: "yes",
+    });
     const r2 = report.members.find((m) => m.handle === "m02.test");
-    expect(r2?.summary).toEqual({ valid: 0, invalid: 0, wrongCollection: 0, inView: false });
+    expect(r2?.summary).toEqual({
+      scan: "complete",
+      valid: 0,
+      invalid: 0,
+      wrongCollection: 0,
+      otherNamespace: 0,
+      inView: "no",
+    });
+    const bounded = await stageReport(dir, { maxCollections: 1 });
+    const b1 = bounded.members.find((m) => m.handle === "m01.test");
+    expect(b1?.claims).toEqual(r1?.claims);
+    expect(b1?.summary.scan).toBe("incomplete (more than 1 other collections)");
+    expect(b1?.summary.inView).toBe("yes");
+    const b2 = bounded.members.find((m) => m.handle === "m02.test");
+    expect(b2?.summary.scan).toBe("complete");
     expect(report.bot.index).toEqual({
       subjects: 1,
       staleRepos: [],
@@ -239,7 +268,9 @@ describe("the stage", () => {
     ]);
     const text = formatReport(report);
     expect(text).toContain("claim attempt in the wrong collection: pub.rhizomatic.claims lost");
-    expect(text).toContain("m01.test summary: valid=1 invalid=1 wrong_collection=3 in_view=yes");
+    expect(text).toContain(
+      "m01.test summary: scan=complete valid=1 invalid=1 wrong_collection=2 other_namespace_records=1 in_view=yes",
+    );
 
     expect(await stage.stop()).toBeUndefined();
     started.pop();
@@ -259,9 +290,289 @@ describe("the stage", () => {
     started.push(second);
     expect(second.info.pdsOne).toBe(info.pdsOne);
     expect(second.info.bot.pds).toBe(second.info.pdsTwo);
+    const m = env(again, "m01.test");
+    const big = await xrpc(m.ATP_PDS_URL as string, "com.atproto.server.createSession", {
+      identifier: m.ATP_IDENTIFIER,
+      password: m.ATP_APP_PASSWORD,
+    });
+    const bigDid = big.body.did as string;
+    for (let i = 0; i < 45; i++) {
+      const r = await xrpc(
+        m.ATP_PDS_URL as string,
+        "com.atproto.repo.putRecord",
+        {
+          repo: bigDid,
+          collection: "pub.rhizomatic.note",
+          rkey: `n${i}`,
+          record: { $type: "pub.rhizomatic.note", text: "x".repeat(95_000) },
+        },
+        big.body.accessJwt as string,
+      );
+      expect(r.status).toBe(200);
+    }
+    const large = (await stageReport(again)).members[0];
+    expect(large?.otherNamespace.length).toBe(45);
+    expect(large?.summary.scan).toBe("complete");
     expect(await second.stop()).toBeUndefined();
     started.pop();
     expect(existsSync(again)).toBe(false);
     expect(await allFree()).toBe(true);
   }, 60_000);
+
+  it("a stop during startup closes what started, removes the staging dir and frees the ports", async () => {
+    const dir = join(temp(), "stage");
+    const controller = new AbortController();
+    const real = globalThis.fetch;
+    globalThis.fetch = (url, init) => {
+      if (String(url).includes("createAppPassword")) controller.abort();
+      return real(url, init);
+    };
+    try {
+      const start = startStage({
+        dir,
+        portBase: BASE,
+        members: 1,
+        intervalMs: 500,
+        signal: controller.signal,
+        log: quiet,
+      });
+      void start.then((s) => started.push(s)).catch(() => undefined);
+      await expect(start).rejects.toThrow("stage_stopped");
+    } finally {
+      globalThis.fetch = real;
+    }
+    expect(existsSync(dir)).toBe(false);
+    expect(await allFree()).toBe(true);
+  }, 30_000);
+});
+
+describe("the local network's listeners", () => {
+  const address = (listen: (s: NetServer, ready: () => void) => void) =>
+    onLoopback(
+      () =>
+        new Promise<string>((ok) => {
+          const s = createServer();
+          listen(s, () => {
+            const a = (s.address() as AddressInfo).address;
+            s.close(() => ok(a));
+          });
+        }),
+    );
+
+  it("bind 127.0.0.1 for a port number, an options object, a wildcard host and no port", async () => {
+    expect(await address((s, r) => s.listen(0, r))).toBe("127.0.0.1");
+    expect(await address((s, r) => s.listen(0, "0.0.0.0", r))).toBe("127.0.0.1");
+    expect(await address((s, r) => s.listen({ port: 0 }, r))).toBe("127.0.0.1");
+    expect(await address((s, r) => s.listen({ port: 0, host: "::" }, r))).toBe("127.0.0.1");
+    expect(await address((s, r) => s.listen(r))).toBe("127.0.0.1");
+    expect(NetServer.prototype.listen).toBe(LISTEN);
+  });
+
+  it("refuse a second start while one is under way, and restore listen after it", async () => {
+    const first = LocalNet.start();
+    const second = LocalNet.start();
+    await expect(second).rejects.toThrow("local_net_start_in_progress");
+    await (await first).stop();
+    expect(NetServer.prototype.listen).toBe(LISTEN);
+  }, 30_000);
+
+  it("restore listen and free every port when a start throws", async () => {
+    const blocker = createServer();
+    await new Promise<void>((ok) => blocker.listen(BASE + 1, "127.0.0.1", ok));
+    try {
+      const ports = { plc: BASE, one: BASE + 1, two: BASE + 2, appview: BASE + 3 };
+      await expect(LocalNet.start(ports)).rejects.toThrow();
+    } finally {
+      await new Promise((ok) => blocker.close(ok));
+    }
+    expect(NetServer.prototype.listen).toBe(LISTEN);
+    expect(await allFree()).toBe(true);
+  }, 30_000);
+
+  it("stop closes every server when one close rejects, then reports the failure", async () => {
+    const net = await LocalNet.start({
+      plc: BASE,
+      one: BASE + 1,
+      two: BASE + 2,
+      appview: BASE + 3,
+    });
+    const second = (net as unknown as { second: { close: () => Promise<void> } }).second;
+    const close = second.close.bind(second);
+    second.close = () => Promise.reject(new Error("close refused"));
+    await expect(net.stop()).rejects.toThrow("local_net_stop_failed");
+    expect(await portFree(BASE)).toBe(true);
+    expect(await portFree(BASE + 1)).toBe(true);
+    expect(await portFree(BASE + 3)).toBe(true);
+    await close();
+    expect(await allFree()).toBe(true);
+  }, 30_000);
+});
+
+const MEMBER = {
+  handle: "m01.test",
+  did: "did:plc:member",
+  pds: "http://localhost:1",
+  env: "accounts/m01.test.env",
+};
+const BOT = "did:plc:bot";
+const CID_A = "bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const CID_B = "bafyreibbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const body = (value = "42 km") => ({
+  $type: CLAIM_NSID,
+  subject: "topic:x",
+  key: "k",
+  value,
+  createdAt: "2026-11-23T10:00:00Z",
+});
+const item = (collection: string, rkey: string, value: unknown, cid = CID_A) => ({
+  uri: `at://${MEMBER.did}/${collection}/${rkey}`,
+  cid,
+  value,
+});
+const claimUri = (rkey: string) => `at://${MEMBER.did}/${CLAIM_NSID}/${rkey}`;
+const viewOf = (keys: unknown[]) => ({
+  uri: `at://${BOT}/${VIEW_NSID}/s.topic:x`,
+  cid: CID_A,
+  value: { $type: VIEW_NSID, kind: "subject", subject: "topic:x", keys },
+});
+const only = (claims: unknown[]) => new Map([[CLAIM_NSID, { records: claims }]]);
+
+describe("the report's classification", () => {
+  const none = seenInViews([]);
+
+  it("uses the reader's admission: a 512-character rkey is invalid and keeps its rkey, a bad CID fails the poll envelope", () => {
+    const long = "a".repeat(512);
+    const r = classifyMember(
+      MEMBER,
+      only([item(CLAIM_NSID, long, body()), item(CLAIM_NSID, "cid", body(), "xyz")]),
+      [],
+      none,
+    );
+    expect(r.claims).toEqual([
+      { rkey: long, valid: false, error: "uri is longer than 512 bytes" },
+      {
+        rkey: "cid",
+        valid: false,
+        error: "poll_envelope: the poll refuses this entry, so the read of this repository fails",
+      },
+    ]);
+  });
+
+  it("a claim is in a view only as the same version: another CID at its URI is old_version", () => {
+    const seen = seenInViews([
+      viewOf([{ key: "k", keepAll: [], claims: [{ uri: claimUri("good"), cid: CID_A }] }]),
+    ]);
+    const same = classifyMember(MEMBER, only([item(CLAIM_NSID, "good", body())]), [], seen);
+    expect(same.claims[0]?.inView).toBe("yes");
+    const edited = classifyMember(
+      MEMBER,
+      only([item(CLAIM_NSID, "good", body("43 km"), CID_B)]),
+      [],
+      seen,
+    );
+    expect(edited.claims[0]?.inView).toBe("old_version");
+    expect(edited.summary.inView).toBe("old_version");
+  });
+
+  it("an answer reference counts when no claim line names the URI; another value there is old_version", () => {
+    const answer = { value: "42 km", uri: claimUri("good") };
+    const seen = seenInViews([
+      viewOf([{ key: "k", keepAll: [{ author: MEMBER.did, ...answer }], claims: [] }]),
+    ]);
+    const kept = classifyMember(MEMBER, only([item(CLAIM_NSID, "good", body())]), [], seen);
+    expect(kept.claims[0]?.inView).toBe("yes");
+    const latest = seenInViews([viewOf([{ key: "k", latest: answer, keepAll: [], claims: [] }])]);
+    expect(
+      classifyMember(MEMBER, only([item(CLAIM_NSID, "good", body())]), [], latest).claims[0]
+        ?.inView,
+    ).toBe("yes");
+    const changed = classifyMember(
+      MEMBER,
+      only([item(CLAIM_NSID, "good", body("43 km"), CID_B)]),
+      [],
+      seen,
+    );
+    expect(changed.claims[0]?.inView).toBe("old_version");
+  });
+
+  it("an unread view makes in_view unknown, and a failed claim listing makes the scan incomplete with no definite count", () => {
+    const partial = seenInViews([], "too_many_items");
+    const r = classifyMember(MEMBER, only([item(CLAIM_NSID, "good", body())]), [], partial);
+    expect(r.claims[0]?.inView).toBe("unknown");
+    expect(r.summary.inView).toBe("unknown");
+    const tooLarge = seenInViews([
+      { ...viewOf([]), value: { $type: VIEW_NSID, subject: "topic:x", tooLarge: true } },
+    ]);
+    expect(
+      classifyMember(MEMBER, only([item(CLAIM_NSID, "good", body())]), [], tooLarge).summary.inView,
+    ).toBe("unknown");
+    const failed = classifyMember(
+      MEMBER,
+      new Map([[CLAIM_NSID, { records: [], error: "http_500" }]]),
+      ["describeRepo network"],
+      none,
+    );
+    expect(failed.summary).toEqual({
+      scan: "incomplete (describeRepo network, listRecords pub.rhizomatic.claim http_500)",
+      valid: 0,
+      invalid: 0,
+      wrongCollection: 0,
+      otherNamespace: 0,
+      inView: "unknown",
+    });
+    const text = formatReport({
+      pdsOne: "http://localhost:1",
+      pdsTwo: "http://localhost:2",
+      members: [failed],
+      bot: { handle: "almanac.test", did: BOT, pds: "http://localhost:1", views: [], errors: [] },
+    });
+    expect(text).toContain(
+      "m01.test summary: scan=incomplete (describeRepo network, listRecords pub.rhizomatic.claim http_500) valid>=0 invalid>=0 wrong_collection>=0 other_namespace_records>=0 in_view=unknown",
+    );
+  });
+
+  it("counts claim-shaped records outside the claim collection apart from other pub.rhizomatic. records", () => {
+    const shaped = { subject: "topic:x", key: "k" };
+    const r = classifyMember(
+      MEMBER,
+      new Map([
+        [CLAIM_NSID, { records: [] }],
+        ["app.example.post", { records: [item("app.example.post", "a", shaped)] }],
+        ["pub.rhizomatic.claims", { records: [item("pub.rhizomatic.claims", "b", shaped)] }],
+        ["pub.rhizomatic.note", { records: [item("pub.rhizomatic.note", "c", { text: "x" })] }],
+        [VIEW_NSID, { records: [item(VIEW_NSID, "d", { text: "x" })] }],
+        ["pub.rhizomatician.note", { records: [item("pub.rhizomatician.note", "e", { a: 1 })] }],
+        ["app.example.other", { records: [item("app.example.other", "f", { text: "x" })] }],
+      ]),
+      [],
+      none,
+    );
+    expect(r.wrongCollection).toEqual([
+      { collection: "app.example.post", rkey: "a" },
+      { collection: "pub.rhizomatic.claims", rkey: "b" },
+    ]);
+    expect(r.otherNamespace).toEqual([
+      { collection: VIEW_NSID, rkey: "d" },
+      { collection: "pub.rhizomatic.note", rkey: "c" },
+    ]);
+  });
+
+  it("the JSON report escapes C0 and C1 control characters", () => {
+    const report: StageReport = {
+      pdsOne: "http://localhost:1",
+      pdsTwo: "http://localhost:2",
+      members: [],
+      bot: {
+        handle: "almanac.test",
+        did: BOT,
+        pds: "http://localhost:1",
+        views: [{ rkey: "s.x", subject: "topic:\u0007\u009b\u007f2J", keys: [] }],
+        errors: [],
+      },
+    };
+    const json = jsonReport(report);
+    expect(/[\u0000-\u001f\u007f-\u009f]/.test(json.replace(/\n/g, ""))).toBe(false);
+    expect(json).toContain("topic:\\u0007\\u009b\\u007f2J");
+    expect(JSON.parse(json)).toEqual(report);
+  });
 });

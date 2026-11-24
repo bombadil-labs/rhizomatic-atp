@@ -40,6 +40,8 @@ if (flags["--seeds"] !== undefined) {
 }
 
 const log = (line: string) => process.stdout.write(`${line}\n`);
+const controller = new AbortController();
+for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => controller.abort());
 let stage;
 try {
   stage = await startStage({
@@ -49,17 +51,20 @@ try {
     botPds,
     intervalMs: integer("--interval", 10, 1, 86_400) * 1000,
     clean: "--clean" in flags,
+    signal: controller.signal,
     log,
     ...(seeds === undefined ? {} : { seeds }),
   });
 } catch (e) {
+  if (e instanceof Error && e.message === "stage_stopped") {
+    log(`${new Date().toISOString()} stopped during startup`);
+    process.exit(0);
+  }
   const code = e instanceof Error && /^stage_[a-z_]+( \S+)*$/.test(e.message) ? e.message : "";
   process.stderr.write(`stage not started${code === "" ? "" : `: ${code}`}\n`);
   process.exit(1);
 }
-const running = stage;
-for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => void running.stop());
-const stopped = await running.done;
-await running.stop();
+await stage.done.catch(() => undefined);
+const stopped = await stage.stop();
 log(`${new Date().toISOString()} stopped${stopped === undefined ? "" : ` ${stopped}`}`);
 process.exit(exitCode(stopped));

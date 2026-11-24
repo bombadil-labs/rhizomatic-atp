@@ -705,6 +705,12 @@ SIGTERM to the node process.
 - It prints `stage ready dir=... pds_one=... pds_two=... bot=<did>`, then one line per cycle.
 - On stop it closes the servers and exits 0. The PDS data is deleted. The staging dir stays.
 - `--clean` also deletes the staging dir.
+- A signal during startup stops the start. The stage closes what it started and deletes the
+  staging dir.
+- A stop closes every server, also when one close fails. Then it reports the failure.
+- One process can start one local network at a time. A second start is refused with
+  `local_net_start_in_progress`.
+- During a start, every `listen` call in the process binds `127.0.0.1`.
 
 The staging dir:
 
@@ -723,15 +729,41 @@ The staging dir:
 
 - It reads `stage.json` and the live PDSes. Every read is unauthenticated.
 - It reads only loopback URLs. It never follows a URL from a record.
-- For each member it lists every collection and each claim record: valid, or the validator's
-  reason.
-- It names a record in another collection as a claim attempt in the wrong collection. This
-  holds for any `pub.rhizomatic` collection, and for any record with `subject` and `key`.
-- For the bot it lists the index and each view: the answers, the claim count and `conflict`.
-- A summary per member counts valid claims, invalid claims and wrong-collection records. It says
-  whether a valid claim is in a view.
-- It reads at most 64 collections and 1,000 records per collection. It cuts each string to 200
-  characters.
+- It always reads the claim collection and the view collection of each member. It reads up to 64
+  other collections that `describeRepo` lists.
+- It reads at most 1,000 records per collection, and 10,001 records of the bot's views.
+- A page that is too large is asked again with half the limit, as the publisher does.
+- It cuts each string to 200 characters. The rkey is kept whole.
+
+Each claim record gets the result of the reader's own admission:
+
+- First the poll's envelope check. A record that fails it is invalid with `poll_envelope`. In
+  production, such a record fails the read of the whole repository.
+- Then `mapRecord`, with the real URI, CID and value. A refused record is invalid with the
+  reader's reason.
+- A valid claim gets `in_view`:
+  - `yes`: a view has a claim line with its URI and CID.
+  - `old_version`: a view has its URI only with another CID.
+  - When no claim line names the URI, an answer (`latest`, `selfFirst` or `keepAll`) with its URI
+    counts. Then the same value is `yes` and another value is `old_version`.
+  - An answer has no CID. So an edit that keeps the value but changes `createdAt` can show `yes`
+    there.
+  - `no`: no view names it, and every view was read.
+  - `unknown`: a view could not be read, or a view is `tooLarge`.
+
+Other records:
+
+- `wrong_collection` counts records with both `subject` and `key` in any collection other than the
+  claim collection.
+- `other_namespace_records` counts the other records in collections under `pub.rhizomatic.`,
+  except the claim collection. `pub.rhizomatician.*` is neither.
+
+The summary per member:
+
+- `scan=complete` when every read finished. Otherwise `scan=incomplete (<reasons>)`.
+- An incomplete scan prints each count as `>=`, and `in_view=unknown` unless a claim is `yes`.
+- `in_view` for the member is `yes` when any valid claim is `yes`.
+- `--json` escapes every C0 and C1 control character.
 
 Limits:
 
@@ -739,6 +771,7 @@ Limits:
 - The accounts and handles are made up. The passwords are throwaway app passwords.
 - A restart makes new accounts with new DIDs. Use a new `--dir` each time.
 - Requests that a PDS sends to its AppView fail. So `app.bsky` reads fail.
+- Anything an agent writes into a claim is public in the views and in the report.
 
 ## Run
 
