@@ -1,6 +1,6 @@
-import type { FetchedRecord } from "./lexicon.js";
+import { checkCid, isDid, isRkey, type FetchedRecord } from "./lexicon.js";
 
-export type FetchLike = (url: string) => Promise<Response>;
+export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
 export interface PollError {
   readonly stage: "state" | "listRepos" | "listRecords";
@@ -28,12 +28,89 @@ export interface PollState {
 
 export const MAX_BACKOFF_CYCLES = 32;
 
+const isMap = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const isText = (v: unknown): v is string => typeof v === "string" && v !== "";
+const isCount = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
+
+export const MAX_FAILURES = 1_000_000;
+export const DEADLINE_MS = 30_000;
+
+const MAX_URI_CHARS = 8192;
+
+export function isSnapshotRecord(did: string, collection: string, r: unknown): r is FetchedRecord {
+  if (!isMap(r) || typeof r.uri !== "string" || !checkCid(r.cid).ok || r.value === undefined)
+    return false;
+  const prefix = `at://${did}/${collection}/`;
+  if (r.uri.length > MAX_URI_CHARS || !r.uri.startsWith(prefix)) return false;
+  return isRkey(r.uri.slice(prefix.length)) && depthWithin(r.value, MAX_VALUE_DEPTH);
+}
+
+export const MAX_VALUE_DEPTH = 1_000;
+
+function depthWithin(value: unknown, max: number): boolean {
+  const stack: [unknown, number][] = [[value, 1]];
+  for (let top = stack.pop(); top !== undefined; top = stack.pop()) {
+    const [v, depth] = top;
+    if (typeof v !== "object" || v === null) continue;
+    if (depth > max) return false;
+    for (const child of Object.values(v)) stack.push([child, depth + 1]);
+  }
+  return true;
+}
+
+const isRepoSnapshot = (did: string, collection: string, v: unknown) =>
+  isMap(v) &&
+  isText(v.rev) &&
+  Array.isArray(v.records) &&
+  v.records.every((r) => isSnapshotRecord(did, collection, r));
+
+const isRepoFailure = (v: unknown) =>
+  isMap(v) &&
+  isText(v.rev) &&
+  isCount(v.failures) &&
+  (v.failures as number) >= 1 &&
+  (v.failures as number) <= MAX_FAILURES &&
+  isCount(v.wait) &&
+  (v.wait as number) <= MAX_BACKOFF_CYCLES;
+
+export const isPollState = (v: unknown): v is PollState =>
+  isMap(v) &&
+  isText(v.pdsUrl) &&
+  isText(v.collection) &&
+  isMap(v.repos) &&
+  isMap(v.failures) &&
+  Object.entries(v.repos).every(
+    ([did, r]) => isDid(did) && isRepoSnapshot(did, v.collection as string, r),
+  ) &&
+  Object.entries(v.failures).every(([did, f]) => isDid(did) && isRepoFailure(f));
+
+export async function withDeadline<T>(
+  ms: number,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T | "timeout"> {
+  const stop = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<"timeout">((done) => {
+    timer = setTimeout(() => {
+      done("timeout");
+      stop.abort();
+    }, ms);
+  });
+  try {
+    return await Promise.race([run(stop.signal), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export interface PollResult {
   readonly records: readonly FetchedRecord[];
   readonly errors: readonly PollError[];
   readonly complete: boolean;
   readonly fresh: readonly string[];
   readonly stale: readonly string[];
+  readonly halted?: "rate_limited" | "stopped";
   readonly state: PollState;
 }
 
@@ -46,12 +123,23 @@ export interface PollOptions {
   readonly maxPages?: number;
   readonly maxPageBytes?: number;
   readonly maxRecordsPerRepo?: number;
+  readonly shrink?: boolean;
+  readonly signal?: AbortSignal;
+  readonly deadlineMs?: number;
 }
 
 export const LIST_REPOS_LIMIT = 1000;
-const DEFAULTS = { pageLimit: 100, maxPages: 1000, maxPageBytes: 4_000_000, maxRecords: 10_000 };
+export const MAX_PAGE_BYTES = 4_000_000;
+const DEFAULTS = {
+  pageLimit: 100,
+  maxPages: 1000,
+  maxPageBytes: MAX_PAGE_BYTES,
+  maxRecords: 10_000,
+};
 
-type Page = { ok: true; body: Record<string, unknown> } | { ok: false; message: string };
+type Page =
+  { ok: true; body: Record<string, unknown> } | { ok: false; message: string; status?: number };
+type Listed = { items: unknown[]; error?: string; status?: number };
 
 export async function readBounded(res: Response, max: number): Promise<string | undefined> {
   if (res.body === null) return "";
@@ -71,29 +159,76 @@ export async function readBounded(res: Response, max: number): Promise<string | 
   return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
 }
 
-async function getPage(fetch: FetchLike, url: string, maxBytes: number): Promise<Page> {
-  try {
-    const res = await fetch(url);
-    if (!res.ok) {
-      await res.body?.cancel();
-      return { ok: false, message: `HTTP ${res.status} from ${url}` };
-    }
-    const text = await readBounded(res, maxBytes);
-    if (text === undefined)
-      return { ok: false, message: `a page is larger than ${maxBytes} bytes` };
-    let body: unknown;
+export interface Answer {
+  readonly status?: number;
+  readonly text?: string;
+  readonly error?: "network" | "redirect" | "timeout" | "too_large" | "read_failed" | "stopped";
+}
+
+export async function request(
+  fetch: FetchLike,
+  url: string,
+  init: RequestInit,
+  limits: { readonly deadlineMs: number; readonly maxBytes: number; readonly signal?: AbortSignal },
+): Promise<Answer> {
+  let status: number | undefined;
+  const r = await withDeadline(limits.deadlineMs, async (deadline): Promise<Answer> => {
+    const stop = limits.signal;
+    const signal = stop === undefined ? deadline : AbortSignal.any([deadline, stop]);
+    let res: Response;
     try {
-      body = JSON.parse(text);
+      res = await fetch(url, { ...init, redirect: "manual", signal });
     } catch {
-      return { ok: false, message: `the page at ${url} is not JSON` };
+      return { error: stop?.aborted === true ? "stopped" : "network" };
     }
-    if (typeof body !== "object" || body === null || Array.isArray(body)) {
-      return { ok: false, message: `the page at ${url} is not a JSON object` };
+    status = res.status;
+    if (res.type === "opaqueredirect" || (status >= 300 && status < 400)) {
+      void res.body?.cancel().catch(() => undefined);
+      return { status, error: "redirect" };
     }
-    return { ok: true, body: body as Record<string, unknown> };
-  } catch (e) {
-    return { ok: false, message: `${url}: ${e instanceof Error ? e.message : String(e)}` };
+    try {
+      const text = await readBounded(res, limits.maxBytes);
+      return text === undefined ? { status, error: "too_large" } : { status, text };
+    } catch {
+      return { status, error: stop?.aborted === true ? "stopped" : "read_failed" };
+    }
+  });
+  return r === "timeout" ? { ...(status === undefined ? {} : { status }), error: "timeout" } : r;
+}
+
+const PAGE_ERRORS: Record<string, string> = {
+  network: "network_error",
+  redirect: "redirect_refused",
+  too_large: "page_too_large",
+};
+
+async function getPage(options: ListOptions, url: string, maxBytes: number): Promise<Page> {
+  const a = await request(
+    options.fetch,
+    url,
+    {},
+    {
+      deadlineMs: options.deadlineMs ?? DEADLINE_MS,
+      maxBytes,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    },
+  );
+  const status = a.status === undefined ? {} : { status: a.status };
+  if (a.error !== "redirect" && a.status !== undefined && (a.status < 200 || a.status >= 300)) {
+    return { ok: false, message: `http_${a.status}`, ...status };
   }
+  if (a.error !== undefined)
+    return { ok: false, message: PAGE_ERRORS[a.error] ?? a.error, ...status };
+  let body: unknown;
+  try {
+    body = JSON.parse(a.text ?? "");
+  } catch {
+    return { ok: false, message: "not_json" };
+  }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return { ok: false, message: "not_json_object" };
+  }
+  return { ok: true, body: body as Record<string, unknown> };
 }
 
 export type ListOptions = Omit<PollOptions, "state">;
@@ -105,46 +240,47 @@ async function listAll(
   items: string,
   limit: number,
   maxItems: number,
-): Promise<{ items: unknown[]; error?: string }> {
+): Promise<Listed> {
   const base = normalizePdsUrl(options.pdsUrl);
   const maxPages = options.maxPages ?? DEFAULTS.maxPages;
   const maxBytes = options.maxPageBytes ?? DEFAULTS.maxPageBytes;
   const seen = new Set<string>();
   const out: unknown[] = [];
   let cursor: string | undefined;
-  for (let n = 0; n < maxPages; n++) {
+  for (let n = 0; n < maxPages;) {
+    if (options.signal?.aborted === true) return { items: out, error: "stopped" };
     const query = new URLSearchParams({ ...params, limit: String(limit) });
     if (cursor !== undefined) query.set("cursor", cursor);
-    const page = await getPage(options.fetch, `${base}/xrpc/${method}?${query}`, maxBytes);
-    if (!page.ok) return { items: out, error: page.message };
-    const list = page.body[items];
-    if (!Array.isArray(list)) return { items: out, error: `${method} page has no ${items} array` };
-    if (list.length > limit) {
+    const page = await getPage(options, `${base}/xrpc/${method}?${query}`, maxBytes);
+    if (!page.ok && options.shrink === true && page.message === "page_too_large" && limit > 1) {
+      limit = Math.floor(limit / 2);
+      continue;
+    }
+    n++;
+    if (!page.ok) {
       return {
         items: out,
-        error: `${method} page has ${list.length} items; the limit is ${limit}`,
+        error: page.message,
+        ...(page.status === undefined ? {} : { status: page.status }),
       };
     }
+    const list = page.body[items];
+    if (!Array.isArray(list)) return { items: out, error: "no_items_array" };
+    if (list.length > limit) return { items: out, error: "page_over_limit" };
     out.push(...list);
-    if (out.length > maxItems) {
-      return { items: out, error: `${method} gave more than ${maxItems} items` };
-    }
+    if (out.length > maxItems) return { items: out, error: "too_many_items" };
     const next = page.body.cursor;
     if (next === undefined) return { items: out };
-    if (typeof next !== "string" || next === "") {
-      return { items: out, error: `${method} cursor is not a non-empty string` };
-    }
-    if (seen.has(next)) return { items: out, error: `${method} repeated cursor ${next}` };
+    if (options.shrink === true && list.length === 0) return { items: out, error: "no_progress" };
+    if (typeof next !== "string" || next === "") return { items: out, error: "bad_cursor" };
+    if (seen.has(next)) return { items: out, error: "repeated_cursor" };
     seen.add(next);
     cursor = next;
   }
-  return { items: out, error: `${method} stopped after ${maxPages} pages` };
+  return { items: out, error: "too_many_pages" };
 }
 
-export function listCollection(
-  options: ListOptions,
-  did: string,
-): Promise<{ items: unknown[]; error?: string }> {
+export function listCollection(options: ListOptions, did: string): Promise<Listed> {
   return listAll(
     options,
     "com.atproto.repo.listRecords",
@@ -158,18 +294,24 @@ export function listCollection(
 async function readRepo(
   options: ListOptions,
   did: string,
-): Promise<{ records: FetchedRecord[] } | { error: string }> {
+): Promise<{ records: FetchedRecord[] } | { error: string; status?: number }> {
   const listed = await listCollection(options, did);
+  const failed = {
+    error: listed.error ?? "",
+    ...(listed.status === undefined ? {} : { status: listed.status }),
+  };
+  if (listed.status === 429 || listed.error === "stopped") return failed;
   const records: FetchedRecord[] = [];
   for (const r of listed.items) {
-    const { uri, cid, value } = (r ?? {}) as Record<string, unknown>;
-    if (typeof uri !== "string" || typeof cid !== "string" || value === undefined) {
-      return { error: "a record entry lacks uri, cid or value" };
+    if (!isSnapshotRecord(did, options.collection, r)) {
+      const uri = (r as { uri?: unknown } | null)?.uri;
+      const outside =
+        typeof uri === "string" && !uri.startsWith(`at://${did}/${options.collection}/`);
+      return { error: outside ? "record_outside_repo" : "bad_record_entry" };
     }
-    if (!uri.startsWith(`at://${did}/`)) return { error: `record ${uri} is not in repo ${did}` };
-    records.push({ uri, cid, value });
+    records.push({ uri: r.uri, cid: r.cid, value: r.value });
   }
-  return listed.error === undefined ? { records } : { error: listed.error };
+  return listed.error === undefined ? { records } : failed;
 }
 
 export function normalizePdsUrl(pdsUrl: string): string {
@@ -178,14 +320,12 @@ export function normalizePdsUrl(pdsUrl: string): string {
 }
 
 export async function pollRepos(options: PollOptions): Promise<PollResult> {
+  if (!isText(options.collection)) throw new Error("refused: the collection is empty");
   const errors: PollError[] = [];
   const pdsUrl = normalizePdsUrl(options.pdsUrl);
   const bound = options.state?.pdsUrl === pdsUrl && options.state.collection === options.collection;
   if (options.state !== undefined && !bound) {
-    errors.push({
-      stage: "state",
-      message: `the poll state is for ${options.state.pdsUrl} ${options.state.collection}; it is ignored`,
-    });
+    errors.push({ stage: "state", message: "state_mismatch" });
   }
   const previous = new Map(bound ? Object.entries(options.state?.repos ?? {}) : []);
   const failedBefore = new Map(bound ? Object.entries(options.state?.failures ?? {}) : []);
@@ -199,26 +339,23 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
     Number.MAX_SAFE_INTEGER,
   );
   let enumerated = listed.error === undefined;
+  let halted: PollResult["halted"] =
+    listed.status === 429 ? "rate_limited" : listed.error === "stopped" ? "stopped" : undefined;
   const entries = new Map<string, { rev: unknown; active: boolean }>();
   const stale = new Set<string>();
   for (const repo of listed.items) {
     const { did, rev, active } = (repo ?? {}) as Record<string, unknown>;
-    if (typeof did !== "string") {
-      errors.push({ stage: "listRepos", message: "a repo entry has no did string" });
+    if (!isDid(did)) {
+      errors.push({ stage: "listRepos", message: "bad_repo_entry" });
       enumerated = false;
       continue;
     }
     const entry = { rev, active: active !== false };
     const earlier = entries.get(did);
     if (earlier !== undefined && (earlier.rev !== entry.rev || earlier.active !== entry.active)) {
-      if (!stale.has(did)) {
-        errors.push({
-          stage: "listRepos",
-          did,
-          message: `${did} is listed twice with different entries`,
-        });
-      }
+      if (!stale.has(did)) errors.push({ stage: "listRepos", did, message: "listed_twice" });
       stale.add(did);
+      enumerated = false;
     }
     entries.set(did, entry);
   }
@@ -228,8 +365,18 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
   for (const [did, snap] of previous) {
     if (!enumerated || stale.has(did)) repos.set(did, snap);
   }
+  for (const did of enumerated ? [] : new Set([...previous.keys(), ...failedBefore.keys()])) {
+    if (entries.has(did)) continue;
+    stale.add(did);
+    const failed = failedBefore.get(did);
+    if (failed !== undefined) failures.set(did, failed);
+  }
   for (const [did, { rev, active }] of entries) {
-    if (stale.has(did)) continue;
+    if (stale.has(did)) {
+      const failed = failedBefore.get(did);
+      if (failed !== undefined) failures.set(did, failed);
+      continue;
+    }
     const kept = previous.get(did);
     if (!active) {
       repos.delete(did);
@@ -242,28 +389,35 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
       continue;
     }
     const failed = failedBefore.get(did);
+    if (halted === undefined && options.signal?.aborted === true) halted = "stopped";
+    if (halted !== undefined) {
+      stale.add(did);
+      if (kept !== undefined) repos.set(did, kept);
+      if (failed !== undefined) failures.set(did, failed);
+      continue;
+    }
     const again = failed !== undefined && failed.rev === rev;
     if (again && failed.wait > 0) {
-      errors.push({
-        stage: "listRecords",
-        did,
-        message: `skipped: rev ${failed.rev} failed ${failed.failures} times; next read in ${failed.wait} cycles`,
-      });
+      errors.push({ stage: "listRecords", did, message: "backoff_wait" });
       stale.add(did);
       failures.set(did, { ...failed, wait: failed.wait - 1 });
       if (kept !== undefined) repos.set(did, kept);
       continue;
     }
     const read =
-      typeof rev === "string" && rev !== ""
-        ? await readRepo(options, did)
-        : { error: "the repo entry has no rev string" };
+      typeof rev === "string" && rev !== "" ? await readRepo(options, did) : { error: "no_rev" };
     if ("error" in read) {
-      errors.push({ stage: "listRecords", did, message: read.error });
+      const stopped = read.error === "stopped" || options.signal?.aborted === true;
+      if (!stopped) errors.push({ stage: "listRecords", did, message: read.error });
       stale.add(did);
       if (kept !== undefined) repos.set(did, kept);
-      if (typeof rev === "string") {
-        const n = again ? failed.failures + 1 : 1;
+      if (stopped || read.status === 429) {
+        halted = stopped ? "stopped" : "rate_limited";
+        if (failed !== undefined) failures.set(did, failed);
+      } else if (typeof rev !== "string" || rev === "") {
+        if (failed !== undefined) failures.set(did, failed);
+      } else {
+        const n = again ? Math.min(failed.failures + 1, MAX_FAILURES) : 1;
         failures.set(did, { rev, failures: n, wait: Math.min(2 ** (n - 1), MAX_BACKOFF_CYCLES) });
       }
     } else {
@@ -271,6 +425,7 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
       fresh.add(did);
     }
   }
+  if (options.signal?.aborted === true) halted = "stopped";
   const dids = [...repos.keys()].sort();
   return {
     records: [...fresh].sort().flatMap((did) => repos.get(did)?.records ?? []),
@@ -278,6 +433,7 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
     complete: enumerated,
     fresh: [...fresh].sort(),
     stale: [...stale].sort(),
+    ...(halted === undefined ? {} : { halted }),
     state: {
       pdsUrl,
       collection: options.collection,

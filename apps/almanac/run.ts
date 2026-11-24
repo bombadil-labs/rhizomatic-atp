@@ -1,6 +1,7 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { AtReader, CLAIM_NSID, pollRepos, type PollState } from "../../src/index.js";
+import { CLAIM_NSID, pollRepos, type PollState } from "../../src/index.js";
 import { almanac, viewRecords } from "./almanac.js";
+import { primed } from "./cycle.js";
+import { loadState, saveState } from "./loop.js";
 
 const args = process.argv.slice(2);
 const at = args.indexOf("--state");
@@ -13,19 +14,29 @@ if (pdsUrl === undefined || (at !== -1 && statePath === undefined)) {
   );
   process.exit(2);
 }
-const state =
-  statePath !== undefined && existsSync(statePath)
-    ? (JSON.parse(readFileSync(statePath, "utf8")) as PollState)
-    : undefined;
+let state: PollState | undefined;
+try {
+  state = statePath === undefined ? undefined : loadState(statePath);
+} catch {
+  process.stderr.write("state_unreadable: the --state file is not a poll state\n");
+  process.exit(2);
+}
 const polled = await pollRepos({
   fetch,
   pdsUrl,
   collection: CLAIM_NSID,
   ...(state === undefined ? {} : { state }),
 });
-if (statePath !== undefined) writeFileSync(statePath, JSON.stringify(polled.state));
+if (statePath !== undefined) {
+  try {
+    saveState(statePath, polled.state);
+  } catch {
+    process.stderr.write("state_save_failed\n");
+    process.exitCode = 1;
+  }
+}
 for (const e of polled.errors) process.stderr.write(`poll error (${e.stage}): ${e.message}\n`);
-const reader = new AtReader();
+const reader = primed(state, pdsUrl);
 const report = reader.observe(polled.records, {
   complete: polled.complete,
   fresh: polled.fresh,

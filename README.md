@@ -107,8 +107,7 @@ A property test checks this with random records.
   ignored.
 - `state` keeps, for each repository, the last revision that was read with success and that
   snapshot. An empty snapshot is kept too.
-- A repository whose `rev` equals the kept `rev` is not read again. A quiet cycle costs only the
-  `listRepos` pages.
+- A repository whose `rev` equals the kept `rev` is not read again.
 - Any other `rev` causes a read, also a lower one. A successful read replaces the kept revision,
   so a rollback is kept as the new revision.
 - The result lists `fresh` DIDs (read now or unchanged) and `stale` DIDs (read failed, or listed
@@ -118,13 +117,47 @@ A property test checks this with random records.
   and the count. The next read waits 1, 2, 4, ... cycles, at most 32. A new `rev` is read at once.
   The repository stays `stale` while it waits.
 - A repository listed with `active: false` is not read. It is `fresh` with no records.
+- A listing entry whose `did` is not a valid DID, or one DID listed twice with different entries,
+  makes the listing incomplete. So the cycle publishes and deletes nothing.
+- A repository entry with an empty `rev` is a failed read. It keeps the old snapshot and the
+  saved failure and wait.
+- The poll checks only the AT envelope of each listed record: a URI `at://<did>/<collection>/<rkey>`
+  of the requested repository and collection, with a valid record key of up to 512 characters and
+  at most 8,192 characters in all, a CID that `checkCid` accepts (`b` and `a-z2-7`, at most 128
+  characters, the same rule as admission), and a value nested at most 1,000 levels deep.
+- An entry that fails the envelope check fails the read of that repository. Nothing is dropped. The
+  old snapshot stays, the repository is `stale`, the failure is counted, and the new `rev` is not
+  saved.
+- The bridge's own claim limits, such as the 512-byte URI bound, apply only when the reader admits
+  a claim. A record that is not an admissible claim is simply not a claim. It never fails the read.
+- The poller saves only what `loadState` accepts. Both use the same check, `isPollState`.
+- Every request, read or write, goes through one function, `request`. It refuses redirects, applies
+  the deadline (30 seconds by default, `deadlineMs`), the stop signal and the byte bound. A request
+  past its deadline is the error `timeout`.
+- Once the headers have arrived, the HTTP status is kept, also when the body then times out or
+  fails. So a 401 or a 429 with a stalled body still counts as a 401 or a 429.
+- A stop is never a repository failure. A read cut short by a stop leaves the saved failure and
+  wait as they were.
 - `complete` is true when the listing was read to the end. Pass `complete`, `fresh` and `stale`
   to the reader.
 - After a failed listing, repositories that were not listed stay in `state`.
 - It follows cursors through empty pages. It stops on a repeated cursor and reports it.
 - Each page is bounded in bytes (4,000,000 by default) and in items (the requested limit).
 - It reports HTTP errors, non-JSON pages, malformed pages and records outside their repository.
+- Each error message is a fixed code, such as `http_500`, `not_json` or `repeated_cursor`. It
+  holds no URL, cursor, record URI or exception text.
+- Reads use `redirect: "manual"`. A 3xx is the error `redirect_refused`. A redirected listing is
+  incomplete, so the cycle publishes nothing.
 - A failed repository read gives no partial snapshot.
+- An HTTP 429 on any page halts the poll, before the page items are checked. No further repository
+  is read in that cycle. The result says `halted: "rate_limited"`.
+- The 429 and the repositories left unread do not count as failures.
+- `options.signal` stops the poll the same way, as `halted: "stopped"`. A page in flight is cut
+  short, and no new page is read. A poll that sees the signal always says `stopped`.
+- An empty `collection` is refused before any request.
+- Unread repositories are `stale`. They keep their old snapshot, failure count and backoff wait.
+  The next poll reads them.
+- After an incomplete listing, a known repository that was not listed is also `stale`.
 
 ### Credentials
 
@@ -144,7 +177,8 @@ A property test checks this with random records.
   frozen, so an assignment at run time cannot move it. Every write goes to `session.origin`.
 - Every request that carries a credential uses `redirect: "manual"`. A 3xx status or an
   `opaqueredirect` response is the failure `redirect_refused`. No redirect is followed.
-- The response must give a valid DID, a valid handle and two non-empty tokens.
+- The response must give a valid DID, a valid handle and two tokens of printable ASCII with no
+  space.
 - A response whose DID or handle holds the password or a token is refused as `login_echo`.
 - The tokens and the password are kept outside the object, in a module `WeakMap`.
   `JSON.stringify`, `String` and `util.inspect` do not show them.
@@ -153,21 +187,85 @@ A property test checks this with random records.
 
 `new Publisher(session, collection)` writes one collection of the session's own repository.
 
-- `adopt()` lists that collection. It accepts a listed record only when its URI is exactly
-  `at://<session DID>/<collection>/<valid rkey>`. It counts the others as ignored.
-- It deletes only rkeys that it adopted or wrote itself.
+- `reconcile(fetch, next)` lists that collection on the PDS every time. It keeps no memory of
+  what the PDS holds. It reconciles against the listing.
+- It counts a listed record only when its URI is exactly `at://<session DID>/<collection>/<valid
+rkey>`. It ignores the others and never deletes them.
 - The almanac owns its view collection wholly. A record there that the current run does not
   produce is stale, and the almanac deletes it.
-- It refuses a whole batch, and sends nothing, when a record's `$type` is not its collection,
-  an rkey is not valid or appears twice, or a delete names an rkey it does not own.
-- `reconcile(fetch, next)` adopts when it must, applies `writesNeeded`, and publishes. It sends
-  one `putRecord` per put and one `deleteRecord` per delete.
-- It keeps what the repository holds in memory only. After any failed write it forgets it. The
-  next `reconcile` lists the repository again, so a failed write is sent again.
-- A 401, `ExpiredToken` or `InvalidToken` marks the session expired. This is decided before the
-  error name is checked for display. The rest of the batch is
-  `pending`, and later batches are refused. There is no refresh: a long-running process must log
-  in again.
+- It refuses the whole call, and sends nothing, when a record's `$type` is not its collection, an
+  rkey is not valid, or a record is larger than the record bound.
+- Every write is conditional. A `putRecord` carries `swapRecord`: the CID just listed, or `null`
+  for an rkey that must not exist yet. A `deleteRecord` carries the CID just listed.
+- So a write that arrives late cannot overwrite newer content. The PDS refuses it with
+  `InvalidSwap`.
+- It sends its deletes before its puts. So an interrupted batch leaves fewer records, never more.
+- A refused swap is an HTTP 400 whose error name is exactly `InvalidSwap`, read before the name is
+  checked for display. It skips that key as `swap_refused`. The other writes go on. Any other
+  status keeps its own handling, whatever its error name.
+- Any other failed write (network, timeout, 401 after a refresh, 429, 5xx) stops the batch. The
+  rest is `pending`. The next cycle lists again and repairs what is missing or wrong.
+- A failed listing is `list_failed`. Nothing is written, and nothing is deleted.
+- The listing has the session's deadline. The stop signal cuts short the listing and a write in
+  flight, and it is checked before each write. After a stop, no further write is sent.
+- The listing of its own views cannot lock itself out. It asks for 50 records a page. A page over
+  the byte bound is asked again with half the limit, down to 1. Only one record that alone exceeds
+  the page bound fails the listing.
+- The listing accepts up to twice the record bound plus 100 records, so it can read the old and
+  the new records of an interrupted batch. It follows short pages to the end. An empty page that
+  carries a cursor is a failure, because it makes no progress.
+- So the publisher can always list what it published. It refuses a call with more records than
+  its bound. The almanac publishes at most 9,999 subjects and counts the rest in the index as
+  `subjectsTruncated`.
+
+#### What the publisher guarantees
+
+- The publisher is a reconciler with one writer per account. Two publishers on one account are
+  not supported.
+- After any failure, the first later cycle that completes makes the published views equal to the
+  computed views.
+- Between those two points, a view can be missing or old. After a write that timed out and
+  committed late, a view can be wrong for up to one cycle.
+- An incomplete account listing never causes a delete or a write.
+- A repository that cannot be read keeps its last saved records in force. Its claims give no
+  current answer, its negations hold, and its opt-in holds. A view whose only claim is in such a
+  repository stays, with that claim marked `stale`.
+- A repository that was never read with success contributes nothing. So with a new or deleted
+  state file, a view can be missing until that repository is read.
+- A record that the PDS refuses to change (`InvalidSwap` every time) stays as it is. Every cycle
+  line has the code `swap_refused` and names up to 20 such keys, then counts the rest. All other views still converge, and the loop keeps
+  its normal interval for such a cycle.
+- A 401, `ExpiredToken` or `InvalidToken` is an expired access token. This is decided before the
+  error name is checked for display. A 429 is never an expired token, whatever its name.
+- On an expired access token, the session calls `com.atproto.server.refreshSession` once. Then it
+  sends the request once more with the new token. It never loops.
+- Each token pair has a generation number. Refresh is keyed on the generation, not on the token
+  text.
+- One generation has at most one refresh. It is registered before the request is sent. Requests
+  that see expiry at the same time share it.
+- A request that sees expiry for an older generation does not refresh. It waits for any refresh in
+  flight, then retries with the newest pair.
+- An expiry seen for an older generation never expires the session.
+- The refresh goes only to the session origin, with the refresh token and `redirect: "manual"`.
+- Login, refresh and every write have a deadline, 30 seconds by default (`deadlineMs` at login).
+  Past it the failure is `login_timeout`, `write_timeout` or `refresh_timeout`. A refresh that
+  times out expires the session and releases every request that waits for it.
+- The refresh response passes the same check as the login response. A token that occurs in the
+  session's DID or handle is refused as `refresh_echo`.
+- The new pair replaces the old pair. The last four retired pairs are kept only to drop error
+  names that contain them.
+- Before each attempt, a request waits for a refresh of the current generation that is in flight.
+  So no request is sent with a pair whose refresh is pending.
+- When the refresh fails, or the retry is expired again, the session is expired for good. The
+  failure is `session_expired`. Its `reason` holds the refresh code, such as `refresh_rejected HTTP 400 ExpiredToken`.
+- A refresh that completes after the session expired reports `session_expired`, not success.
+- After that, the rest of the batch is `pending`, and later calls are refused. The caller logs in again.
+- The session keeps the password only to scan error names for it. It never uses it to log in again.
+- An HTTP 429 on a write stops the batch. The rest is `pending`.
+- `refreshSession(session, fetch)` refreshes on demand. `call(session, fetch, nsid, body)` sends one
+  authenticated request with the same rules.
+- The injected `fetch` must not call back into the same session. A fetch that awaits a refresh of
+  its own session never settles.
 
 ### AT JSON
 
@@ -205,8 +303,9 @@ each part.
 - A version once seen as deleted stays unpublished for good, also when its URI is used again.
 - A subject whose only claims are deleted has no view record. It leaves the index.
 - A claim about an account, when the account has not opted in. A claim whose `subject` is a DID
-  other than its author is published only while that DID has at least one live, valid claim
-  record of its own, dated at or before `now`. A negation of that record does not revoke the
+  other than its author is published only while that DID has at least one live or stale, valid
+  claim record of its own, dated at or before `now`. A stale opt-in holds, because a repository
+  that cannot be read has not withdrawn it. A negation of that record does not revoke the
   opt-in: no other account can opt someone in or out.
 - Such a claim is withheld from the answers and the claims list. Its negations do not count. The
   index counts withheld claims in `withheld`, as a number only.
@@ -250,16 +349,22 @@ Each record stays within 100,000 encoded bytes, and the bound is deterministic:
 
 ### The cycle
 
-`runCycle({fetch, session, now, state})` in `apps/almanac/cycle.ts` does one round: poll,
+`runCycle({fetch, session, now, state, signal})` in `apps/almanac/cycle.ts` does one round: poll,
 `observe`, `almanac`, `viewRecords` and `Publisher.reconcile`. It writes the view records to the
 session's own repository, in the collection `VIEW_NSID`. It polls `session.origin`.
 
 - When `listRepos` was not read to the end, it publishes nothing and deletes nothing. The result
   says `skipped: "listing_incomplete"`. This covers a cold start too.
+- A halted poll publishes nothing either. The result says `skipped: "rate_limited"` or `"stopped"`.
+- Without a session, pass `pdsUrl`. The cycle then writes nothing. `planned` lists the puts and
+  deletes it would make, compared with the views of its previous cycle.
+- A state with no reader, as after a restart, gets a new reader. That reader first observes every
+  record in the saved snapshots of the same PDS. So a stale repository's last negations stay in
+  force.
 - A stale repository does not stop publication. Its claims give no current answer, its
   negations stay in force, and the index names it in `staleRepos`.
-- It keeps no "last published" map on disk. Only the poll state may be saved. At start, and after
-  any failed write, it reads the view collection again.
+- It keeps no "last published" map, on disk or in memory. Only the poll state may be saved. Each
+  cycle that publishes reads the view collection again.
 - Its errors are fixed codes, such as `poll_listRecords_failed <did>`. They hold no server message text: only fixed codes, HTTP statuses and vetted plain error names.
 - It reports a rejected record once per URI and CID per process. `state.rejections` counts the
   rest.
@@ -267,9 +372,103 @@ session's own repository, in the collection `VIEW_NSID`. It polls `session.origi
   timings.
 - The almanac's own repository is not excluded from the poll. The poll reads only `CLAIM_NSID`,
   so view records never become claims.
+- A quiet cycle costs the `listRepos` pages and the pages of the almanac's own view collection. It
+  writes nothing.
 - A publish changes the almanac repository's `rev`. So the cycle after a publish costs one more
-  `listRecords` request, for the almanac's own repository. Only the cycle after that costs the
-  `listRepos` pages alone.
+  `listRecords` request, for the almanac's own claims.
+
+## The serve loop
+
+`npm run serve` runs the cycle on an interval. `serveLoop` in `apps/almanac/loop.ts` is the loop.
+`serve.ts` only reads the arguments.
+
+Arguments:
+
+- `--env <file>` names the credential file. It holds `ATP_IDENTIFIER`, `ATP_APP_PASSWORD` and
+  `ATP_PDS_URL`, one `KEY=value` per line. Lines that start with `#` are ignored.
+- `--no-publish --pds <url>` reads and computes only. It needs no credentials and logs in to nothing.
+- `--state <file>` keeps the poll state between runs. It is required when publishing, so a
+  publishing reader never starts cold while a saved snapshot could exist. A state file the loader refuses, also one
+  that parses but cannot be written back, stops the process with exit 2. Delete the file to start
+  again.
+- `--interval <seconds>` sets the wait between cycles: 1 to 86,400. The default is 60.
+- `--max-rps <n>` caps all requests, reads and writes, at n per second: 0.1 to 50. The default is 5.
+- A flag with no value or an empty value, a flag given twice, or any other argument stops the
+  process with exit 2.
+  The error does not repeat the argument.
+
+The credential file:
+
+- The loop refuses a file inside a git working tree. A symlink is followed first, so a link that
+  points into a git tree is refused too.
+- It opens the file once. Every check after that reads the open descriptor.
+- It refuses anything that is not a regular file, such as a directory or a FIFO.
+- It refuses a file with any group or other permission bit. Use `chmod 600`. Windows skips this check.
+- It never prints a value from the file. Its errors name only the line number or the key.
+
+Each cycle:
+
+- `--no-publish` mode does not read the almanac repository. The first cycle lists every record as
+  a put. Later cycles list only changes. It prints rkeys and sizes, never record bodies.
+- Cycles never overlap. A cycle longer than the interval is followed at once.
+- The interval and the rate cap use a monotonic clock. A wall-clock step does not change a wait.
+- A failed cycle writes one line with a fixed code. Then the wait doubles each time. The wait is
+  at most 10 minutes, but never shorter than the interval. A success resets it.
+- On HTTP 429 the loop waits at least the `Retry-After` time, bounded the same way. `Retry-After`
+  counts only as whole seconds or as an IMF-fixdate. Any other value counts as absent.
+- A stop signal also ends a wait of the rate cap. After a stop, the rate cap sends no new request.
+- When the session cannot refresh, the next cycle reads the credential file again and logs in.
+- A new login must reach the same PDS and the same account as the first one. The PDS URL from the
+  credential file is compared before anything is sent. The DID is compared after the login.
+  Otherwise the process stops with `login_changed` and exit 1. A login by DID that the PDS answers
+  with another DID stops the same way. A changed credential file needs a restart.
+- A login refused with HTTP 401 stops the process with `login_rejected` and exit 1. It is not tried
+  again, because a real PDS may lock the account. A network error or a 5xx backs off.
+- The state file is written to a temporary file with a unique name, synced, and renamed. A failed
+  save removes the temporary file. The next cycle saves again.
+- SIGINT or SIGTERM stops the loop. A read in flight is cut short and no new page is read. A cycle stopped
+  during its reads publishes nothing. In a publish under way, writes not yet sent are not sent.
+  They fail, and the next run repairs them.
+- Then the loop saves the state and the process exits 0. When that last save failed, it exits 1 with
+  `state_save_failed`, unless a later cycle returned to the state on disk. Send the signal to the node process. `npx` does not pass it on.
+- Each cycle prints one line: time, code, requests by method (the login too), the puts and deletes
+  that succeeded, stale repositories, errors, duration and the next wait. A quiet cycle writes zero
+  records.
+
+Limits:
+
+- After a restart, the reader holds only the records in the saved snapshots, so negations in them
+  stay in force. It loses versions that were replaced or deleted before the save. Their `replaced`
+  and `gone` lines leave the views, so the first cycle can rewrite those views.
+- After a restart, a version that was deleted before the save can be published again if the same
+  URI and CID come back.
+- `Retry-After` is the only rate-limit header read. Other headers are ignored.
+- The saved state is one JSON document of at most about 500 MB. A larger network needs a real
+  store.
+
+## Seed claims
+
+`npm run seed -- --file <seeds.json> --env <file>` writes claims to the logged-in account's own
+repository, as `pub.rhizomatic.claim` records.
+
+- The file is a JSON array of `{subject, key, value, source?}`. `apps/almanac/seeds.example.json`
+  is an example.
+- Every seed is validated first. One invalid seed, or two seeds for one subject and key, stops the
+  run before any write. `writeSeeds` validates its input itself and takes no rkey from the caller.
+- `--dry-run` validates and prints. It needs no credentials.
+- The rkey is `seed.` and 32 hex digits of a SHA-256 of the subject and key. It is stable.
+- A record at a seed rkey is the seed's own only when its `$type` is `pub.rhizomatic.claim` and its
+  subject and key match. Any other record there is not touched. That seed is refused as
+  `seed_rkey_occupied`, and the run exits 1.
+- A valid claim with the same content is not written again. `createdAt` is not compared, so a later
+  run does not rewrite it.
+- A record with the same subject and key that is not a valid claim, such as one with a bad
+  `createdAt`, is rewritten.
+- A new seed is written with `createRecord`. A changed seed is written with `putRecord` and
+  `swapRecord` set to the CID it read. Its `createdAt` is the time of that run.
+- The writer never deletes. It writes only seed rkeys in the claim collection. Removing a seed
+  from the file leaves its record in place.
+- It stops at the first failed write and names its rkey. The rest are reported as not attempted.
 
 ## Local rehearsal
 
@@ -286,6 +485,10 @@ contacted. All data goes in a temporary directory that is removed at the end.
   claim, a record replaced in place, two invalid records, a withheld claim about an account,
   and quiet cycles.
 - It injects two faults: a failed `listRepos` at cold start, and one failed repository read.
+- A second part seeds two claims twice. The second run writes nothing.
+- Then it runs the serve loop for three cycles with a fake clock. The first write gets a fake
+  `ExpiredToken`. The loop refreshes against the real PDS and retries with the new token.
+- Then it restarts the loop from the saved state. The restart reads no claim repository again.
 - It prints request counts and times per cycle.
 
 `test/rehearsal.test.ts` runs the same scenario with assertions. It takes about 6 seconds, so
@@ -307,17 +510,23 @@ What the rehearsal does not prove:
 - `npm run poll -- <pds-url> [--state <file>] [alias-trusted-did ...]`: poll a PDS and print
   the view records. `--state` keeps the poll state in a JSON file between runs.
   The command exits 1 when the poll reported an error.
+- `npm run serve -- (--env <file> --state <file> | --no-publish --pds <url> [--state <file>]) [--interval <s>] [--max-rps <n>]`:
+  run the serve loop.
+- `npm run seed -- --file <seeds.json> (--env <file> | --dry-run)`: write seed claims.
 
 ## What is not built
 
 - Only one PDS. No relay, no Jetstream, no firehose, no accounts hosted elsewhere.
 - Writes exist, and are tested only against a local PDS. No real account publishes views yet.
+- `npm run serve` and `npm run seed` have not run against a real PDS.
 - The `npm run poll` command still only prints view records. It does not log in or publish.
-- No session refresh. A long-running process must log in again after its token expires.
+- The local PDS has no rate limits. The 429 handling is tested only with a fake server.
 - No signature bridging. A repository commit is not treated as a delta signature.
-- The bridge does not check that a CID matches the record bytes.
+- The bridge does not check that a CID matches the record bytes. A PDS can serve another body under
+  a CID the reader has seen, and a restarted reader may admit that body.
 - Without signatures, a PDS that lies in both the listing and the URI can attribute a claim to another DID.
 - No negation trust. Any author may negate any claim. There is no reader option to limit it.
-- The CLI does not keep the reader between runs. So it shows no `replaced` or `gone` history, and a
-  stale repository's records are not shown at all.
+- When `npm run poll` cannot save its state file, it prints `state_save_failed` and exits 1.
+- The `poll` CLI keeps no reader between runs. With `--state`, it primes its reader from the saved
+  snapshots, as `serve` does. It shows no `replaced` or `gone` history from earlier runs.
 - The Lexicon schemas are not published yet. No `_lexicon` DNS record exists for `rhizomatic.pub`.

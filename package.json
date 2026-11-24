@@ -8,6 +8,8 @@
     "check": "prettier --check . && eslint . && tsc --noEmit && vitest run",
     "test": "vitest run",
     "poll": "tsx apps/almanac/run.ts",
+    "serve": "tsx apps/almanac/serve.ts",
+    "seed": "tsx apps/almanac/seed.ts",
     "rehearse": "tsx apps/almanac/rehearse.ts",
     "test:rehearsal": "vitest run test/rehearsal.test.ts"
   },
