@@ -102,10 +102,8 @@ describe("the rehearsal against two local PDSes that share one PLC", () => {
     expect(step("cycle 1").index?.staleRepos).toEqual([]);
   });
 
-  it("the index lists both sources as complete and no DID claimed twice", () => {
-    expect(step("cycle 1").index?.sources).toEqual(
-      r.sources.map((url) => ({ url, status: "complete" })),
-    );
+  it("the index lists both source URLs and no DID claimed twice", () => {
+    expect(step("cycle 1").index?.sources).toEqual(r.sources);
     expect(step("cycle 1").index?.claimedTwice).toEqual([]);
   });
 

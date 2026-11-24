@@ -110,6 +110,8 @@ export interface PollResult {
   readonly errors: readonly PollError[];
   readonly complete: boolean;
   readonly listed: readonly string[];
+  readonly inactive: readonly string[];
+  readonly skipped: readonly string[];
   readonly fresh: readonly string[];
   readonly stale: readonly string[];
   readonly halted?: "rate_limited" | "stopped";
@@ -128,6 +130,7 @@ export interface PollOptions {
   readonly shrink?: boolean;
   readonly signal?: AbortSignal;
   readonly deadlineMs?: number;
+  readonly skip?: ReadonlySet<string>;
 }
 
 export const LIST_REPOS_LIMIT = 1000;
@@ -233,7 +236,7 @@ async function getPage(options: ListOptions, url: string, maxBytes: number): Pro
   return { ok: true, body: body as Record<string, unknown> };
 }
 
-export type ListOptions = Omit<PollOptions, "state">;
+export type ListOptions = Omit<PollOptions, "state" | "skip">;
 
 async function listAll(
   options: ListOptions,
@@ -329,8 +332,12 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
   if (options.state !== undefined && !bound) {
     errors.push({ stage: "state", message: "state_mismatch" });
   }
-  const previous = new Map(bound ? Object.entries(options.state?.repos ?? {}) : []);
-  const failedBefore = new Map(bound ? Object.entries(options.state?.failures ?? {}) : []);
+  const unskipped = <T>(m: { readonly [did: string]: T } | undefined) =>
+    new Map(
+      bound ? Object.entries(m ?? {}).filter(([did]) => options.skip?.has(did) !== true) : [],
+    );
+  const previous = unskipped(options.state?.repos);
+  const failedBefore = unskipped(options.state?.failures);
   const failures = new Map<string, RepoFailure>();
   const listed = await listAll(
     options,
@@ -373,7 +380,12 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
     const failed = failedBefore.get(did);
     if (failed !== undefined) failures.set(did, failed);
   }
+  const skipped = new Set<string>();
   for (const [did, { rev, active }] of entries) {
+    if (options.skip?.has(did) === true) {
+      skipped.add(did);
+      continue;
+    }
     if (stale.has(did)) {
       const failed = failedBefore.get(did);
       if (failed !== undefined) failures.set(did, failed);
@@ -434,6 +446,11 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
     errors,
     complete: enumerated,
     listed: [...entries.keys()].sort(),
+    inactive: [...entries]
+      .filter(([, e]) => !e.active)
+      .map(([did]) => did)
+      .sort(),
+    skipped: [...skipped].sort(),
     fresh: [...fresh].sort(),
     stale: [...stale].sort(),
     ...(halted === undefined ? {} : { halted }),

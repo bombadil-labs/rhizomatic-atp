@@ -114,7 +114,7 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
     {
       staleRepos: polled.stale.filter(isDid),
       withheld: withheldCount(reader, options.now),
-      sources: polled.sources,
+      sources: polled.sources.map((x) => x.url),
       claimedTwice: polled.claimedTwice,
     },
   );

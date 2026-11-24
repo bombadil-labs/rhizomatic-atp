@@ -179,15 +179,27 @@ A property test checks this with random records.
 
 Who speaks for a DID:
 
-- A DID belongs to the first source in the list that lists it. That pin is saved in the state.
+- A DID belongs to the first source in the list that lists it as active. That pin is saved in
+  the state.
+- An entry with `active: false` does not count as listing the DID. It never makes a pin.
 - New pins are made only in a poll where every source listed its accounts to the end. So a
   source that fails for one cycle cannot lose its accounts to a later source.
 - A pin holds against the order. A DID pinned to the second source stays there when the first
   source lists it later.
-- When another source also lists a pinned DID, its records for that DID are ignored. The DID is
-  reported in `claimedTwice`.
-- A pin is dropped only when its source lists its accounts to the end without that DID. The
-  next source that lists the DID then gets the pin.
+- When another source also lists a pinned DID as active, the DID is reported in `claimedTwice`.
+  A second source that lists it inactive is not a conflict.
+- A source does not read a DID that another source speaks for. It sends no `listRecords` for
+  that DID and keeps no snapshot of it.
+- A pin is dropped when its source lists its accounts to the end without that DID.
+- A pin is also dropped when its source lists the DID inactive, in a poll where every source is
+  complete. The next source that lists the DID as active then gets the pin. So an account that
+  moves to another source speaks from its new source after one complete poll.
+- When the pin moves to a source that skipped the DID in that poll, that source is polled once
+  more. Its `listRepos` pages are read again.
+- While its pinned source lists it inactive and another source is incomplete, the pin holds and
+  the DID is `stale`.
+- A DID that every source lists inactive has no pin. It is `fresh` with no records, as an
+  inactive account is on one PDS.
 - Only the pinned source decides whether a DID is `fresh` or `stale`. A failed read on another
   source changes nothing.
 - The DID document is not checked. A source is trusted for each account it lists first.
@@ -367,10 +379,10 @@ It also copies each negation of an alias claim onto the mapping delta, with the 
 ### View records
 
 `viewRecords(views, facts?)` gives one `index` record and one record for each subject. With
-`facts`, the index also has `sources` (each URL with its status), `staleRepos` (the DIDs whose
-last read failed), `claimedTwice` (the DIDs that a second source also lists) and `withheld`.
-A cycle publishes only when every source is complete, so a published index shows every source
-as `complete`. The rkey of a
+`facts`, the index also has `sources` (the source URLs), `staleRepos` (the DIDs whose
+last read failed), `claimedTwice` (the DIDs that a second source also lists as active) and `withheld`.
+A cycle publishes only when every source is complete, so the index
+holds no status. The cycle line names a failed source. The rkey of a
 subject is `s.` and the subject, with each byte outside `A-Za-z0-9._:-` written as `~XX`. Distinct
 subjects get distinct rkeys. The same snapshots give the same JSON bytes, however the reads were
 split or ordered.
@@ -499,8 +511,8 @@ Limits:
 - `Retry-After` is the only rate-limit header read. Other headers are ignored.
 - The saved state is one JSON document of at most about 500 MB. A larger network needs a real
   store.
-- A source still reads and saves the records of a DID that another source speaks for. They are
-  not used. A source that lists many such DIDs costs requests and state size.
+- In the first poll that sees a new DID on two sources, both sources read it. From the next poll,
+  only the pinned source reads it.
 
 ## Seed claims
 
@@ -584,6 +596,15 @@ What it means:
 - We did not test a real appview. Whether one serves `pub.rhizomatic.almanac.view` records is not
   known from this test.
 - An agent that asks PDS two directly reads the view.
+
+A dated observation, not a guarantee:
+
+- On 2026-11-23, one unauthenticated `com.atproto.repo.getRecord` request went to a production
+  PDS of the same software family.
+- It asked for a public record in a repository hosted on another PDS.
+- The PDS answered HTTP 400 `InvalidRequest`, "Could not find repo". Its AppView answered the same.
+- So an agent whose tool always asks its own PDS may not be able to read a view stored on another
+  PDS, and where the views must be hosted depends on the readers' PDS and AppView.
 
 What the rehearsal does not prove:
 

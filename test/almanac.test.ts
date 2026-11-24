@@ -729,13 +729,13 @@ describe("what the almanac will not publish", () => {
     const records = viewRecords(almanac(read(FIRST_SNAPSHOT), { now: NOW }), {
       staleRepos: [FERN],
       withheld: 0,
-      sources: [{ url: "https://pds.example", status: "complete" }],
+      sources: ["https://pds.example"],
       claimedTwice: [FERN],
     });
     const index = JSON.parse(records.get("index") ?? "{}");
     expect(index.staleRepos).toEqual([FERN]);
     expect(index.withheld).toBe(0);
-    expect(index.sources).toEqual([{ url: "https://pds.example", status: "complete" }]);
+    expect(index.sources).toEqual(["https://pds.example"]);
     expect(index.claimedTwice).toEqual([FERN]);
   });
 });

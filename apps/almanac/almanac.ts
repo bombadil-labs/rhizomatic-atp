@@ -333,7 +333,7 @@ export const INDEX_RKEY = "index";
 export interface IndexFacts {
   readonly staleRepos: readonly string[];
   readonly withheld: number;
-  readonly sources: readonly { readonly url: string; readonly status: string }[];
+  readonly sources: readonly string[];
   readonly claimedTwice: readonly string[];
 }
 
@@ -411,7 +411,7 @@ function indexRecord(
     ...(facts === undefined
       ? {}
       : {
-          sources: facts.sources.map(({ url, status }) => ({ url, status })),
+          sources: [...facts.sources],
           staleRepos: stale.slice(0, s),
           ...(s < stale.length ? { staleReposTruncated: stale.length - s } : {}),
           claimedTwice: twice.slice(0, c),

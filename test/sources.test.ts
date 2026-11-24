@@ -479,6 +479,179 @@ describe("rule 4: who speaks for a DID", () => {
   });
 });
 
+describe("account migration: an inactive listing does not hold a pin", () => {
+  const moveTo = (from: FakePds, to: FakePds, did: string) => {
+    to.repos.set(did, new Map(from.repos.get(did)));
+    to.revs.set(did, 500);
+    from.inactive.add(did);
+    from.revs.set(did, 501);
+  };
+  const claimLines = (pds: FakePds) =>
+    viewOf(pds, "topic:x")?.keys[0]?.claims.map((c) => [c.value, c.source]);
+
+  it.each([
+    ["from source one to source two", ONE, TWO],
+    ["from source two to source one", TWO, ONE],
+  ])(
+    "an account that moves %s speaks from its new source after one complete poll; its claims stay; no conflict",
+    async (_, from, to) => {
+      const n = net();
+      const [old, next] = from === ONE ? [n.one, n.two] : [n.two, n.one];
+      old.claim(A, "r1", "topic:x", "moving");
+      const session = await login(n.two, TWO);
+      const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+      expect(first.state.poll?.pins[A]).toBe(from);
+      moveTo(old, next, A);
+      const moved = await runCycle({
+        fetch: n.fetch,
+        session,
+        sources: [ONE, TWO],
+        now: NOW,
+        state: first.state,
+      });
+      expect(moved.skipped).toBeUndefined();
+      expect(moved.state.poll?.pins[A]).toBe(to);
+      expect(moved.claimedTwice).toEqual([]);
+      expect(moved.stale).toEqual([]);
+      expect(claimLines(n.two)).toEqual([["moving", "live"]]);
+      expect(moved.state.poll?.sources[to]?.repos[A]).toBeDefined();
+      expect(moved.state.poll?.sources[from]?.repos[A]).toBeUndefined();
+      const quiet = await runCycle({
+        fetch: n.fetch,
+        session,
+        sources: [ONE, TWO],
+        now: NOW,
+        state: moved.state,
+      });
+      expect(quiet.claimedTwice).toEqual([]);
+      expect(quiet.state.poll?.pins[A]).toBe(to);
+      expect(claimLines(n.two)).toEqual([["moving", "live"]]);
+    },
+  );
+
+  it("a DID that the other source lists inactive is not claimed twice", async () => {
+    const n = net();
+    n.one.claim(A, "r1", "topic:x", "one says");
+    n.two.claim(A, "r1", "topic:x", "old copy");
+    n.two.inactive.add(A);
+    const session = await login(n.two, TWO);
+    const r = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    expect(r.state.poll?.pins[A]).toBe(ONE);
+    expect(r.claimedTwice).toEqual([]);
+    expect(viewOf(n.two, "topic:x")?.keys[0]?.latest?.value).toBe("one says");
+  });
+
+  it("a DID inactive on its pinned source while the other listing is incomplete: nothing is published and the pin holds", async () => {
+    const n = net();
+    n.one.claim(A, "r1", "topic:x", "moving");
+    const session = await login(n.two, TWO);
+    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    moveTo(n.one, n.two, A);
+    n.two.fault = (m) => (m.endsWith("listRepos") ? reply(500, {}) : undefined);
+    n.two.sent.length = 0;
+    const blocked = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: first.state,
+    });
+    expect(blocked.skipped).toBe("listing_incomplete");
+    expect(writes(n.two)).toBe(0);
+    expect(blocked.state.poll?.pins[A]).toBe(ONE);
+    n.two.fault = undefined;
+    const next = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: blocked.state,
+    });
+    expect(next.state.poll?.pins[A]).toBe(TWO);
+    expect(claimLines(n.two)).toEqual([["moving", "live"]]);
+  });
+
+  it("a DID inactive everywhere loses its pin and its claims, as an inactive account does on one source", async () => {
+    const n = net();
+    n.one.claim(A, "r1", "topic:x", "leaving");
+    n.one.claim(B, "r1", "topic:y", "bystander");
+    const session = await login(n.two, TWO);
+    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    n.one.inactive.add(A);
+    n.one.revs.set(A, 700);
+    const r = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: first.state,
+    });
+    expect(r.state.poll?.pins[A]).toBeUndefined();
+    expect(r.stale).toEqual([]);
+    expect(viewOf(n.two, "topic:x")).toBeUndefined();
+    const polled = await pollSources({
+      fetch: n.fetch,
+      sources: [ONE, TWO],
+      collection: CLAIM_NSID,
+      state: r.state.poll as SourcesState,
+    });
+    expect(polled.fresh).toContain(A);
+    expect(polled.records.filter((x) => x.uri.includes(A))).toEqual([]);
+    expect(viewOf(n.two, "topic:y")?.keys[0]?.latest?.value).toBe("bystander");
+  });
+});
+
+describe("a source does not read a DID that another source speaks for", () => {
+  it("no listRecords request and no saved snapshot on the second source, also when its rev changes", async () => {
+    const n = net();
+    n.one.claim(A, "r1", "topic:x", "one says");
+    n.two.claim(A, "r1", "topic:x", "two says");
+    n.two.claim(D, "r1", "topic:y", "dana");
+    const session = await login(n.two, TWO);
+    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    expect(first.state.poll?.pins[A]).toBe(ONE);
+    n.two.claim(A, "r2", "topic:x", "two again");
+    n.two.sent.length = 0;
+    const next = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: first.state,
+    });
+    expect(n.two.sent.filter((x) => x.method.endsWith("listRecords") && x.repo === A)).toEqual([]);
+    expect(next.state.poll?.sources[TWO]?.repos[A]).toBeUndefined();
+    expect(next.state.poll?.sources[TWO]?.failures[A]).toBeUndefined();
+    expect(next.state.poll?.sources[TWO]?.repos[D]).toBeDefined();
+    expect(next.claimedTwice).toEqual([A]);
+    expect(viewOf(n.two, "topic:x")?.keys[0]?.keepAll.map((x) => x.value)).toEqual(["one says"]);
+  });
+});
+
+describe("a skipped DID keeps no snapshot", () => {
+  it("an incomplete listing on the second source drops the old snapshot of a DID the first source speaks for", async () => {
+    const n = net();
+    n.one.claim(A, "r1", "topic:x", "one says");
+    n.two.claim(A, "r1", "topic:x", "two says");
+    const first = await pollSources({
+      fetch: n.fetch,
+      sources: [ONE, TWO],
+      collection: CLAIM_NSID,
+    });
+    expect(first.state.sources[TWO]?.repos[A]).toBeDefined();
+    n.two.fault = (m) => (m.endsWith("listRepos") ? reply(500, {}) : undefined);
+    const r = await pollSources({
+      fetch: n.fetch,
+      sources: [ONE, TWO],
+      collection: CLAIM_NSID,
+      state: first.state,
+    });
+    expect(r.complete).toBe(false);
+    expect(r.state.sources[TWO]?.repos[A]).toBeUndefined();
+    expect(r.state.pins[A]).toBe(ONE);
+  });
+});
+
 describe("rule 5: the rate cap", () => {
   it("spaces each origin on its own, so a busy source does not delay the publisher's PDS", async () => {
     let t = 0;
@@ -580,7 +753,7 @@ describe("rule 7: the index", () => {
     const facts = {
       staleRepos: [],
       withheld: 0,
-      sources: [{ url: ONE, status: "complete" }],
+      sources: [ONE],
       claimedTwice: many,
     };
     const index = JSON.parse(buildViewRecords([], facts, 20_000).records.get("index") ?? "{}");
@@ -589,15 +762,12 @@ describe("rule 7: the index", () => {
     expect(index.claimedTwice).toEqual(many.slice(0, index.claimedTwice.length));
   });
 
-  it("the index lists every source by URL with its status", async () => {
+  it("the index lists every source by URL only, with no status", async () => {
     const n = net();
     n.one.claim(A, "r1", "topic:x", "v");
     const session = await login(n.two, TWO);
     await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
-    expect(indexOf(n.two)?.sources).toEqual([
-      { url: ONE, status: "complete" },
-      { url: TWO, status: "complete" },
-    ]);
+    expect(indexOf(n.two)?.sources).toEqual([ONE, TWO]);
     expect(indexOf(n.two)?.claimedTwice).toEqual([]);
   });
 });

@@ -374,7 +374,7 @@ export interface ViewRecord {
 
 export interface IndexRecord {
   readonly subjects: readonly { readonly subject: string; readonly rkey: string }[];
-  readonly sources: readonly { readonly url: string; readonly status: string }[];
+  readonly sources: readonly string[];
   readonly claimedTwice: readonly string[];
   readonly staleRepos: readonly string[];
   readonly withheld: number;

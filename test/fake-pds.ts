@@ -30,6 +30,7 @@ export class FakePds {
   readonly revs = new Map<string, number>();
   did = ME;
   cidPrefix = "bafyfake";
+  readonly inactive = new Set<string>();
   escape = false;
   pageCap = Infinity;
   readonly sent: {
@@ -100,7 +101,11 @@ export class FakePds {
     }
     if (method === "com.atproto.sync.listRepos") {
       return reply(200, {
-        repos: [...this.revs].map(([did, rev]) => ({ did, rev: `rev${rev}`, active: true })),
+        repos: [...this.revs].map(([did, rev]) => ({
+          did,
+          rev: `rev${rev}`,
+          active: !this.inactive.has(did),
+        })),
       });
     }
     if (method === "com.atproto.repo.listRecords") {
