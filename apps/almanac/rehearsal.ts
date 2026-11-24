@@ -170,18 +170,18 @@ export class LocalPds {
     private readonly fetch: HttpLike,
   ) {}
 
-  private async raw(nsid: string, params: object, auth?: Session): Promise<Raw> {
+  private async raw(nsid: string, params: object | undefined, auth?: Session): Promise<Raw> {
     const post = !/\.(get|list)[A-Z]\w*$/.test(nsid);
     const url = new URL(`/xrpc/${nsid}`, this.url);
     if (!post) url.search = new URLSearchParams(params as Record<string, string>).toString();
     const headers: Record<string, string> = {};
-    if (post) headers["content-type"] = "application/json";
+    if (post && params !== undefined) headers["content-type"] = "application/json";
     if (auth !== undefined) headers.authorization = auth.authorization();
     const res = await fetch(url, {
       method: post ? "POST" : "GET",
       headers,
       redirect: "manual",
-      ...(post ? { body: JSON.stringify(params) } : {}),
+      ...(post && params !== undefined ? { body: JSON.stringify(params) } : {}),
     });
     const text = await res.text();
     let body: Record<string, unknown> = {};
@@ -275,6 +275,32 @@ export class LocalPds {
       at: performance.now(),
       ...(status === "valid" || status === "unknown" ? { validationStatus: status } : {}),
       ...(typeof rev === "string" && TID.test(rev) ? { commitRev: rev } : {}),
+    };
+  }
+
+  async setActive(agent: Agent, active: boolean): Promise<string> {
+    const nsid = active ? "activateAccount" : "deactivateAccount";
+    const r = await this.raw(`com.atproto.server.${nsid}`, active ? undefined : {}, agent.session);
+    return `HTTP ${r.status}${r.error === undefined ? "" : ` ${r.error}`}`;
+  }
+
+  async listedEntry(
+    did: string,
+  ): Promise<{ readonly active?: unknown; readonly status?: unknown }> {
+    const r = await this.raw("com.atproto.sync.listRepos", { limit: "1000" });
+    const repos = Array.isArray(r.body.repos) ? (r.body.repos as unknown[]) : [];
+    const entry = repos.find((x) => (x as { did?: unknown } | null)?.did === did) as
+      { active?: unknown; status?: unknown } | undefined;
+    return entry === undefined ? {} : { active: entry.active, status: entry.status };
+  }
+
+  async listClaims(did: string): Promise<{ status: number; error?: string; count?: number }> {
+    const r = await this.raw("com.atproto.repo.listRecords", { repo: did, collection: CLAIM_NSID });
+    const records = r.body.records;
+    return {
+      status: r.status,
+      ...(r.error === undefined ? {} : { error: r.error }),
+      ...(Array.isArray(records) ? { count: records.length } : {}),
     };
   }
 
@@ -414,6 +440,12 @@ export interface Rehearsal {
   readonly views: { readonly [name: string]: ViewRecord | undefined };
   readonly fetched: { readonly [name: string]: Fetched };
   readonly forwarded: readonly string[];
+  readonly deactivation: {
+    readonly deactivate: string;
+    readonly listed: { readonly active?: unknown; readonly status?: unknown };
+    readonly records: { readonly status: number; readonly error?: string; readonly count?: number };
+    readonly activate: string;
+  };
   readonly sources: readonly string[];
   readonly homes: { readonly [name: string]: "one" | "two" | "both" | "none" };
   readonly published: { readonly [name: string]: string };
@@ -792,6 +824,18 @@ async function run(net: LocalNet, log: (line: string) => void): Promise<Rehearsa
   await step("cycle 18: quiet after a publish");
   await step("cycle 19: quiet");
 
+  const deactivate = await one.setActive(cy, false);
+  const deactivation = {
+    deactivate,
+    listed: await one.listedEntry(cy.did),
+    records: await one.listClaims(cy.did),
+  };
+  await step("cycle 20: cora deactivated");
+  await snapshot("model 20", cy.did);
+  const activate = await one.setActive(cy, true);
+  await step("cycle 21: cora activated again");
+  await snapshot("model 21", cy.did);
+
   const viewAt = [almanac.did, VIEW_NSID, INDEX_RKEY] as const;
   fetched.crossAskedOfOne = await one.getRecord(...viewAt, undefined, ada.session);
   fetched.crossAskedOfOneAnonymous = await one.getRecord(...viewAt);
@@ -805,6 +849,7 @@ async function run(net: LocalNet, log: (line: string) => void): Promise<Rehearsa
     views,
     fetched,
     forwarded: [...net.forwarded],
+    deactivation: { ...deactivation, activate },
     sources: net.sources,
     homes: await homes(net, { ada, bo, cy, dana, almanac }),
     published,

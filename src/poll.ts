@@ -41,7 +41,7 @@ export const DEADLINE_MS = 30_000;
 const MAX_URI_CHARS = 8192;
 
 export function isSnapshotRecord(did: string, collection: string, r: unknown): r is FetchedRecord {
-  if (!isMap(r) || typeof r.uri !== "string" || !checkCid(r.cid).ok || r.value === undefined)
+  if (!isMap(r) || typeof r.uri !== "string" || !checkCid(r.cid).ok || !isMap(r.value))
     return false;
   const prefix = `at://${did}/${collection}/`;
   if (r.uri.length > MAX_URI_CHARS || !r.uri.startsWith(prefix)) return false;
@@ -146,7 +146,7 @@ const DEFAULTS = {
 
 type Page =
   { ok: true; body: Record<string, unknown> } | { ok: false; message: string; status?: number };
-type Listed = { items: unknown[]; error?: string; status?: number };
+type Listed = { items: unknown[]; error?: string; status?: number; pages?: number };
 
 export async function readBounded(res: Response, max: number): Promise<string | undefined> {
   if (res.body === null) return "";
@@ -221,7 +221,7 @@ async function getPage(options: ListOptions, url: string, maxBytes: number): Pro
     },
   );
   const status = a.status === undefined ? {} : { status: a.status };
-  if (a.error !== "redirect" && a.status !== undefined && (a.status < 200 || a.status >= 300)) {
+  if (a.error !== "redirect" && a.status !== undefined && a.status !== 200) {
     return { ok: false, message: `http_${a.status}`, ...status };
   }
   if (a.error !== undefined)
@@ -277,7 +277,7 @@ async function listAll(
     out.push(...list);
     if (out.length > maxItems) return { items: out, error: "too_many_items" };
     const next = page.body.cursor;
-    if (next === undefined) return { items: out };
+    if (next === undefined) return { items: out, pages: n };
     if (options.shrink === true && list.length === 0) return { items: out, error: "no_progress" };
     if (typeof next !== "string" || next === "") return { items: out, error: "bad_cursor" };
     if (seen.has(next)) return { items: out, error: "repeated_cursor" };
@@ -301,6 +301,7 @@ export function listCollection(options: ListOptions, did: string): Promise<Liste
 async function readRepo(
   options: ListOptions,
   did: string,
+  rev: string,
 ): Promise<{ records: FetchedRecord[] } | { error: string; status?: number }> {
   const listed = await listCollection(options, did);
   const failed = {
@@ -318,7 +319,26 @@ async function readRepo(
     }
     records.push({ uri: r.uri, cid: r.cid, value: r.value });
   }
-  return listed.error === undefined ? { records } : failed;
+  if (listed.error !== undefined) return failed;
+  if ((listed.pages ?? 1) < 2) return { records };
+  return (await sameRev(options, did, rev)) ?? { records };
+}
+
+async function sameRev(
+  options: ListOptions,
+  did: string,
+  rev: string,
+): Promise<{ error: string; status?: number } | undefined> {
+  if (options.signal?.aborted === true) return { error: "stopped" };
+  const query = new URLSearchParams({ did });
+  const url = `${normalizePdsUrl(options.pdsUrl)}/xrpc/com.atproto.sync.getLatestCommit?${query}`;
+  const page = await getPage(options, url, 65_536);
+  if (!page.ok) {
+    const stopped = page.message === "stopped" || Boolean(options.signal?.aborted);
+    const status = page.status === 429 ? { status: 429 } : {};
+    return { error: stopped ? "stopped" : page.message, ...status };
+  }
+  return page.body.rev === rev ? undefined : { error: "repo_changed_during_read" };
 }
 
 export function normalizePdsUrl(pdsUrl: string): string {
@@ -421,7 +441,9 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
       continue;
     }
     const read =
-      typeof rev === "string" && rev !== "" ? await readRepo(options, did) : { error: "no_rev" };
+      typeof rev === "string" && rev !== ""
+        ? await readRepo(options, did, rev)
+        : { error: "no_rev" };
     if ("error" in read) {
       const stopped = read.error === "stopped" || options.signal?.aborted === true;
       if (!stopped) errors.push({ stage: "listRecords", did, message: read.error });
@@ -479,7 +501,7 @@ export async function readOneRepo(
   rev: unknown,
 ): Promise<OneRead> {
   const read =
-    typeof rev === "string" && rev !== "" ? await readRepo(options, did) : { error: "no_rev" };
+    typeof rev === "string" && rev !== "" ? await readRepo(options, did, rev) : { error: "no_rev" };
   const sorted = <T>(m: { readonly [k: string]: T }) =>
     Object.fromEntries(Object.entries(m).sort(([a], [b]) => (a < b ? -1 : 1)));
   if (!("error" in read)) {

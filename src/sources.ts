@@ -155,28 +155,32 @@ export async function pollSources(options: SourcesOptions): Promise<SourcesResul
     results.set(url, r);
     if (r.halted !== undefined) break;
   }
-  const m = merge(urls, results, saved, options.signal?.aborted === true);
+  let m = merge(urls, results, saved, options.signal?.aborted === true);
   const errors: PollError[] = [];
   if (given !== undefined && !bound) errors.push({ stage: "state", message: "state_mismatch" });
   for (const [url, r] of results) for (const e of r.errors) errors.push({ ...e, source: url });
-  const states = new Map<string, PollState>();
-  for (const url of urls) {
-    const st = results.get(url)?.state ??
-      (bound ? given.sources[url] : undefined) ?? {
-        pdsUrl: url,
-        collection: options.collection,
-        repos: {},
-        failures: {},
-      };
-    const repos = { ...st.repos };
-    for (const [did, at] of m.pins) {
-      const old = saved.get(did);
-      if (at !== url || repos[did] !== undefined || old === undefined) continue;
-      const snap = given?.sources[old]?.repos[did];
-      if (snap !== undefined) repos[did] = old === url ? snap : { ...snap, reread: true };
+  const build = (pins: Map<string, string>) => {
+    const states = new Map<string, PollState>();
+    for (const url of urls) {
+      const st = results.get(url)?.state ??
+        (bound ? given.sources[url] : undefined) ?? {
+          pdsUrl: url,
+          collection: options.collection,
+          repos: {},
+          failures: {},
+        };
+      const repos = { ...st.repos };
+      for (const [did, at] of pins) {
+        const old = saved.get(did);
+        if (at !== url || repos[did] !== undefined || old === undefined) continue;
+        const snap = given?.sources[old]?.repos[did];
+        if (snap !== undefined) repos[did] = old === url ? snap : { ...snap, reread: true };
+      }
+      states.set(url, { ...st, repos: sortedMap(repos) });
     }
-    states.set(url, { ...st, repos: sortedMap(repos) });
-  }
+    return states;
+  };
+  let states = build(m.pins);
   let stop =
     options.signal?.aborted === true
       ? "stopped"
@@ -199,6 +203,10 @@ export async function pollSources(options: SourcesOptions): Promise<SourcesResul
     stop = one.halted;
   }
   if (options.signal?.aborted === true) stop = "stopped";
+  if (stop !== undefined) {
+    m = merge(urls, results, saved, true);
+    states = build(m.pins);
+  }
   const state: SourcesState = {
     collection: options.collection,
     sources: Object.fromEntries(urls.map((url) => [url, states.get(url) as PollState])),

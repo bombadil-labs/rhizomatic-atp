@@ -109,6 +109,12 @@ export class FakePds {
         })),
       });
     }
+    if (method === "com.atproto.sync.getLatestCommit") {
+      const did = u.searchParams.get("did") ?? "";
+      const rev = this.revs.get(did);
+      if (rev === undefined) return reply(400, { error: "RepoNotFound" });
+      return reply(200, { cid: "bafyfakecommit", rev: this.revNames.get(did) ?? `rev${rev}` });
+    }
     if (
       method === "com.atproto.repo.listRecords" &&
       repo !== ME &&

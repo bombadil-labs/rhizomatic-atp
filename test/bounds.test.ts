@@ -46,6 +46,9 @@ function pds(repos: Map<string, Rec[]>, views: Rec[]) {
         repos: [...repos.keys(), ALMANAC].map((did) => ({ did, rev: "3aaaaaaaaaaaa" })),
       });
     }
+    if (method === "com.atproto.sync.getLatestCommit") {
+      return reply({ cid: "bafyreifakecid", rev: "3aaaaaaaaaaaa" });
+    }
     if (method === "com.atproto.repo.listRecords") {
       const repo = u.searchParams.get("repo") ?? "";
       const all = u.searchParams.get("collection") === VIEW_NSID ? views : (repos.get(repo) ?? []);

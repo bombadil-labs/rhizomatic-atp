@@ -2529,7 +2529,7 @@ describe("round 6", () => {
 });
 
 describe("round 6: Neon", () => {
-  const nest = (n: number) => "[".repeat(n) + "]".repeat(n);
+  const nest = (n: number) => `{"a":${"[".repeat(n - 1)}${"]".repeat(n - 1)}}`;
   const listing = (value: string) =>
     new Response(
       `{"records":[{"uri":"at://${A}/${CLAIM_NSID}/r1","cid":"bafyreideep","value":${value}}]}`,

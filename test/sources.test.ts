@@ -1582,28 +1582,44 @@ describe("review round 2", () => {
     expect(keyOn(n.two, "topic:y")?.latest?.value).toBe("bystander");
   });
 
-  it("G3 (Astra 5): a destination that lists the revision moved is still read", async () => {
-    const n = net();
-    n.one.claim(A, "r1", "topic:x", "kept on one");
-    const session = await login(n.two, TWO);
-    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
-    n.two.revs.set(A, 340);
-    n.two.revNames.set(A, "moved");
-    n.two.repos.set(A, new Map());
-    n.one.inactive.add(A);
-    n.one.revs.set(A, 341);
-    n.two.sent.length = 0;
-    const r = await runCycle({
-      fetch: n.fetch,
-      session,
-      sources: [ONE, TWO],
-      now: NOW,
-      state: first.state,
-    });
-    expect(n.two.sent.some((x) => x.method.endsWith("listRecords") && x.repo === A)).toBe(true);
-    expect(r.state.poll?.pins[A]).toBe(TWO);
-    expect(viewOf(n.two, "topic:x")).toBeUndefined();
-  });
+  it.each([
+    ["the revision moved", () => "moved"],
+    ["the old source's saved revision", (rev: string) => rev],
+  ])(
+    "G3 (Astra 5): a destination that lists %s is read until a read succeeds",
+    async (_, listed) => {
+      const n = net();
+      n.one.claim(A, "r1", "topic:x", "kept on one");
+      const session = await login(n.two, TWO);
+      const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+      n.two.revs.set(A, 340);
+      n.two.revNames.set(A, listed(first.state.poll?.sources[ONE]?.repos[A]?.rev as string));
+      n.two.repos.set(A, new Map());
+      n.one.inactive.add(A);
+      n.one.revs.set(A, 341);
+      let failing = true;
+      n.two.fault = (m, u) =>
+        failing && m.endsWith("listRecords") && u.searchParams.get("repo") === A
+          ? reply(503, {})
+          : undefined;
+      const reads: number[] = [];
+      const stale: string[][] = [];
+      let state = first.state;
+      for (let i = 0; i < 3; i++) {
+        if (i === 2) failing = false;
+        n.two.sent.length = 0;
+        const r = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW, state });
+        reads.push(
+          n.two.sent.filter((x) => x.method.endsWith("listRecords") && x.repo === A).length,
+        );
+        stale.push([...r.stale]);
+        state = r.state;
+      }
+      expect(reads).toEqual([1, 0, 1]);
+      expect(stale).toEqual([[A], [A], []]);
+      expect(viewOf(n.two, "topic:x")).toBeUndefined();
+    },
+  );
 
   it("G3: the saved snapshot shape allows reread true only", () => {
     const one = (snap: object) => ({
@@ -1715,8 +1731,8 @@ describe("review round 2", () => {
       1,
     );
     expect(r.skipped).toBe("rate_limited");
-    expect(r.stale).toEqual([A, B].sort());
-    expect(r.state.poll?.sources[TWO]?.repos[A]?.reread).toBe(true);
+    expect(r.state.poll?.pins).toEqual(first.state.poll?.pins);
+    expect(r.state.poll?.sources[TWO]?.repos[A]).toBeUndefined();
     expect(r.state.poll?.sources[TWO]?.failures).toEqual({});
   });
 
@@ -1739,5 +1755,246 @@ describe("review round 2", () => {
     expect(r.stale).toEqual([A]);
     expect(r.state.pins[A]).toBe(ONE);
     expect(r.records.map((x) => x.uri)).toEqual([uriOf(A, "r1")]);
+  });
+});
+
+describe("review round 3", () => {
+  it("H1 (Astra 1): a record deleted between two pages of a read does not delete the other record", async () => {
+    const n = net();
+    const x = n.one.claim(A, "x", "topic:x", "x");
+    const y = n.one.claim(A, "y", "topic:y", "y");
+    const session = await login(n.two, TWO);
+    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    n.two.repos.set(A, new Map(n.one.repos.get(A)));
+    n.two.revs.set(A, 370);
+    n.one.inactive.add(A);
+    n.one.revs.set(A, 371);
+    n.two.pageCap = 1;
+    let deleted = false;
+    n.two.fault = (m, u) => {
+      if (!deleted && m.endsWith("listRecords") && u.searchParams.get("cursor") === "1") {
+        deleted = true;
+        n.two.repos.get(A)?.delete(`${CLAIM_NSID}/x`);
+        n.two.revs.set(A, 372);
+      }
+      return undefined;
+    };
+    const moved = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: first.state,
+    });
+    expect(deleted).toBe(true);
+    expect(moved.stale).toEqual([A]);
+    const uri = (k: string) => `at://${A}/${CLAIM_NSID}/${k}`;
+    expect(moved.state.reader.statusOf({ uri: uri("y"), cid: y.cid })).toBe("stale");
+    const next = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: { ...moved.state },
+    });
+    let state = next.state;
+    for (let i = 0; i < 2 && next.stale.length > 0; i++) {
+      state = (await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW, state }))
+        .state;
+    }
+    expect(state.reader.statusOf({ uri: uri("y"), cid: y.cid })).toBe("live");
+    expect(state.reader.statusOf({ uri: uri("x"), cid: x.cid })).toBe("gone");
+    expect(viewOf(n.two, "topic:y")?.keys[0]?.latest?.value).toBe("y");
+  });
+
+  it("H1: an unchanged read of two pages costs one getLatestCommit and is accepted", async () => {
+    const n = net();
+    n.one.claim(A, "x", "topic:x", "x");
+    n.one.claim(A, "y", "topic:y", "y");
+    n.one.pageCap = 1;
+    const r = await pollSources({ fetch: n.fetch, sources: [ONE], collection: CLAIM_NSID });
+    expect(r.fresh).toEqual([A]);
+    expect(r.records.length).toBe(2);
+    expect(n.one.count("listRecords")).toBe(2);
+    expect(n.one.count("getLatestCommit")).toBe(1);
+  });
+
+  it("H1: a single-page read sends no getLatestCommit", async () => {
+    const n = net();
+    n.one.claim(A, "x", "topic:x", "x");
+    await pollSources({ fetch: n.fetch, sources: [ONE], collection: CLAIM_NSID });
+    expect(n.one.count("getLatestCommit")).toBe(0);
+  });
+
+  it.each([
+    ["a 429", reply(429, {}), "rate_limited"],
+    ["a 500", reply(500, {}), undefined],
+  ])("H1: %s on getLatestCommit fails the read and keeps the snapshot", async (_, res, halted) => {
+    const n = net();
+    n.one.claim(A, "x", "topic:x", "x");
+    n.one.claim(A, "y", "topic:y", "y");
+    n.one.pageCap = 1;
+    const first = await pollSources({ fetch: n.fetch, sources: [ONE], collection: CLAIM_NSID });
+    n.one.revs.set(A, 380);
+    n.one.fault = (m) => (m.endsWith("getLatestCommit") ? res.clone() : undefined);
+    const r = await pollSources({
+      fetch: n.fetch,
+      sources: [ONE],
+      collection: CLAIM_NSID,
+      state: first.state,
+    });
+    expect(r.stale).toEqual([A]);
+    expect(r.halted).toBe(halted);
+    expect(r.state.sources[ONE]?.repos[A]).toEqual(first.state.sources[ONE]?.repos[A]);
+  });
+
+  it.each([203, 204, 206])(
+    "H2: an HTTP %i record page is a failed read, not a deletion",
+    async (code) => {
+      const n = net();
+      const x = n.one.claim(A, "x", "topic:x", "x");
+      n.one.claim(A, "y", "topic:y", "y");
+      const first = await pollSources({ fetch: n.fetch, sources: [ONE], collection: CLAIM_NSID });
+      n.one.revs.set(A, 390);
+      const only = n.one.records(A, CLAIM_NSID).filter((r) => r.uri.endsWith("/y"));
+      n.one.fault = (m) =>
+        m.endsWith("listRecords")
+          ? new Response(code === 204 ? null : JSON.stringify({ records: only }), { status: code })
+          : undefined;
+      const r = await pollSources({
+        fetch: n.fetch,
+        sources: [ONE],
+        collection: CLAIM_NSID,
+        state: first.state,
+      });
+      expect(r.stale).toEqual([A]);
+      expect(r.errors.map((e) => e.message)).toContain(`http_${code}`);
+      expect(r.records.some((rec) => rec.cid === x.cid)).toBe(true);
+    },
+  );
+
+  it("H2: an HTTP 206 account listing is incomplete", async () => {
+    const n = net();
+    n.one.claim(A, "x", "topic:x", "x");
+    n.one.fault = (m) => (m.endsWith("listRepos") ? reply(206, { repos: [] }) : undefined);
+    const r = await pollSources({ fetch: n.fetch, sources: [ONE], collection: CLAIM_NSID });
+    expect(r.complete).toBe(false);
+    expect(r.sources[0]?.status).toBe("http_206");
+  });
+
+  it.each([
+    ["null", null],
+    ["an array", []],
+    ["a string", "x"],
+    ["a number", 7],
+  ])(
+    "H3 (Astra 3): a moved negation relisted with value %s fails the read; the saved negation holds",
+    async (_, value) => {
+      const n = net();
+      const target = n.one.claim(B, "t1", "topic:x", "wrong");
+      n.one.claim(D, "n1", "topic:x", "right", {
+        negates: { uri: `at://${B}/${CLAIM_NSID}/t1`, cid: target.cid },
+        createdAt: "2026-01-02T00:00:00Z",
+      });
+      const session = await login(n.two, TWO);
+      const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+      n.two.repos.set(D, new Map(n.one.repos.get(D)));
+      n.two.revs.set(D, 400);
+      n.one.inactive.add(D);
+      n.one.revs.set(D, 401);
+      n.two.fault = (m, u) =>
+        m.endsWith("listRecords") && u.searchParams.get("repo") === D
+          ? reply(200, {
+              records: [{ uri: `at://${D}/${CLAIM_NSID}/n1`, cid: "bafymalformed", value }],
+            })
+          : undefined;
+      const r = await runCycle({
+        fetch: n.fetch,
+        session,
+        sources: [ONE, TWO],
+        now: NOW,
+        state: first.state,
+      });
+      expect(r.stale).toEqual([D]);
+      const key = viewOf(n.two, "topic:x")?.keys[0];
+      expect(key?.latest).toBeUndefined();
+      expect(key?.claims.find((c) => c.value === "wrong")?.negated).toBe(true);
+    },
+  );
+
+  it.each([
+    ["a 429", "rate_limited"],
+    ["a stop", "stopped"],
+  ])(
+    "H4: when %s halts a targeted read, the pin moves of the poll are not saved",
+    async (_, halt) => {
+      const n = net();
+      n.one.claim(A, "r1", "topic:x", "moving");
+      const session = await login(n.two, TWO);
+      const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+      n.two.repos.set(A, new Map(n.one.repos.get(A)));
+      n.two.revs.set(A, 410);
+      n.one.inactive.add(A);
+      n.one.revs.set(A, 411);
+      const stop = new AbortController();
+      n.two.fault = (m, u) => {
+        if (!m.endsWith("listRecords") || u.searchParams.get("repo") !== A) return undefined;
+        if (halt === "stopped") {
+          stop.abort();
+          return undefined;
+        }
+        return reply(429, {});
+      };
+      const r = await runCycle({
+        fetch: n.fetch,
+        session,
+        sources: [ONE, TWO],
+        now: NOW,
+        signal: stop.signal,
+        state: first.state,
+      });
+      expect(r.skipped).toBe(halt);
+      expect(r.state.poll?.pins).toEqual(first.state.poll?.pins);
+      expect(r.state.poll?.sources[TWO]?.repos[A]).toBeUndefined();
+      expect(r.state.poll?.sources[ONE]?.repos[A]).toEqual(
+        first.state.poll?.sources[ONE]?.repos[A],
+      );
+      n.two.fault = undefined;
+      const again = await runCycle({
+        fetch: n.fetch,
+        session,
+        sources: [ONE, TWO],
+        now: NOW,
+        state: r.state,
+      });
+      expect(again.state.poll?.pins[A]).toBe(TWO);
+      expect(viewOf(n.two, "topic:x")?.keys[0]?.claims.map((c) => [c.value, c.source])).toEqual([
+        ["moving", "live"],
+      ]);
+    },
+  );
+
+  it("H4: a targeted read that merely fails commits the move, stale and flagged reread", async () => {
+    const n = net();
+    n.one.claim(A, "r1", "topic:x", "moving");
+    const session = await login(n.two, TWO);
+    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    n.two.repos.set(A, new Map(n.one.repos.get(A)));
+    n.two.revs.set(A, 420);
+    n.one.inactive.add(A);
+    n.one.revs.set(A, 421);
+    n.two.fault = (m, u) =>
+      m.endsWith("listRecords") && u.searchParams.get("repo") === A ? reply(502, {}) : undefined;
+    const r = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: first.state,
+    });
+    expect(r.skipped).toBeUndefined();
+    expect(r.state.poll?.pins[A]).toBe(TWO);
+    expect(r.state.poll?.sources[TWO]?.repos[A]?.reread).toBe(true);
+    expect(r.stale).toEqual([A]);
   });
 });

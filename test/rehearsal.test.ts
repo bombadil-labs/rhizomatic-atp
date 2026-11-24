@@ -343,6 +343,13 @@ describe("the rehearsal against two local PDSes that share one PLC", () => {
     expect(r.fetched.crossAskedOfTwo?.status).toBe(200);
   });
 
+  it("a deactivated account that is activated again answers again in the views", () => {
+    expect(r.deactivation.activate).toBe("HTTP 200");
+    const model = keyOf(r.views["model 21"], "model");
+    expect(model.selfFirst?.value).toBe("opus");
+    expect(model.claims.find((c) => c.value === "opus")?.source).toBe("live");
+  });
+
   it("each changing cycle measures write-to-visible time", () => {
     for (const name of ["cycle 1", "cycle 3", "cycle 4", "cycle 8", "cycle 9"]) {
       expect(step(name).visibleMs, name).toBeGreaterThan(0);

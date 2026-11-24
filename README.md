@@ -131,7 +131,8 @@ A property test checks this with random records.
 - The poll checks only the AT envelope of each listed record: a URI `at://<did>/<collection>/<rkey>`
   of the requested repository and collection, with a valid record key of up to 512 characters and
   at most 8,192 characters in all, a CID that `checkCid` accepts (`b` and `a-z2-7`, at most 128
-  characters, the same rule as admission), and a value nested at most 1,000 levels deep.
+  characters, the same rule as admission), and a value that is a map, nested at most 1,000 levels
+  deep. A `null`, array, string or number value fails the check.
 - An entry that fails the envelope check fails the read of that repository. Nothing is dropped. The
   old snapshot stays, the repository is `stale`, the failure is counted, and the new `rev` is not
   saved.
@@ -153,6 +154,12 @@ A property test checks this with random records.
 - It reports HTTP errors, non-JSON pages, malformed pages and records outside their repository.
 - Each error message is a fixed code, such as `http_500`, `not_json` or `repeated_cursor`. It
   holds no URL, cursor, record URI or exception text.
+- Only HTTP 200 is a good page. Any other status, also another 2xx such as 206, is the error
+  `http_<status>`.
+- A read that needed more than one page is checked at the end. The poll sends one
+  `com.atproto.sync.getLatestCommit` for that DID and compares its `rev` with the listed `rev`.
+  If they differ, or that request fails, the read failed. A 429 or a stop there halts the poll.
+  A read of one page needs no check.
 - Reads use `redirect: "manual"`. A 3xx is the error `redirect_refused`. A redirected listing is
   incomplete, so the cycle publishes nothing.
 - A failed repository read gives no partial snapshot.
@@ -200,7 +207,9 @@ Who speaks for a DID:
 - In a settled poll, a pin is dropped when its source does not list the DID, or lists it
   inactive. The next source that lists the DID as active then gets the pin. So an account that
   moves to another source speaks from its new source after one settled poll.
-- After the listings and the merge, the pins are final for the poll.
+- After the listings and the merge, the pins are final for the poll, unless a targeted read below
+  is halted by a 429 or a stop. Then no pin of this poll is saved as moved, and the next poll
+  makes the move again. A targeted read that only fails keeps the move.
 - When a pin moves to a source that skipped the DID, the poll reads that one repository on the
   new source. It uses the revision from that source's own listing. No listing is read again, and
   no other repository is read again.
@@ -531,9 +540,11 @@ Each cycle:
 
 Limits:
 
-- A new reader, after a restart or a change of the source set, first observes the saved
-  snapshots of the pinned DIDs. Then it observes the poll. So a version deleted after the save
-  and missing from the first read is `gone`.
+- In `serve`, a new reader, after a restart or a change of the source set, first observes the
+  saved snapshots of the pinned DIDs. Then it observes the poll. So a version deleted after the
+  save and missing from the first read is `gone`.
+- `npm run poll` starts a new reader on each run and only prints. It does not observe the saved
+  snapshots first, so its printed history holds only what that run read.
 - A restart forgets what the reader knew beyond the saved snapshots:
   - versions that were replaced or deleted before the save, so their `replaced` and `gone`
     lines leave the views;
@@ -547,6 +558,8 @@ Limits:
   per cycle grow with the network.
 - A repository deleted or deactivated between its listing and its read must fail its read. A PDS
   that answers such a read with an empty collection makes its records `gone`.
+- Each repository read of more than one page costs one more request. The local PDS returns a
+  cursor on every page that holds records, so there each non-empty read costs one more request.
 - In the first poll that sees a new DID on two sources, both sources read it. From the next poll,
   only the pinned source reads it.
 
@@ -608,6 +621,18 @@ remote is contacted. All data goes in a temporary directory that is removed at t
 
 `test/rehearsal.test.ts` runs the same scenario with assertions. It takes about 7 seconds, so
 `npm run check` includes it. `npm run test:rehearsal` runs it alone.
+
+### A deactivated account on the local PDS
+
+Observed once in the rehearsal, with `@atproto/pds` from dev-env 0.7.19. Not a guarantee.
+
+- cora calls `com.atproto.server.deactivateAccount` with her own session: HTTP 200.
+- `com.atproto.sync.listRepos` then lists her with `"active": false` and `"status": "deactivated"`.
+- `com.atproto.repo.listRecords` for her claim collection answers HTTP 400 `InvalidRequest`.
+- So on this PDS a read of a repository that is not active fails. It does not answer an empty
+  collection.
+- `com.atproto.server.activateAccount`, sent with no body: HTTP 200. Her claims answer again in
+  the next cycle. The rehearsal test asserts this last part.
 
 ### Reading a view across PDSes
 
