@@ -2207,7 +2207,7 @@ describe("round 5", () => {
     const p = run.cycles[0]?.result?.publish;
     expect(p?.put).toEqual(["s.topic:x", "s.topic:y"]);
     expect(p?.failed.map((f) => [f.rkey, f.name])).toEqual([["index", "InvalidSwap"]]);
-    expect(run.cycles[0]?.code).toBe("publish_failed");
+    expect(run.cycles[0]?.code).toBe("swap_refused");
     expect(run.lines[0]).toContain(" failed=index");
   });
 
@@ -2318,5 +2318,51 @@ describe("round 5: npm run poll", () => {
     } finally {
       server.close();
     }
+  });
+});
+
+describe("round 5: a key the PDS refuses to change", () => {
+  const refuseIndex =
+    (pds: FakePds, also?: (url: string) => Response | undefined): HttpLike =>
+    async (url, init) => {
+      const body =
+        init?.body === undefined ? {} : (JSON.parse(String(init.body)) as { rkey?: string });
+      if (url.endsWith("putRecord") && body.rkey === "index")
+        return reply(400, { error: "InvalidSwap" });
+      return also?.(url) ?? pds.fetch(url, init);
+    };
+
+  it("an index that always answers InvalidSwap keeps the normal interval; other views update each cycle; the line names it", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v1");
+    const run = await loop(pds, 3, {
+      fetch: refuseIndex(pds),
+      onCycleAt: (i) => void pds.claim(A, "r1", "topic:x", `v${i + 1}`),
+    });
+    expect(run.cycles.map((c) => c.code)).toEqual(["swap_refused", "swap_refused", "swap_refused"]);
+    expect(run.waits).toEqual([60_000, 60_000]);
+    expect(run.cycles.map((c) => c.result?.publish?.put)).toEqual([
+      ["s.topic:x"],
+      ["s.topic:x"],
+      ["s.topic:x"],
+    ]);
+    for (const line of run.lines) expect(line).toContain(" cycle swap_refused ");
+    for (const line of run.lines) expect(line).toContain(" failed=index");
+  });
+
+  it("an InvalidSwap and a 5xx in one cycle back off as usual", async () => {
+    const pds = new FakePds();
+    pds.claim(A, "r1", "topic:x", "v");
+    const run = await loop(pds, 2, {
+      fetch: refuseIndex(pds, (url) =>
+        url.endsWith("putRecord") ? reply(503, { error: "Unavailable" }) : undefined,
+      ),
+    });
+    expect(run.cycles[0]?.result?.publish?.failed.map((f) => f.name)).toEqual([
+      "InvalidSwap",
+      "Unavailable",
+    ]);
+    expect(run.cycles[0]?.code).toBe("publish_failed");
+    expect(run.waits[0]).toBe(120_000);
   });
 });

@@ -222,6 +222,9 @@ rkey>`. It ignores the others and never deletes them.
 - Between those two points, a view can be missing or old. After a write that timed out and
   committed late, a view can be wrong for up to one cycle.
 - A read or listing problem never causes a delete.
+- A record that the PDS refuses to change (`InvalidSwap` every time) stays as it is. Every cycle
+  line names it, with the code `swap_refused`. All other views still converge, and the loop keeps
+  its normal interval for such a cycle.
 - A 401, `ExpiredToken` or `InvalidToken` is an expired access token. This is decided before the
   error name is checked for display. A 429 is never an expired token, whatever its name.
 - On an expired access token, the session calls `com.atproto.server.refreshSession` once. Then it

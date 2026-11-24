@@ -120,6 +120,9 @@ function failureCode(r: CycleResult): string | undefined {
   if (r.skipped !== undefined && r.skipped !== "stopped") return r.skipped;
   const p = r.publish;
   if (p?.refused !== undefined) return `publish_${p.refused.code}`;
+  if (p !== undefined && p.pending.length === 0 && p.failed.length > 0) {
+    if (p.failed.every((f) => f.name === "InvalidSwap")) return "swap_refused";
+  }
   if (p !== undefined && (p.failed.length > 0 || p.pending.length > 0)) return "publish_failed";
   return undefined;
 }
@@ -224,12 +227,12 @@ export async function serveLoop(o: LoopOptions): Promise<string | undefined> {
       saveFailed = true;
       code = "state_save_failed";
     }
-    failures = code === undefined ? 0 : failures + 1;
+    const ok = code === undefined || code === "swap_refused";
+    failures = ok ? 0 : failures + 1;
     const elapsed = Math.max(0, o.clock() - started);
-    let wait =
-      code === undefined
-        ? Math.max(0, o.intervalMs - elapsed)
-        : Math.max(o.intervalMs, Math.min(o.intervalMs * 2 ** failures, MAX_BACKOFF_MS));
+    let wait = ok
+      ? Math.max(0, o.intervalMs - elapsed)
+      : Math.max(o.intervalMs, Math.min(o.intervalMs * 2 ** failures, MAX_BACKOFF_MS));
     if (limitMs !== undefined) wait = Math.max(wait, Math.min(limitMs, MAX_BACKOFF_MS));
     const p = result?.publish;
     const counts = Object.entries(requests)
