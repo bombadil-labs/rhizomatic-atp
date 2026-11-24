@@ -115,19 +115,22 @@ describe("the almanac's three policies", () => {
 });
 
 describe("negation", () => {
-  it("a negated claim leaves the default answer, a bystander survives, and history keeps the negated claim", () => {
+  it("another author's negation keeps the disputed claim in keep-all, marks it, and leaves a bystander unmarked", () => {
     const reader = read(FIRST_SNAPSHOT);
     expect(reader.set.has(idOf(JETSTREAM_FALSE))).toBe(true);
     const k = keyOf(reader, "topic:spaces-beta", "has_jetstream");
     expect(k.latest).toEqual({ value: "prototype", uri: JETSTREAM_PROTOTYPE.uri });
-    expect(k.keepAll.map((a) => a.value)).toEqual(["prototype"]);
-    expect(k.conflict).toBe(false);
-    const negated = k.claims.find((c) => c.uri === JETSTREAM_FALSE.uri);
-    expect(negated).toMatchObject({ value: "false", negated: true });
-    expect(negated?.negatedBy).toEqual([JETSTREAM_PROTOTYPE.uri]);
+    expect(k.keepAll.map((a) => [a.value, a.disputed])).toEqual([
+      ["false", true],
+      ["prototype", undefined],
+    ]);
+    expect(k.conflict).toBe(true);
+    const disputed = k.claims.find((c) => c.uri === JETSTREAM_FALSE.uri);
+    expect(disputed).toMatchObject({ value: "false", retracted: false, retractedBy: [] });
+    expect(disputed?.disputedBy).toEqual([{ uri: JETSTREAM_PROTOTYPE.uri, author: GROVE }]);
     const bystander = keyOf(reader, "topic:spaces-beta", "has_relay");
     expect(bystander.latest).toEqual({ value: "true", uri: RELAY_TRUE.uri });
-    expect(bystander.claims.map((c) => c.negated)).toEqual([false]);
+    expect(bystander.claims.map((c) => [c.retracted, c.disputedBy])).toEqual([[false, []]]);
   });
 
   it("a dangling negation is reported, negates nothing, and its own claim still answers", () => {
@@ -143,7 +146,7 @@ describe("negation", () => {
     const k = keyOf(reader, "tool:at_mcp", "burst_note");
     expect(k.latest?.value).toBe("bursty");
     const quota = keyOf(reader, "tool:at_mcp", "write_quota_hr");
-    expect(quota.claims.map((c) => c.negated)).toEqual([false]);
+    expect(quota.claims.map((c) => [c.retracted, c.disputedBy])).toEqual([[false, []]]);
     expect(quota.latest?.value).toBe("16");
   });
 });
@@ -175,7 +178,7 @@ describe("the alias mapping", () => {
     expect(keys(read(FIRST_SNAPSHOT), AGENT, { aliasTrust: [WREN] })).toEqual(["model", "runsOn"]);
   });
 
-  it("negating one mapping claim splits the keys again while the other mapping claim survives in history", () => {
+  it("the mapper retracting one mapping claim splits the keys again while the other mapping claim survives in history", () => {
     const retract = claim(
       HERON,
       "3lunalias",
@@ -186,7 +189,7 @@ describe("the alias mapping", () => {
     const reader = read([...FIRST_SNAPSHOT, retract]);
     expect(keys(reader, AGENT, { aliasTrust: [HERON] })).toEqual(["model", "runsOn"]);
     const mapping = keyOf(reader, "topic:agent-keys", "alias", { aliasTrust: [HERON] });
-    expect(mapping.claims.map((c) => [c.uri, c.negated])).toEqual([
+    expect(mapping.claims.map((c) => [c.uri, c.retracted])).toEqual([
       [ALIAS_MODEL.uri, false],
       [ALIAS_RUNS_ON.uri, true],
     ]);
@@ -268,7 +271,7 @@ describe("view records", () => {
 });
 
 describe("review round 1", () => {
-  it("a negated target that is the newest claim leaves latest, and a bystander key keeps its answer", () => {
+  it("a retracted target that is the newest claim leaves latest, and a bystander key keeps its answer", () => {
     const newest = claim(GROVE, "3lnewest", cidFor(15), {
       subject: "pds:example.test",
       key: "max_blob_kb",
@@ -276,7 +279,7 @@ describe("review round 1", () => {
       createdAt: 9_000,
     });
     const strike = claim(
-      FERN,
+      GROVE,
       "3lstrike",
       cidFor(16),
       { subject: "pds:example.test", key: "note", value: "9999 was a typo", createdAt: 9_500 },
@@ -288,13 +291,14 @@ describe("review round 1", () => {
     expect(k.latest).toEqual({ value: "5000", uri: BLOB_LARGE.uri });
     expect(k.keepAll.map((a) => a.value)).toEqual(["1000", "5000"]);
     expect(k.claims.find((c) => c.uri === newest.uri)).toMatchObject({
-      negated: true,
-      negatedBy: [strike.uri],
+      retracted: true,
+      retractedBy: [strike.uri],
+      disputedBy: [],
     });
     expect(keyOf(reader, "pds:example.test", "note").latest?.value).toBe("9999 was a typo");
   });
 
-  it("a stranger's negation of a trusted mapping does not split the trusted alias, and still counts for the mapping claim itself", () => {
+  it("a stranger's negation of a trusted mapping does not split the trusted alias, and marks the mapping claim disputed", () => {
     const stranger = claim(
       WREN,
       "3lstranger",
@@ -305,8 +309,11 @@ describe("review round 1", () => {
     const reader = read([...FIRST_SNAPSHOT, stranger]);
     expect(keys(reader, AGENT, { aliasTrust: [HERON] })).toEqual(["model"]);
     const mapping = keyOf(reader, "topic:agent-keys", "alias", { aliasTrust: [HERON] });
-    expect(mapping.claims.find((c) => c.uri === ALIAS_RUNS_ON.uri)?.negated).toBe(true);
-    expect(mapping.claims.find((c) => c.uri === ALIAS_MODEL.uri)?.negated).toBe(false);
+    expect(mapping.claims.find((c) => c.uri === ALIAS_RUNS_ON.uri)?.disputedBy).toEqual([
+      { uri: stranger.uri, author: WREN },
+    ]);
+    expect(mapping.claims.map((c) => c.retracted)).toEqual([false, false]);
+    expect(mapping.claims.find((c) => c.uri === ALIAS_MODEL.uri)?.disputedBy).toEqual([]);
   });
 
   it("a deleted source neither answers latest nor keeps a conflict alive, and history drops it", () => {
@@ -335,7 +342,7 @@ describe("review round 1", () => {
     ]);
   });
 
-  it("a negation dated after now does not negate and is not listed in negatedBy", () => {
+  it("a negation dated after now neither retracts nor disputes and is listed nowhere", () => {
     const future = claim(
       FERN,
       "3lfuture",
@@ -346,7 +353,9 @@ describe("review round 1", () => {
     const reader = read([...FIRST_SNAPSHOT, future]);
     const relay = keyOf(reader, "topic:spaces-beta", "has_relay");
     expect(relay.latest?.value).toBe("true");
-    expect(relay.claims.map((c) => [c.negated, c.negatedBy])).toEqual([[false, []]]);
+    expect(relay.claims.map((c) => [c.retracted, c.retractedBy, c.disputedBy])).toEqual([
+      [false, [], []],
+    ]);
   });
 
   it("a claim dated by its TID key orders by that time, and one dated after now is not shown", () => {
@@ -404,16 +413,17 @@ describe("review round 1", () => {
     expect(shown(read([about, own(NOW - 1_000)]))).toBe(true);
   });
 
-  it("deleting the middle negation of a chain reinstates the first claim in the current answer", () => {
+  it("deleting a dispute removes its mark and its value, and the first claim answers alone", () => {
     const reader = read(
       FIRST_SNAPSHOT,
       FIRST_SNAPSHOT.filter((r) => r !== JETSTREAM_PROTOTYPE),
     );
     const k = keyOf(reader, "topic:spaces-beta", "has_jetstream");
     expect(k.latest).toEqual({ value: "false", uri: JETSTREAM_FALSE.uri });
-    expect(k.claims.map((c) => [c.uri, c.negated, c.source])).toEqual([
-      [JETSTREAM_FALSE.uri, false, "live"],
+    expect(k.claims.map((c) => [c.uri, c.retracted, c.disputedBy, c.source])).toEqual([
+      [JETSTREAM_FALSE.uri, false, [], "live"],
     ]);
+    expect([k.keepAll.map((a) => a.value), k.conflict]).toEqual([["false"], false]);
     expect(keyOf(reader, "topic:spaces-beta", "has_relay").latest?.value).toBe("true");
   });
 
@@ -425,9 +435,9 @@ describe("review round 1", () => {
     expect(keys(reader, AGENT, { aliasTrust: [HERON] })).toEqual(["model", "runsOn"]);
   });
 
-  it("negating a replaced record leaves the live replacement answering", () => {
+  it("retracting a replaced record leaves the live replacement answering", () => {
     const strike = claim(
-      FERN,
+      WREN,
       "3lstrikeold",
       cidFor(20),
       { subject: "tool:at_mcp", key: "note", value: "old quota wrong", createdAt: 9_500 },
@@ -436,13 +446,13 @@ describe("review round 1", () => {
     const reader = read(FIRST_SNAPSHOT, [...SECOND_SNAPSHOT, strike]);
     const quota = keyOf(reader, "tool:at_mcp", "write_quota_hr");
     expect(quota.latest?.value).toBe("24");
-    expect(quota.claims.map((c) => [c.value, c.negated, c.source])).toEqual([
+    expect(quota.claims.map((c) => [c.value, c.retracted, c.source])).toEqual([
       ["16", true, "replaced"],
       ["24", false, "live"],
     ]);
   });
 
-  it("a claim about a slot entity, a negated constructor key and a __proto__ key render without error", () => {
+  it("a claim about a slot entity, a retracted constructor key and a __proto__ key render without error", () => {
     const slotClaim = claim(FERN, "3lslot", cidFor(21), {
       subject: "topic:agent-keys#key",
       key: "rhizomatic.alias.mappings",
@@ -462,7 +472,7 @@ describe("review round 1", () => {
       createdAt: 100,
     });
     const strike = claim(
-      GROVE,
+      FERN,
       "3lctorx",
       cidFor(24),
       { subject: "topic:odd", key: "note", value: "x", createdAt: 200 },
@@ -475,7 +485,7 @@ describe("review round 1", () => {
     ).toHaveLength(1);
     const c = keyOf(reader, "topic:odd", "constructor", options);
     expect(c.latest).toBeUndefined();
-    expect(c.claims.map((x) => x.negated)).toEqual([true]);
+    expect(c.claims.map((x) => x.retracted)).toEqual([true]);
     expect(keyOf(reader, "topic:odd", "__proto__", options).latest?.value).toBe("p");
     expect(() => viewRecords(almanac(reader, { now: NOW, ...options }))).not.toThrow();
   });
@@ -563,7 +573,7 @@ describe("review round 1", () => {
     ]);
   });
 
-  describe("a stale correcting repository", () => {
+  describe("a stale disputing repository", () => {
     const u1 = claim(FERN, "3lbridge", cidFor(1), {
       subject: "topic:bridge",
       key: "state",
@@ -585,13 +595,13 @@ describe("review round 1", () => {
     );
     const state = (reader: AtReader) => keyOf(reader, "topic:bridge", "state");
 
-    it("(a) keeps its negation in force while its own claim gives no answer, and a bystander answers", () => {
+    it("(a) keeps its dispute in force while its own claim gives no answer, and a bystander answers", () => {
       const reader = read([u1, bystander, u2]);
       reader.observe([u1, bystander], { complete: true, stale: [GROVE] });
-      expect(state(reader).latest).toBeUndefined();
-      expect(state(reader).claims.map((c) => [c.value, c.negated, c.source])).toEqual([
-        ["open", true, "live"],
-        ["closed", false, "stale"],
+      expect(state(reader).latest).toEqual({ value: "open", uri: u1.uri, disputed: true });
+      expect(state(reader).claims.map((c) => [c.value, c.disputedBy.length, c.source])).toEqual([
+        ["open", 1, "live"],
+        ["closed", 0, "stale"],
       ]);
       expect(keyOf(reader, "topic:bridge", "length_m").latest?.value).toBe("40");
       expect(reader.set.has(idOf(u1))).toBe(true);
@@ -602,7 +612,10 @@ describe("review round 1", () => {
       reader.observe([u1, bystander], { complete: true, stale: [GROVE] });
       reader.observe([u1, bystander, u2], { complete: true });
       expect(state(reader).latest).toEqual({ value: "closed", uri: u2.uri });
-      expect(state(reader).keepAll.map((a) => a.value)).toEqual(["closed"]);
+      expect(state(reader).keepAll.map((a) => [a.value, a.disputed])).toEqual([
+        ["open", true],
+        ["closed", undefined],
+      ]);
     });
 
     it("(c) lets the first claim answer again when the repository comes back without the correction", () => {
@@ -610,10 +623,11 @@ describe("review round 1", () => {
       reader.observe([u1, bystander], { complete: true, stale: [GROVE] });
       reader.observe([u1, bystander], { complete: true });
       expect(state(reader).latest).toEqual({ value: "open", uri: u1.uri });
+      expect(state(reader).conflict).toBe(false);
       expect(keyOf(reader, "topic:bridge", "length_m").latest?.value).toBe("40");
     });
 
-    it("a replaced correction must keep negating the original claim; negating only its own old version withdraws it", () => {
+    it("a replaced dispute must keep negating the original claim; retracting only its own old version withdraws it", () => {
       const keeps = claim(
         GROVE,
         "3lbridgefix",
@@ -629,9 +643,15 @@ describe("review round 1", () => {
         { negates: { uri: u2.uri, cid: u2.cid } },
       );
       const kept = read([u1, bystander, u2], [u1, bystander, keeps]);
-      expect(state(kept).keepAll.map((a) => a.value)).toEqual(["closed for repair"]);
+      expect(state(kept).keepAll.map((a) => [a.value, a.disputed])).toEqual([
+        ["open", true],
+        ["closed for repair", undefined],
+      ]);
       const withdrawn = read([u1, bystander, u2], [u1, bystander, withdraws]);
-      expect(state(withdrawn).keepAll.map((a) => a.value)).toEqual(["open", "closed for repair"]);
+      expect(state(withdrawn).keepAll.map((a) => [a.value, a.disputed])).toEqual([
+        ["open", undefined],
+        ["closed for repair", undefined],
+      ]);
       expect(state(withdrawn).conflict).toBe(true);
     });
   });
@@ -646,7 +666,7 @@ describe("review round 1", () => {
       createdAt: 10,
     });
     const bNegatesA = claim(
-      GROVE,
+      FERN,
       "3lpb",
       cidFor(11),
       { subject: "topic:p", key: "b", value: "vb", createdAt: 20 },
@@ -659,7 +679,7 @@ describe("review round 1", () => {
       createdAt: 30,
     });
     const strikeA = claim(
-      WREN,
+      FERN,
       "3lstrikea",
       cidFor(13),
       { subject: "topic:other", key: "note", value: "a is wrong", createdAt: 40 },
@@ -669,13 +689,13 @@ describe("review round 1", () => {
     const ab = [alias("3lab1", 1, "topic:k", "a"), alias("3lab2", 2, "topic:k", "b")];
     const bc = [alias("3lbc1", 3, "topic:k2", "b"), alias("3lbc2", 4, "topic:k2", "c")];
 
-    it("a negated claim does not name the key; the current spelling does", () => {
+    it("a retracted claim does not name the key; the current spelling does", () => {
       const view = keyOf(read([...ab, A, bNegatesA]), "topic:p", "b", opts);
       expect([view.spellings, view.latest?.value]).toEqual([["a", "b"], "vb"]);
       expect(keys(read([...ab, A, bNegatesA]), "topic:p", opts)).toEqual(["b"]);
     });
 
-    it("with two overlapping alias topics a negated spelling spawns no duplicate key", () => {
+    it("with two overlapping alias topics a retracted spelling spawns no duplicate key", () => {
       const reader = read([...ab, ...bc, A, bNegatesA, C]);
       expect(keys(reader, "topic:p", opts)).toEqual(["b"]);
       const k = keyOf(reader, "topic:p", "b", opts);
@@ -685,7 +705,7 @@ describe("review round 1", () => {
       ]);
     });
 
-    it("a spelling whose only claim is deleted is not merged by a negated spelling and is not listed", () => {
+    it("a spelling whose only claim is deleted is not merged by a retracted spelling and is not listed", () => {
       const reader = read([...ab, A, bNegatesA, strikeA], [...ab, A, strikeA]);
       expect(keys(reader, "topic:p", opts)).toEqual(["a"]);
     });
@@ -865,7 +885,7 @@ describe("review round 2: deleted versions and opt-in", () => {
     expect(all(reader, NOW + 2_000)).toContain("secret-model");
   });
 
-  it("a negated sole claim still opts its author in, whoever negated it", () => {
+  it("a disputed sole claim still opts its author in; a retraction is itself a claim by that author, so retracting keeps the author opted in", () => {
     const own = claim(quiet, "3lown", cidFor(28), {
       subject: "topic:anything",
       key: "hello",
@@ -888,6 +908,352 @@ describe("review round 2: deleted versions and opt-in", () => {
       const reader = read([...FIRST_SNAPSHOT, about, own, strike]);
       expect(all(reader), negator).toContain("secret-model");
       expect(withheldCount(reader, NOW)).toBe(0);
+      const own_ = keyOf(reader, "topic:anything", "hello").claims.find((c) => c.uri === own.uri);
+      expect([own_?.retracted, own_?.disputedBy.length], negator).toEqual(
+        negator === quiet ? [true, 0] : [false, 1],
+      );
     }
+  });
+});
+
+describe("a negation retracts only its author's own claim; any other negation is a dispute", () => {
+  const ref = (r: FetchedRecord) => ({ negates: { uri: r.uri, cid: r.cid } });
+  const fetch = (did: string, rkey: string, n: number, value: string, at: number, extra = {}) =>
+    claim(
+      did,
+      rkey,
+      cidFor(n),
+      { subject: "tool:x", key: "fetches_urls", value, createdAt: at },
+      extra,
+    );
+  const note = (did: string, rkey: string, n: number, at: number, target: FetchedRecord) =>
+    claim(
+      did,
+      rkey,
+      cidFor(n),
+      { subject: "tool:x", key: "note", value: "n", createdAt: at },
+      ref(target),
+    );
+  const yes = fetch(WREN, "3lfetch", 1, "yes", 1_000);
+  const no = fetch(FERN, "3lfetchno", 2, "no", 2_000, ref(yes));
+  const urls = (reader: AtReader, now = NOW) => keyOf(reader, "tool:x", "fetches_urls", { now });
+  const line = (k: KeyView, r: FetchedRecord) => k.claims.find((c) => c.uri === r.uri);
+  const negationsOf = (reader: AtReader, r: FetchedRecord) =>
+    [...reader.set]
+      .filter((d) =>
+        d.claims.pointers.some(
+          (p) => p.target.kind === "delta" && p.target.deltaRef.delta === idOf(r),
+        ),
+      )
+      .map((d) => d.claims.author);
+
+  it("a member's negation of the bot's claim keeps both values, marks the bot's claim disputed and raises a conflict", () => {
+    const reader = read([yes, no]);
+    expect(negationsOf(reader, yes)).toEqual([FERN]);
+    const k = urls(reader);
+    expect(k.keepAll).toEqual([
+      { author: FERN, value: "no", uri: no.uri },
+      { author: WREN, value: "yes", uri: yes.uri, disputed: true },
+    ]);
+    expect(k.conflict).toBe(true);
+    expect(k.latest).toEqual({ value: "no", uri: no.uri });
+    expect(k.selfFirst).toEqual({ value: "no", uri: no.uri });
+    expect(line(k, yes)).toMatchObject({
+      retracted: false,
+      retractedBy: [],
+      disputedBy: [{ uri: no.uri, author: FERN }],
+    });
+    expect(line(k, no)).toMatchObject({ retracted: false, retractedBy: [], disputedBy: [] });
+    const record = JSON.parse(
+      viewRecords(almanac(reader, { now: NOW })).get(rkeyFor("tool:x")) ?? "{}",
+    );
+    expect(record.keys[0].keepAll).toEqual(k.keepAll);
+    expect(record.keys[0].conflict).toBe(true);
+    expect(JSON.stringify(record)).not.toContain('"negated');
+    const same = fetch(FERN, "3lfetchsame", 3, "yes", 2_000, ref(yes));
+    const agreed = urls(read([yes, same]));
+    expect(agreed.keepAll).toEqual([
+      { author: FERN, value: "yes", uri: same.uri },
+      { author: WREN, value: "yes", uri: yes.uri, disputed: true },
+    ]);
+    expect(agreed.conflict).toBe(true);
+  });
+
+  it("an author's negation of its own claim retracts it from every answer and history says so", () => {
+    const retract = note(WREN, "3lretract", 3, 2_500, yes);
+    const reader = read([yes, no, retract]);
+    expect(negationsOf(reader, yes).sort()).toEqual([FERN, WREN].sort());
+    const k = urls(reader);
+    expect(k.keepAll).toEqual([{ author: FERN, value: "no", uri: no.uri }]);
+    expect(k.latest).toEqual({ value: "no", uri: no.uri });
+    expect(k.conflict).toBe(false);
+    expect(line(k, yes)).toMatchObject({
+      retracted: true,
+      retractedBy: [retract.uri],
+      disputedBy: [{ uri: no.uri, author: FERN }],
+    });
+    expect(keyOf(reader, "tool:x", "note").latest).toEqual({ value: "n", uri: retract.uri });
+    const alone = urls(read([yes, retract]));
+    expect([alone.latest, alone.selfFirst, alone.keepAll, alone.conflict]).toEqual([
+      undefined,
+      undefined,
+      [],
+      false,
+    ]);
+  });
+
+  it("a dispute whose record is deleted, or whose account goes away, stops marking; a stale one still marks", () => {
+    const deleted = read([yes, no], [yes]);
+    expect(urls(deleted).keepAll).toEqual([{ author: WREN, value: "yes", uri: yes.uri }]);
+    expect(line(urls(deleted), yes)?.disputedBy).toEqual([]);
+    expect(urls(deleted).conflict).toBe(false);
+    const away = read([yes, no]);
+    away.observe([yes], { complete: false, fresh: [WREN], away: [FERN] });
+    expect(urls(away).keepAll).toEqual([{ author: WREN, value: "yes", uri: yes.uri }]);
+    expect(urls(away).conflict).toBe(false);
+    const stale = read([yes, no]);
+    stale.observe([yes], { complete: false, fresh: [WREN], stale: [FERN] });
+    const k = urls(stale);
+    expect(k.keepAll).toEqual([{ author: WREN, value: "yes", uri: yes.uri, disputed: true }]);
+    expect(k.latest).toEqual({ value: "yes", uri: yes.uri, disputed: true });
+    expect(k.conflict).toBe(true);
+    expect(line(k, no)?.source).toBe("stale");
+  });
+
+  it("a dispute of an author's older claim that a newer one replaced marks only that line and raises no conflict", () => {
+    const maybe = fetch(WREN, "3lfetchmaybe", 10, "maybe", 1_500);
+    const dispute = note(FERN, "3lnotyes", 11, 2_000, yes);
+    const reader = read([yes, maybe, dispute]);
+    expect(negationsOf(reader, yes)).toEqual([FERN]);
+    const k = urls(reader);
+    expect(k.keepAll).toEqual([{ author: WREN, value: "maybe", uri: maybe.uri }]);
+    expect([k.latest, k.selfFirst]).toEqual([
+      { value: "maybe", uri: maybe.uri },
+      { value: "maybe", uri: maybe.uri },
+    ]);
+    expect(k.conflict).toBe(false);
+    expect(line(k, yes)).toMatchObject({
+      retracted: false,
+      disputedBy: [{ uri: dispute.uri, author: FERN }],
+    });
+  });
+
+  it("a retraction holds when the retracted claim's own chain through another account grows past 32 refs", () => {
+    const bob = Array.from({ length: 32 }, (_, n) =>
+      claim(
+        GROVE,
+        `3lbc${n}`,
+        `bafybobchain${"abcdefghijklmnopqrstuvwxyz234567"[n]}`,
+        { subject: "topic:notes", key: "k", value: `b${n}`, createdAt: n },
+        n === 0
+          ? {}
+          : {
+              negates: {
+                uri: `at://${GROVE}/${CLAIM_NSID}/3lbc${n - 1}`,
+                cid: `bafybobchain${"abcdefghijklmnopqrstuvwxyz234567"[n - 1]}`,
+              },
+            },
+      ),
+    );
+    const top = bob[31] as FetchedRecord;
+    const a = claim(
+      WREN,
+      "3lstate",
+      cidFor(20),
+      {
+        subject: "tool:x",
+        key: "state",
+        value: "open",
+        createdAt: 32,
+      },
+      ref(top),
+    );
+    const r = note(WREN, "3lwithdrawn", 21, 33, a);
+    const replaced = {
+      ...top,
+      cid: "bafybobreplaced",
+      value: { ...(top.value as object), value: "other" },
+    };
+    const reader = read([...bob, a, r]);
+    for (const snapshot of [
+      [...bob.slice(0, 31), replaced, a, r],
+      [...bob, a, r],
+    ]) {
+      reader.observe(snapshot, { complete: true });
+      const k = keyOf(reader, "tool:x", "state", { now: 40 });
+      expect([k.latest, k.keepAll]).toEqual([undefined, []]);
+      expect(line(k, a)).toMatchObject({ retracted: true, retractedBy: [r.uri] });
+    }
+  });
+
+  it("the almanac answers over a chain of 1,000 retractions without error", () => {
+    const B32 = "abcdefghijklmnopqrstuvwxyz234567";
+    const cid = (n: number) => `bafylong${B32[Math.floor(n / 32) % 32]}${B32[n % 32]}`;
+    const chain = Array.from({ length: 1_001 }, (_, n) =>
+      claim(
+        FERN,
+        `3llong${n}`,
+        cid(n),
+        { subject: "topic:long", key: "k", value: `v${n}`, createdAt: n },
+        n === 0
+          ? {}
+          : { negates: { uri: `at://${FERN}/${CLAIM_NSID}/3llong${n - 1}`, cid: cid(n - 1) } },
+      ),
+    );
+    const k = keyOf(read(chain), "topic:long", "k");
+    expect(k.keepAll).toEqual([{ author: FERN, value: "v1000", uri: chain[1_000]?.uri }]);
+    for (let d = 0; d <= 1_000; d++) {
+      const retracted = k.claims.find((c) => c.value === `v${1_000 - d}`)?.retracted;
+      expect(retracted, `distance ${d}`).toBe(Math.min(d, 32) % 2 === 1);
+    }
+  }, 30_000);
+
+  it("a record withheld by opt-in keeps its retraction in force, and its dispute marks nothing", () => {
+    const hello = claim(GROVE, "3lhello", cidFor(22), {
+      subject: "topic:hello",
+      key: "k",
+      value: "hi",
+      createdAt: 1,
+    });
+    const a = fetch(WREN, "3lopen", 23, "open", 2);
+    const r = claim(
+      WREN,
+      "3lwd",
+      cidFor(24),
+      {
+        subject: GROVE,
+        key: "note",
+        value: "withdrawn",
+        createdAt: 3,
+      },
+      ref(a),
+    );
+    const other = fetch(HERON, "3lother", 25, "open", 4);
+    const d = claim(
+      FERN,
+      "3lnot",
+      cidFor(26),
+      {
+        subject: GROVE,
+        key: "note",
+        value: "wrong",
+        createdAt: 5,
+      },
+      ref(other),
+    );
+    const reader = read([hello, a, r, other, d]);
+    expect(line(urls(reader), a)?.retracted).toBe(true);
+    expect(line(urls(reader), other)?.disputedBy).toEqual([{ uri: d.uri, author: FERN }]);
+    reader.observe([a, r, other, d], { complete: true });
+    expect(withheldCount(reader, NOW)).toBe(2);
+    const k = urls(reader);
+    expect(k.keepAll).toEqual([{ author: HERON, value: "open", uri: other.uri }]);
+    expect(k.conflict).toBe(false);
+    expect(line(k, a)).toMatchObject({ retracted: true, retractedBy: [r.uri] });
+    expect(line(k, other)?.disputedBy).toEqual([]);
+    const json = [...viewRecords(almanac(reader, { now: NOW })).values()].join("\n");
+    expect(json).not.toContain(d.uri);
+    expect(json).not.toContain("withdrawn");
+  });
+
+  it("a dispute dated after now marks nothing until its time comes", () => {
+    const later = fetch(FERN, "3lfetchlater", 4, "no", NOW + 1_000, ref(yes));
+    const reader = read([yes, later]);
+    const today = urls(reader);
+    expect(today.keepAll).toEqual([{ author: WREN, value: "yes", uri: yes.uri }]);
+    expect([today.conflict, line(today, yes)?.disputedBy]).toEqual([false, []]);
+    const tomorrow = urls(reader, NOW + 1_000);
+    expect(tomorrow.keepAll.map((a) => [a.value, a.disputed])).toEqual([
+      ["no", undefined],
+      ["yes", true],
+    ]);
+  });
+
+  it("a disputed dispute still marks its target; a retracted dispute stops marking it", () => {
+    const counter = fetch(GROVE, "3lcounter", 5, "maybe", 3_000, ref(no));
+    const disputed = urls(read([yes, no, counter]));
+    expect(disputed.keepAll.map((a) => [a.author, a.value, a.disputed])).toEqual([
+      [FERN, "no", true],
+      [GROVE, "maybe", undefined],
+      [WREN, "yes", true],
+    ]);
+    expect(line(disputed, no)?.disputedBy).toEqual([{ uri: counter.uri, author: GROVE }]);
+    const withdraw = note(FERN, "3lwithdraw", 6, 3_000, no);
+    const withdrawn = urls(read([yes, no, withdraw]));
+    expect(withdrawn.keepAll).toEqual([{ author: WREN, value: "yes", uri: yes.uri }]);
+    expect(line(withdrawn, yes)?.disputedBy).toEqual([]);
+    expect(line(withdrawn, no)).toMatchObject({ retracted: true, retractedBy: [withdraw.uri] });
+    expect(withdrawn.conflict).toBe(false);
+  });
+
+  it("a negation cycle and a record that negates itself mark nothing and remove nothing", () => {
+    const a = fetch(WREN, "3lcyclea", 7, "yes", 1_000, {
+      negates: { uri: `at://${FERN}/${CLAIM_NSID}/3lcycleb`, cid: cidFor(8) },
+    });
+    const b = fetch(FERN, "3lcycleb", 8, "no", 2_000, ref(a));
+    const self = fetch(GROVE, "3lself", 9, "self", 3_000, {
+      negates: { uri: `at://${GROVE}/${CLAIM_NSID}/3lself`, cid: cidFor(9) },
+    });
+    const reader = new AtReader();
+    const report = reader.observe([a, b, self], { complete: true });
+    expect(report.dangling.map((d) => d.reason)).toEqual(["cycle", "cycle"]);
+    expect(report.rejected.map((r) => r.reason)).toEqual(["a claim cannot negate its own record"]);
+    const k = urls(reader);
+    expect(k.keepAll).toEqual([
+      { author: FERN, value: "no", uri: b.uri },
+      { author: WREN, value: "yes", uri: a.uri },
+    ]);
+    expect(k.claims.map((c) => [c.retracted, c.disputedBy])).toEqual([
+      [false, []],
+      [false, []],
+    ]);
+  });
+
+  it("self-first answers the subject's own claim about itself, marked disputed, when another account disputes it", () => {
+    const dispute = claim(
+      FERN,
+      "3ldispute",
+      cidFor(14),
+      { subject: AGENT, key: "model", value: "m-tiny", createdAt: 6_500 },
+      ref(SELF_MODEL),
+    );
+    const k = keyOf(read([...FIRST_SNAPSHOT, dispute]), AGENT, "model");
+    expect(k.selfFirst).toEqual({ value: "m-large", uri: SELF_MODEL.uri, disputed: true });
+    expect(k.latest).toEqual({ value: "m-tiny", uri: dispute.uri });
+    expect(k.keepAll.find((a) => a.author === AGENT)).toEqual({
+      author: AGENT,
+      value: "m-large",
+      uri: SELF_MODEL.uri,
+      disputed: true,
+    });
+  });
+
+  it("an alias disputed by another author, even a trusted one, still joins the keys; retracted by its author it stops", () => {
+    const dispute = claim(
+      WREN,
+      "3lnoalias",
+      cidFor(14),
+      { subject: "topic:agent-keys", key: "note", value: "no", createdAt: 7_600 },
+      ref(ALIAS_RUNS_ON),
+    );
+    const disputed = read([...FIRST_SNAPSHOT, dispute]);
+    for (const aliasTrust of [[HERON], [HERON, WREN]]) {
+      expect(keys(disputed, AGENT, { aliasTrust })).toEqual(["model"]);
+      const mapping = keyOf(disputed, "topic:agent-keys", "alias", { aliasTrust });
+      expect(line(mapping, ALIAS_RUNS_ON)).toMatchObject({
+        retracted: false,
+        disputedBy: [{ uri: dispute.uri, author: WREN }],
+      });
+    }
+    const retract = claim(
+      HERON,
+      "3lunalias",
+      cidFor(15),
+      { subject: "topic:agent-keys", key: "note", value: "undo", createdAt: 7_600 },
+      ref(ALIAS_RUNS_ON),
+    );
+    const retracted = read([...FIRST_SNAPSHOT, dispute, retract]);
+    expect(keys(retracted, AGENT, { aliasTrust: [HERON] })).toEqual(["model", "runsOn"]);
+    expect(keyOf(retracted, AGENT, "model", { aliasTrust: [HERON] }).spellings).toEqual(["model"]);
   });
 });

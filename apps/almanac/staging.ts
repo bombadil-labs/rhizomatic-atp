@@ -435,7 +435,10 @@ export interface KeyReport {
   readonly latest?: string;
   readonly selfFirst?: string;
   readonly keepAll: readonly string[];
+  readonly disputed: readonly string[];
   readonly claims: number;
+  readonly disputedClaims: number;
+  readonly retractedClaims: number;
   readonly conflict: boolean;
 }
 
@@ -466,6 +469,30 @@ export interface StageReport {
 
 const strings = (v: unknown) => list(v).flatMap((x) => text(x) ?? []);
 const answer = (v: unknown) => text(isMap(v) ? v.value : undefined);
+const disputedAnswer = (v: unknown) => isMap(v) && v.disputed === true;
+
+export function keyReport(k: unknown): KeyReport {
+  const m = isMap(k) ? k : {};
+  const latest = answer(m.latest);
+  const selfFirst = answer(m.selfFirst);
+  const keepAll = list(m.keepAll);
+  const claims = all(m.claims).map((c) => (isMap(c) ? c : {}));
+  return {
+    key: text(m.key) ?? "",
+    ...(latest === undefined ? {} : { latest }),
+    ...(selfFirst === undefined ? {} : { selfFirst }),
+    keepAll: keepAll.flatMap((x) => answer(x) ?? []),
+    disputed: [
+      ...(disputedAnswer(m.latest) ? ["latest"] : []),
+      ...(disputedAnswer(m.selfFirst) ? ["selfFirst"] : []),
+      ...keepAll.flatMap((x, i) => (disputedAnswer(x) ? [`keepAll[${i}]`] : [])),
+    ],
+    claims: claims.length,
+    disputedClaims: claims.filter((c) => all(c.disputedBy).length > 0).length,
+    retractedClaims: claims.filter((c) => c.retracted === true).length,
+    conflict: m.conflict === true,
+  };
+}
 
 async function botReport(bot: StageAccount, views: Listing): Promise<BotReport> {
   const errors: string[] = [];
@@ -491,20 +518,7 @@ async function botReport(bot: StageAccount, views: Listing): Promise<BotReport> 
     .flatMap(({ item, rkey }) => {
       const value = isMap(item) ? item.value : undefined;
       if (rkey === INDEX_RKEY || !isMap(value)) return [];
-      const keys = list(value.keys).map((k): KeyReport => {
-        const m = isMap(k) ? k : {};
-        const latest = answer(m.latest);
-        const selfFirst = answer(m.selfFirst);
-        return {
-          key: text(m.key) ?? "",
-          ...(latest === undefined ? {} : { latest }),
-          ...(selfFirst === undefined ? {} : { selfFirst }),
-          keepAll: list(m.keepAll).flatMap((x) => answer(x) ?? []),
-          claims: all(m.claims).length,
-          conflict: m.conflict === true,
-        };
-      });
-      return [{ rkey, subject: text(value.subject) ?? "", keys }];
+      return [{ rkey, subject: text(value.subject) ?? "", keys: list(value.keys).map(keyReport) }];
     });
   return {
     handle: bot.handle,
@@ -593,8 +607,9 @@ export function formatReport(r: StageReport): string {
     for (const k of v.keys) {
       out.push(
         `    key ${quoted(k.key)}: latest=${quoted(k.latest)} selfFirst=${quoted(k.selfFirst)} ` +
-          `keepAll=[${k.keepAll.map(quoted).join(", ")}] claims=${k.claims} ` +
-          `conflict=${k.conflict ? "yes" : "no"}`,
+          `keepAll=[${k.keepAll.map(quoted).join(", ")}] disputed=[${k.disputed.join(" ")}] ` +
+          `claims=${k.claims} disputed_claims=${k.disputedClaims} ` +
+          `retracted_claims=${k.retractedClaims} conflict=${k.conflict ? "yes" : "no"}`,
       );
     }
   }

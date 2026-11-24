@@ -52,9 +52,9 @@ function net() {
 type View = {
   keys: {
     key: string;
-    latest?: { value: string };
-    keepAll: { value: string }[];
-    claims: { value: string; source: string; negated: boolean }[];
+    latest?: { value: string; disputed?: boolean };
+    keepAll: { value: string; disputed?: boolean }[];
+    claims: { value: string; source: string; disputedBy: unknown[] }[];
   }[];
 };
 const viewOf = (pds: FakePds, subject: string) =>
@@ -719,7 +719,7 @@ describe("rule 5: the rate cap", () => {
 });
 
 describe("rule 6: the reader needs no new concept", () => {
-  it("a negation on one source corrects a claim on the other; deleting it restores the claim", async () => {
+  it("a negation on one source disputes a claim on the other; deleting it removes the mark", async () => {
     const n = net();
     const held = n.two.claim(D, "r1", "topic:x", "wrong");
     n.one.claim(A, "n1", "topic:x", "right", {
@@ -728,11 +728,16 @@ describe("rule 6: the reader needs no new concept", () => {
     });
     const session = await login(n.two, TWO);
     const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
-    expect(viewOf(n.two, "topic:x")?.keys[0]?.keepAll.map((x) => x.value)).toEqual(["right"]);
+    expect(viewOf(n.two, "topic:x")?.keys[0]?.keepAll.map((x) => [x.value, x.disputed])).toEqual([
+      ["right", undefined],
+      ["wrong", true],
+    ]);
     n.one.repos.get(A)?.delete(`${CLAIM_NSID}/n1`);
     n.one.revs.set(A, 999);
     await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW, state: first.state });
-    expect(viewOf(n.two, "topic:x")?.keys[0]?.keepAll.map((x) => x.value)).toEqual(["wrong"]);
+    expect(viewOf(n.two, "topic:x")?.keys[0]?.keepAll.map((x) => [x.value, x.disputed])).toEqual([
+      ["wrong", undefined],
+    ]);
   });
 
   it("a claim about an account on one source is withheld until that account writes a claim on its own source", async () => {
@@ -980,7 +985,7 @@ describe("S4: an account that is away is not deleted", () => {
     ]);
   });
 
-  it("an account deactivated, then unlisted, then reactivated with unchanged records: away, then its claims, negations and opt-in return", async () => {
+  it("an account deactivated, then unlisted, then reactivated with unchanged records: away, then its claims, disputes and opt-in return", async () => {
     const n = net();
     const wrong = n.one.claim(B, "r1", "topic:x", "wrong");
     const neg = n.one.claim(A, "n1", "topic:x", "right", {
@@ -999,16 +1004,19 @@ describe("S4: an account that is away is not deleted", () => {
       });
     const values = () =>
       viewOf(n.two, "topic:x")
-        ?.keys[0]?.keepAll.map((x) => x.value)
+        ?.keys[0]?.keepAll.map((x) => [x.value, x.disputed === true])
         .sort();
     const first = await run();
-    expect(values()).toEqual(["right"]);
+    expect(values()).toEqual([
+      ["right", false],
+      ["wrong", true],
+    ]);
     expect(viewOf(n.two, A)?.keys[0]?.latest?.value).toBe("about ada");
     n.one.inactive.add(A);
     n.one.revs.set(A, 700);
     const away = await run(first.state);
     expect(away.state.reader.statusOf({ uri: uriOf(A, "n1"), cid: neg.cid })).toBe("away");
-    expect(values()).toEqual(["wrong"]);
+    expect(values()).toEqual([["wrong", false]]);
     expect(viewOf(n.two, A)).toBeUndefined();
     n.one.revs.delete(A);
     const still = await run(away.state);
@@ -1016,7 +1024,10 @@ describe("S4: an account that is away is not deleted", () => {
     n.one.inactive.delete(A);
     n.one.revs.set(A, 701);
     await run(still.state);
-    expect(values()).toEqual(["right"]);
+    expect(values()).toEqual([
+      ["right", false],
+      ["wrong", true],
+    ]);
     expect(viewOf(n.two, A)?.keys[0]?.latest?.value).toBe("about ada");
   });
 
@@ -1081,13 +1092,17 @@ describe("review round 1 fixes", () => {
       createdAt: "2026-01-02T00:00:00Z",
     });
     const session = await login(n.two, TWO);
-    const values = () => viewOf(n.two, "topic:x")?.keys[0]?.keepAll.map((x) => x.value);
+    const values = () =>
+      viewOf(n.two, "topic:x")?.keys[0]?.keepAll.map((x) => [x.value, x.disputed === true]);
     const lines = () =>
       viewOf(n.two, "topic:x")
-        ?.keys[0]?.claims.map((c) => [c.value, c.source, c.negated])
+        ?.keys[0]?.claims.map((c) => [c.value, c.source, c.disputedBy.length > 0])
         .sort();
     const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
-    expect(values()).toEqual(["right"]);
+    expect(values()).toEqual([
+      ["right", false],
+      ["wrong", true],
+    ]);
     n.two.repos.set(A, new Map(n.one.repos.get(A)));
     n.two.revs.set(A, 900);
     n.two.revNames.set(A, first.state.poll?.sources[ONE]?.repos[A]?.rev as string);
@@ -1109,7 +1124,7 @@ describe("review round 1 fixes", () => {
       failures: 1,
       wait: 1,
     });
-    expect(values()).toEqual([]);
+    expect(values()).toEqual([["wrong", true]]);
     expect(lines()).toEqual([
       ["right", "stale", false],
       ["wrong", "live", true],
@@ -1124,7 +1139,7 @@ describe("review round 1 fixes", () => {
       state: { rejections: new Map(), poll: loadState(path, [ONE, TWO]) as SourcesState },
     });
     expect(restarted.stale).toEqual([A]);
-    expect(values()).toEqual([]);
+    expect(values()).toEqual([["wrong", true]]);
     expect(lines()).toEqual([
       ["right", "stale", false],
       ["wrong", "live", true],
@@ -1190,9 +1205,9 @@ describe("review round 1 fixes", () => {
       expect(r.stale).toEqual([A]);
       expect(r.skipped).toBeUndefined();
       const key = viewOf(n.two, "topic:x")?.keys[0];
-      expect(key?.latest).toBeUndefined();
-      expect(key?.keepAll).toEqual([]);
-      expect(key?.claims.map((c) => [c.value, c.source, c.negated]).sort()).toEqual([
+      expect(key?.latest).toMatchObject({ value: "wrong", disputed: true });
+      expect(key?.keepAll.map((x) => [x.value, x.disputed])).toEqual([["wrong", true]]);
+      expect(key?.claims.map((c) => [c.value, c.source, c.disputedBy.length > 0]).sort()).toEqual([
         ["right", "stale", false],
         ["wrong", "live", true],
       ]);
@@ -1484,7 +1499,7 @@ describe("review round 2", () => {
     });
     expect(third.state.poll?.pins[D]).toBe(TWO);
     expect(third.stale).toEqual([D]);
-    expect(keyOn(n.two, "topic:x")?.latest).toBeUndefined();
+    expect(keyOn(n.two, "topic:x")?.latest).toMatchObject({ value: "wrong", disputed: true });
     const path = join(tempDir(), "state.json");
     saveState(path, third.state.poll as SourcesState);
     await runCycle({
@@ -1494,10 +1509,10 @@ describe("review round 2", () => {
       now: NOW,
       state: { rejections: new Map(), poll: loadState(path, [ONE, TWO]) as SourcesState },
     });
-    expect(keyOn(n.two, "topic:x")?.latest).toBeUndefined();
+    expect(keyOn(n.two, "topic:x")?.latest).toMatchObject({ value: "wrong", disputed: true });
     expect(
       keyOn(n.two, "topic:x")
-        ?.claims.map((c) => [c.value, c.negated])
+        ?.claims.map((c) => [c.value, c.disputedBy.length > 0])
         .sort(),
     ).toEqual([
       ["right", false],
@@ -2007,8 +2022,8 @@ describe("review round 3", () => {
       });
       expect(r.stale).toEqual([D]);
       const key = viewOf(n.two, "topic:x")?.keys[0];
-      expect(key?.latest).toBeUndefined();
-      expect(key?.claims.find((c) => c.value === "wrong")?.negated).toBe(true);
+      expect(key?.latest).toMatchObject({ value: "wrong", disputed: true });
+      expect(key?.claims.find((c) => c.value === "wrong")?.disputedBy).toHaveLength(1);
     },
   );
 

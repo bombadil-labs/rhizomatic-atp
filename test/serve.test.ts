@@ -757,7 +757,7 @@ describe("round 1: the cycle and the poller", () => {
     expect(unchanged.halted).toBe("stopped");
   });
 
-  it("after a restart a stale repository's negation stays in force: the corrected value is not published as current", async () => {
+  it("after a restart a stale repository's negation stays in force: the disputed value stays marked disputed", async () => {
     const pds = new FakePds();
     const wrong = pds.claim(A, "r1", "topic:x", "wrong");
     pds.claim(B, "r1", "topic:x", "right", {
@@ -769,10 +769,10 @@ describe("round 1: the cycle and the poller", () => {
     const latest = () =>
       (
         pds.repos.get(ME)?.get(`${VIEW_NSID}/s.topic:x`)?.value as {
-          keys: { latest?: { value: string } }[];
+          keys: { latest?: { value: string; disputed?: boolean } }[];
         }
-      ).keys[0]?.latest?.value;
-    expect(latest()).toBe("right");
+      ).keys[0]?.latest;
+    expect(latest()?.value).toBe("right");
     pds.claim(B, "r2", "topic:y", "more");
     pds.fault = (m, u) =>
       m.endsWith("listRecords") && u.searchParams.get("repo") === B ? reply(500, {}) : undefined;
@@ -784,7 +784,7 @@ describe("round 1: the cycle and the poller", () => {
       state: { rejections: new Map(), poll: first.state.poll as SourcesState },
     });
     expect(restarted.stale).toEqual([B]);
-    expect(latest()).not.toBe("wrong");
+    expect(latest()).toMatchObject({ value: "wrong", disputed: true });
   });
 });
 
@@ -1406,7 +1406,7 @@ describe("round 3", () => {
       (r: { uri: string }) => ({ ...r, uri: r.uri.replace(CLAIM_NSID, "pub.example.other") }),
     ],
   ])(
-    "a negation listed with %s still holds: its target is not republished as current",
+    "a negation listed with %s still holds: its target stays marked disputed",
     async (_, spoil) => {
       const pds = new FakePds();
       const wrong = pds.claim(A, "r1", "topic:x", "wrong");
@@ -1430,9 +1430,9 @@ describe("round 3", () => {
       });
       expect(next.stale).toEqual([B]);
       const view = pds.repos.get(ME)?.get(`${VIEW_NSID}/s.topic:x`)?.value as {
-        keys: { latest?: { value: string } }[];
+        keys: { latest?: { value: string; disputed?: boolean } }[];
       };
-      expect(view.keys[0]?.latest?.value).not.toBe("wrong");
+      expect(view.keys[0]?.latest).toMatchObject({ value: "wrong", disputed: true });
     },
   );
 
@@ -2030,7 +2030,10 @@ describe("round 4: the CLIs against a loopback server", () => {
       const r = await runAsync("apps/almanac/run.ts", "--source", url, "--state", statePath);
       const line = r.stdout.split("\n").find((l) => l.startsWith("s.topic:x\t")) ?? "";
       expect(line).not.toBe("");
-      expect(JSON.parse(line.split("\t")[1] as string).keys[0].latest?.value).not.toBe("wrong");
+      expect(JSON.parse(line.split("\t")[1] as string).keys[0].latest).toMatchObject({
+        value: "wrong",
+        disputed: true,
+      });
     } finally {
       server.close();
     }
@@ -2091,8 +2094,8 @@ describe("round 5", () => {
   const latest = (pds: FakePds, rkey: string) =>
     (
       pds.repos.get(ME)?.get(`${VIEW_NSID}/${rkey}`)?.value as
-        { keys: { latest?: { value: string } }[] } | undefined
-    )?.keys[0]?.latest?.value;
+        { keys: { latest?: { value: string; disputed?: boolean } }[] } | undefined
+    )?.keys[0]?.latest;
 
   it("a publisher at its record bound can always list what it published: a second reconcile writes nothing", async () => {
     const pds = new FakePds();
@@ -2180,7 +2183,7 @@ describe("round 5", () => {
         : undefined;
     const bad = await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW, state });
     expect(bad.stale).toEqual([B]);
-    expect(latest(pds, "s.topic:x")).not.toBe("wrong");
+    expect(latest(pds, "s.topic:x")).toMatchObject({ value: "wrong", disputed: true });
     pds.fault = undefined;
     state = bad.state;
     for (let i = 0; i < 2; i++)
@@ -2188,7 +2191,7 @@ describe("round 5", () => {
         .state;
     expect(inner(state.poll)?.repos[B]?.rev).toBe(`rev${pds.revs.get(B)}`);
     expect(pds.repos.get(ME)?.has(`${VIEW_NSID}/s.topic:y`)).toBe(true);
-    expect(latest(pds, "s.topic:x")).toBe("right");
+    expect(latest(pds, "s.topic:x")).toEqual({ value: "right", uri: `at://${B}/${CLAIM_NSID}/r1` });
   });
 
   it("a stop during the publisher's own listing sends no write", async () => {
@@ -2505,9 +2508,9 @@ describe("round 6", () => {
     });
     expect(next.stale).toEqual([B]);
     const view = pds.repos.get(ME)?.get(`${VIEW_NSID}/s.topic:x`)?.value as {
-      keys: { latest?: { value: string } }[];
+      keys: { latest?: { value: string; disputed?: boolean } }[];
     };
-    expect(view.keys[0]?.latest?.value).not.toBe("wrong");
+    expect(view.keys[0]?.latest).toMatchObject({ value: "wrong", disputed: true });
   });
 
   it.each([

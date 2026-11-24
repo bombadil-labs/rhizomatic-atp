@@ -1,7 +1,12 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { AtReader, CLAIM_NSID, type FetchedRecord } from "../src/index.js";
-import { almanac, viewRecords, type SubjectView } from "../apps/almanac/almanac.js";
+import {
+  almanac,
+  viewRecords,
+  type AlmanacOptions,
+  type SubjectView,
+} from "../apps/almanac/almanac.js";
 import { tidAtMs } from "./tid.js";
 
 const DIDS = ["did:plc:propa", "did:plc:propb", "did:plc:propc", "did:plc:propd"];
@@ -260,28 +265,37 @@ function model(w: World): Answer[] {
     r.negates === undefined
       ? undefined
       : all.find((t) => t.uri === r.negates?.uri && t.cid === r.negates.cid);
-  const blocked = (r: ModelRecord): boolean => {
+  const onCycle = (r: ModelRecord): boolean => {
     const path: ModelRecord[] = [];
     for (let at: ModelRecord | undefined = r; at !== undefined && negating(at);) {
-      if (path.includes(at) || path.length > 32) return true;
+      if (path.includes(at)) return at === r;
       path.push(at);
       at = targetOf(at);
     }
     return false;
   };
-  const negator = (m: ModelRecord) =>
-    published(m) && negating(m) && m.at <= NOW && targetOf(m) !== undefined && !blocked(m);
+  const negator = (m: ModelRecord) => {
+    const target = targetOf(m);
+    return (
+      target !== undefined &&
+      (published(m) || m.did === target.did) &&
+      negating(m) &&
+      m.at <= NOW &&
+      !onCycle(m)
+    );
+  };
   const memo = new Map<ModelRecord, boolean>();
   const alive = (m: ModelRecord): boolean => {
     const known = memo.get(m);
     if (known !== undefined) return known;
-    const result = negator(m) && !all.some((o) => targetOf(o) === m && alive(o));
+    const result = negator(m) && !all.some((o) => targetOf(o) === m && o.did === m.did && alive(o));
     memo.set(m, result);
     return result;
   };
-  const hidden = (t: ModelRecord) => all.some((m) => targetOf(m) === t && alive(m));
+  const by = (t: ModelRecord, same: boolean) =>
+    all.some((m) => targetOf(m) === t && (m.did === t.did) === same && alive(m));
   const shown = all.filter(
-    (r) => published(r) && statusOf(r) === "live" && r.at <= NOW && !hidden(r),
+    (r) => published(r) && statusOf(r) === "live" && r.at <= NOW && !by(r, true),
   );
   const groups = new Map<string, ModelRecord[]>();
   for (const r of shown) {
@@ -293,21 +307,25 @@ function model(w: World): Answer[] {
   const out: Answer[] = [];
   for (const [k, rs] of groups) {
     const [subject, key] = JSON.parse(k) as [string, string];
+    const answer = (r: ModelRecord) => ({
+      value: r.value,
+      uri: r.uri,
+      ...(by(r, false) ? { disputed: true } : {}),
+    });
     const latest = newest(rs);
     const own = rs.filter((r) => r.did === subject);
     const self = own.length > 0 ? newest(own) : latest;
     const authors = [...new Set(rs.map((r) => r.did))].sort();
-    const keepAll = authors.map((did) => {
-      const n = newest(rs.filter((r) => r.did === did));
-      return { author: did, value: n.value, uri: n.uri };
-    });
+    const heads = authors.map((did) => newest(rs.filter((r) => r.did === did)));
+    const keepAll = heads.map((r) => ({ author: r.did, ...answer(r) }));
     out.push([
       subject,
       key,
-      { value: latest.value, uri: latest.uri },
-      { value: self.value, uri: self.uri },
+      answer(latest),
+      answer(self),
       keepAll,
-      new Set(keepAll.map((a) => a.value)).size > 1,
+      new Set(keepAll.map((a) => a.value)).size > 1 ||
+        [latest, self, ...heads].some((r) => by(r, false)),
     ]);
   }
   const order = (a: Answer) => JSON.stringify([a[0], a[1]]);
@@ -407,12 +425,72 @@ describe("reading is a function of the records, not of how they arrive", () => {
     );
   });
 
-  it("property M: the current answers equal a naive reference model of the final state (no aliases)", () => {
+  it("property M: the current answers equal a naive reference model of the final state (no aliases; the generator's chains hold at most 8 records, so the 32-level cap of a negation is never reached)", () => {
     fc.assert(
       fc.property(world, (w) => {
         expect(current(almanac(sequence(w), PLAIN))).toEqual(model(w));
       }),
       RUNS,
+    );
+  });
+
+  it("property R: when the other account is not trusted for aliases, its writes change no value, spelling or retraction of an account's own claims, nor the key when no alias merges keys [gap: a negation cycle through the account's own records, possible only with forged CIDs, stops a retraction on it]", () => {
+    const [mine, theirs] = [DIDS[0] as string, DIDS[1] as string];
+    const own = (w: World, options: AlmanacOptions) =>
+      almanac(sequence(w), options)
+        .flatMap((v) =>
+          v.keys.flatMap((k) => {
+            const key = options.aliasTrust?.length === 0 ? k.key : "";
+            const spelling = (uri: string) => k.claims.find((c) => c.uri === uri)?.spelling;
+            return [
+              ...k.keepAll
+                .filter((a) => a.author === mine)
+                .map((a) =>
+                  JSON.stringify(["answer", v.subject, key, spelling(a.uri), a.value, a.uri]),
+                ),
+              ...k.claims
+                .filter((c) => c.author === mine)
+                .map((c) =>
+                  JSON.stringify([
+                    "line",
+                    v.subject,
+                    key,
+                    c.spelling,
+                    c.uri,
+                    c.cid,
+                    c.retracted,
+                    c.retractedBy,
+                    c.source,
+                  ]),
+                ),
+            ];
+          }),
+        )
+        .sort();
+    const without = (w: World): World => ({
+      ...w,
+      steps: w.steps.map((step) => ({
+        ...step,
+        versions: step.versions.map((v, slot) => (didOfSlot(w, slot) === theirs ? null : v)),
+      })),
+    });
+    const ownCycleFree = (w: World) => {
+      const reader = new AtReader();
+      const reports = w.steps.map((_, n) => {
+        const { records: rs, stale, away } = cycle(w, n);
+        return reader.observe(rs, { complete: true, stale, away });
+      });
+      const dangling = reports.at(-1)?.dangling ?? [];
+      return dangling.every((d) => d.reason !== "cycle" || didOf(d) !== mine);
+    };
+    fc.assert(
+      fc.property(world, fc.subarray(DIDS), (w, aliasTrust) => {
+        fc.pre(!aliasTrust.includes(theirs));
+        fc.pre(w.slots.some((s) => DIDS[s.did] === theirs) && ownCycleFree(w));
+        const options = { now: NOW, aliasTrust };
+        expect(own(w, options)).toEqual(own(without(w), options));
+      }),
+      { ...RUNS, maxSkipsPerRun: 1000 },
     );
   });
 

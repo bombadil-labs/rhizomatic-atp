@@ -86,20 +86,26 @@ negating record.
 
 - A `live` or `stale` record makes negation deltas. A stale record was not read this cycle. Its
   last admitted version still negates, so a failed read never brings a corrected claim back.
-- It negates every delta of a `live` or `stale` target: the claim and the target's own negations.
+- It negates the claim of a `live` or `stale` target, and the target's own negations.
 - So a record that negates a negating record reinstates the first target (SPEC-2 §4.3).
 - For any other target, it negates only the target's claim.
 - The reader needs that exact URI and CID. Otherwise the ref is `dangling`, reason `unseen`.
 - The reader never guesses a target.
-- A chain of refs through `live` or `stale` records that loops is `cycle`. A chain of up to 32
-  refs works. One of 33 or more is `too deep`.
-  Such a chain makes no negation.
+- A record whose chain of refs through `live` or `stale` records returns to it is `cycle`. It
+  makes no negation. A record whose chain only enters a cycle still negates its own target.
+- A chain of any length still makes each direct negation. A long chain is not an error.
+- A record cancels its target's negations only 32 levels down (`MAX_NEGATION_CHAIN`). Past 32
+  levels, a record does not cancel the effect of a record further down the chain.
+- So in a chain of one author's own retractions, take a claim at distance d from the newest
+  record. It is retracted exactly when min(d, 32) is odd.
+- So each record makes at most 33 deltas, and the work is linear in the length of a chain.
 - A record may negate an earlier CID at its own URI. It may not negate its own URI and CID.
 - To edit a correction in place, keep `negates` on the ORIGINAL claim. A replacement that
   negates only its own previous version withdraws the correction, and the first claim answers
   again. This is reinstatement, and it is intended.
 
-Who may negate whom: any author may negate any claim. The almanac applies no negation trust.
+Any author may write a negation of any claim. The reader makes a negation delta for each one.
+What a negation does is the almanac's rule, below.
 
 ### What the reader keeps
 
@@ -339,7 +345,7 @@ rkey>`. It ignores the others and never deletes them.
   committed late, a view can be wrong for up to one cycle.
 - An incomplete account listing never causes a delete or a write.
 - A repository that cannot be read keeps its last saved records in force. Its claims give no
-  current answer, its negations hold, and its opt-in holds. A view whose only claim is in such a
+  current answer, its retractions and disputes hold, and its opt-in holds. A view whose only claim is in such a
   repository stays, with that claim marked `stale`.
 - A repository that was never read with success contributes nothing. So with a new or deleted
   state file, a view can be missing until that repository is read.
@@ -394,14 +400,69 @@ The almanac reads claims and builds one view for each subject. Each key gets thr
 - `keepAll`: the current value of each author. Many writes by one author count as one observer.
 
 The answers use only claims from `live` records, and negations from `live` or `stale` records,
-that are valid at `now`. Alias mappings follow the same rule. A deleted negation stops
-suppressing its target. A `stale` claim gives no answer until its repository is read again.
+that are valid at `now`. Alias mappings follow the same rule. A `stale` claim gives no answer
+until its repository is read again.
+
+### Retraction and dispute
+
+The almanac never picks a winner. A negation has one of two effects. Its author decides which.
+
+- A negation is a retraction when its author is the author of the claim it names.
+- A retracted claim leaves every answer. Only the author of a claim can retract it.
+- A negation by any other author is a dispute. A dispute removes nothing.
+- A disputed claim stays in `latest`, `selfFirst` and `keepAll`.
+- An answer whose claim has a dispute carries `disputed: true`.
+- `conflict` is true when the values in `keepAll` differ, or when an answer is disputed.
+- An answer is `latest`, `selfFirst` or a `keepAll` entry. A reader can check `conflict` from them.
+- A dispute of an older claim that its author replaced with a newer one sets no `conflict`. Its
+  claim line still shows the dispute in `disputedBy`.
+- A dispute is also a claim. Its value answers for its author, as any claim does.
+- A negation dated after `now` does nothing yet.
+- A deleted negation, or a negation from an account that is away, does nothing.
+- The saved negation of a `stale` repository still holds, as a retraction or a dispute.
+- A negation can name another negation. A retraction of a dispute ends the dispute.
+- A retraction of a retraction brings the first claim back.
+- A dispute of a dispute changes nothing about the first claim. Both stay marked.
+- A record on a negation cycle makes no negation. So it retracts and disputes nothing.
+- A long chain behind a claim does not stop a retraction of that claim. The retraction depends
+  only on the retracting record, its target, and the target author's own records.
+- A record that names its own URI and CID is refused.
+- The rhizomatic negation reader decides which retractions take effect. Its suppression rule
+  counts a negation only when the negation's author is the target's author.
+
+What another account cannot do, and the limits of that promise:
+
+- An account that is not in `aliasTrust` cannot remove another account's claim from `keepAll`.
+- This covers claims about any subject other than that account's own DID.
+- A claim whose subject is account B's DID is shown only while B has a claim of its own that counts
+  now. B controls that.
+- It cannot change whether that claim's value is present, or whether that claim is retracted.
+- An account in `aliasTrust` can merge two keys. Then each author has one value for the merged
+  key, the newest. So an older value of another author leaves `keepAll` for that key.
+- No account is in `aliasTrust` by default. Only `npm run poll --alias-trust` sets it. `serve`
+  and `stage` set no alias trust.
+- With aliases on, a merged key is named by its first current spelling. So another account's claim
+  can change that name. The values and each claim's own spelling do not change.
+- The size bounds are not fair yet. This limit existed before retraction and dispute.
+- One account can write so many large claims on a subject that its record is `tooLarge`, with no
+  answers.
+- One account can write so many subjects that other subjects fall outside the 9,999 that are
+  published.
+- A later change will make the bounds fair, by cutting an account's own volume first.
+- A record whose chain returns to it makes no negation. An honest PDS cannot make such a chain,
+  because each ref names the CID of an earlier record. The bridge does not check CIDs. So a PDS
+  that lies can put another account's records on a cycle with a retraction. That retraction then
+  stops.
 
 Each key also lists its claims: every published record ever read with a time at or before `now`.
 Each line has the author, value, URI, CID, `createdAt` (the time as a datetime string), `timeFrom`
-(`record` or `key`), negation and source status. `negated`
-and `negatedBy` count the same negations as the answers. A subject with no claim at `now` has no
-view. `conflict` is true when the current values of two authors differ.
+(`record` or `key`) and source status. It also has:
+
+- `retracted`: true when the claim's author retracted it.
+- `retractedBy`: the URIs of those retractions, sorted.
+- `disputedBy`: the `uri` and `author` of each dispute in force, sorted by URI.
+
+They count the same negations as the answers. A subject with no claim at `now` has no view.
 
 The rhizomatic library computes the answers. A term selects the current claims at the subject.
 A `pick` Policy, applied with `applyPolicy`, gives `latest` and `selfFirst`. The Schema grammar has no
@@ -423,8 +484,13 @@ each part.
   claim record of its own, dated at or before `now`. A stale opt-in holds, because a repository
   that cannot be read has not withdrawn it. A negation of that record does not revoke the
   opt-in: no other account can opt someone in or out.
-- Such a claim is withheld from the answers and the claims list. Its negations do not count. The
-  index counts withheld claims in `withheld`, as a number only.
+- Such a claim is withheld from the answers and the claims list. The index counts withheld
+  claims in `withheld`, as a number only.
+- A withheld record that retracts its author's own claim still retracts it. The retracted claim's
+  line still names the withheld record in `retractedBy`.
+- A withheld record that disputes another author's claim does nothing. It leaves no mark.
+- Every record is a claim. So a retraction record opts its author in, as any claim does. An author
+  with a retracted claim and its retraction is opted in.
 - When the account writes a claim, the withheld claims appear. When it deletes all its claims,
   they are withheld again.
 - Self-claims and `topic:`, `tool:` and `pds:` subjects are not affected.
@@ -432,15 +498,16 @@ each part.
 ### Aliases
 
 A claim with a `topic:` subject and the key `alias` names one key spelling. All such claims on one
-subject name the same slot. The almanac turns each live alias claim into a SPEC-9 mapping delta.
-It also copies each negation of an alias claim onto the mapping delta, with the same author.
+subject name the same slot. The almanac turns each live alias claim that is not retracted into a
+SPEC-9 mapping delta.
 
-- The reader option `aliasTrust` lists the DIDs whose mappings and negations count.
-- The `aliased` matcher applies that trust before it masks, as SPEC-9 §4.1 says.
-- So a stranger's negation does not split a trusted mapping.
+- The reader option `aliasTrust` lists the DIDs whose mappings count.
+- Only the author of an alias claim can retract it. Then its mapping is gone.
+- Another author's negation of an alias claim is a dispute. The claim line shows it.
+- A disputed mapping still joins the keys. This is true also when the disputer is in `aliasTrust`.
 - The closures use the same current deltas as the answers. A mapping dated after `now` merges
   nothing.
-- Each spelling with a current claim that is not negated gives its closure. Spellings whose closures hold the same
+- Each spelling with a current claim that is not retracted gives its closure. Spellings whose closures hold the same
   current spellings share one key, named by the first such spelling.
 - A spelling with no current claim and in no such closure gets its own key, for its history.
 - Each claim keeps its own spelling in the result. Without `aliasTrust`, keys stay apart.
@@ -592,6 +659,8 @@ Limits:
   store.
 - Every cycle, also a quiet one, observes every fresh and stale snapshot again, so CPU and memory
   per cycle grow with the network.
+- Building a subject's index copies earlier entries for each claim. So the work grows with the
+  square of the number of claims on one subject. This predates retraction and dispute.
 - A repository deleted or deactivated between its listing and its read must fail its read. A PDS
   that answers such a read with an empty collection makes its records `gone`.
 - Each repository read of more than one page costs one more request. A read of a repository
@@ -641,11 +710,11 @@ remote is contacted. All data goes in a temporary directory that is removed at t
   with one old view record and one record of another collection.
 - Each cycle reads the claims, computes the views and writes them to the almanac repository.
 - The check reads the answers back with an unauthenticated `getRecord`, as an agent would.
-- It covers a disagreement, a self-claim, a correction, a deleted correction, a deleted only
-  claim, a record replaced in place, two invalid records, a withheld claim about an account,
+- It covers a disagreement, a self-claim, a retraction of an author's own claim, a deleted
+  retraction, a deleted only claim, a record replaced in place, two invalid records, a withheld claim about an account,
   quiet cycles, and a claim with no `createdAt` whose time comes from the key the PDS made.
 - Across the two PDSes it covers: claims from both in one view; a negation on PDS one that
-  corrects a claim on PDS two, then is deleted; and a claim by ada about dana that waits for
+  disputes a claim on PDS two, so both values stay and `conflict` is true, then is deleted; and a claim by ada about dana that waits for
   dana's own claim.
 - It injects three faults: a failed `listRepos` at cold start, one failed repository read on PDS
   one, and a failed `listRepos` on PDS one only. The last cycle publishes nothing and deletes
@@ -787,6 +856,13 @@ Other records:
 - `other_namespace_records` counts the other records in collections under `pub.rhizomatic.`,
   except the claim collection. `pub.rhizomatician.*` is neither.
 
+The bot's views:
+
+- Each key prints `latest`, `selfFirst` and `keepAll`.
+- `disputed=[...]` names each answer marked disputed, such as `latest` or `keepAll[1]`.
+- `disputed_claims` and `retracted_claims` count the claim lines with a dispute and the retracted
+  lines.
+
 The summary per member:
 
 - `scan=complete` when every read finished. Otherwise `scan=incomplete (<reasons>)`.
@@ -831,7 +907,8 @@ Limits:
 - The bridge does not check that a CID matches the record bytes. A PDS can serve another body under
   a CID the reader has seen, and a restarted reader may admit that body.
 - Without signatures, a PDS that lies in both the listing and the URI can attribute a claim to another DID.
-- No negation trust. Any author may negate any claim. There is no reader option to limit it.
+- A negation cycle needs a CID that does not match its record. The bridge does not check CIDs.
+  So a PDS that lies can make such a cycle. A retraction on the cycle stops.
 - When `npm run poll` cannot save its state file, it prints `state_save_failed` and exits 1.
 - The `poll` CLI keeps no reader between runs. With `--state`, it primes its reader from the saved
   snapshots, as `serve` does. It shows no `replaced` or `gone` history from earlier runs.

@@ -66,9 +66,9 @@ describe("the rehearsal against two local PDSes that share one PLC", () => {
     expect(r.fetched.ghostAfter0?.status).toBe(200);
   });
 
-  it("cycle 1 gives nine claim deltas and one negation by the correcting author", () => {
+  it("cycle 1 gives nine claim deltas and one negation by the retracting author", () => {
     expect(r.deltas.afterFirst).toBe(10);
-    expect(r.deltas.negations).toEqual([r.dids.cy]);
+    expect(r.deltas.negations).toEqual([r.dids.ada]);
   });
 
   it("the almanac's own view records give no delta: the poll reads only the claim collection", () => {
@@ -145,13 +145,20 @@ describe("the rehearsal against two local PDSes that share one PLC", () => {
     expect(model.conflict).toBe(true);
   });
 
-  it("a correction removes the corrected value from every answer and keeps it in history", () => {
+  it("an author's retraction of its own claim removes it from every answer and keeps it in history", () => {
     const area = keyOf(r.views["lake 1"], "area");
-    expect(area.latest?.value).toBe("12 km2");
+    expect(area.latest).toEqual({ value: "12 km2", uri: r.writes.correction?.uri });
     expect(area.selfFirst?.value).toBe("12 km2");
-    expect(area.keepAll.map((a) => a.value)).toEqual(["12 km2"]);
-    const corrected = area.claims.find((c) => c.uri === r.writes.lake?.uri);
-    expect(corrected).toMatchObject({ value: "10 km2", negated: true, source: "live" });
+    expect(area.keepAll.map((a) => [a.author, a.value])).toEqual([[r.dids.ada, "12 km2"]]);
+    expect(area.conflict).toBe(false);
+    const retracted = area.claims.find((c) => c.uri === r.writes.lake?.uri);
+    expect(retracted).toMatchObject({
+      value: "10 km2",
+      retracted: true,
+      retractedBy: [r.writes.correction?.uri],
+      disputedBy: [],
+      source: "live",
+    });
     expect(keyOf(r.views["river 1"], "depth").latest?.value).toBe("3 m");
   });
 
@@ -169,7 +176,7 @@ describe("the rehearsal against two local PDSes that share one PLC", () => {
     expect(step("cycle 2b").cycle.publish?.writes).toEqual({ put: [], delete: [] });
   });
 
-  it("a deleted correction leaves the lake view entirely; the first claim answers again", () => {
+  it("a deleted retraction leaves the lake view entirely; the first claim answers again", () => {
     const s = step("cycle 3");
     expect(puts(s)).toEqual([INDEX_RKEY, rkeyFor(SUBJECTS.lake)]);
     const area = keyOf(r.views["lake 3"], "area");
@@ -285,15 +292,26 @@ describe("the rehearsal against two local PDSes that share one PLC", () => {
     expect(puts(step("cycle 13"))).toContain(rkeyFor(SUBJECTS.ford));
   });
 
-  it("b: a negation written on PDS one removes a claim written on PDS two; deleting it restores the claim", () => {
-    const corrected = keyOf(r.views["ford 14"], "depth");
-    expect(corrected.latest?.value).toBe("shallow");
-    expect(corrected.keepAll.map((a) => a.value)).not.toContain("deep");
-    const line = corrected.claims.find((c) => c.uri === r.writes.fordDana?.uri);
-    expect(line).toMatchObject({ value: "deep", negated: true });
+  it("b: a negation written on PDS one disputes a claim written on PDS two; both values stay; deleting it removes the mark", () => {
+    const disputed = keyOf(r.views["ford 14"], "depth");
+    expect(disputed.latest).toEqual({ value: "deep", uri: r.writes.fordDana?.uri, disputed: true });
+    expect(disputed.keepAll.map((a) => [a.author, a.value, a.disputed]).sort()).toEqual(
+      [
+        [r.dids.ada, "shallow", undefined],
+        [r.dids.dana, "deep", true],
+      ].sort(),
+    );
+    expect(disputed.conflict).toBe(true);
+    const line = disputed.claims.find((c) => c.uri === r.writes.fordDana?.uri);
+    expect(line).toMatchObject({
+      value: "deep",
+      retracted: false,
+      disputedBy: [{ uri: r.writes.fordNegation?.uri, author: r.dids.ada }],
+    });
+    expect(r.published["ford 14"]).toContain('"disputed":true');
     const restored = keyOf(r.views["ford 15"], "depth");
-    expect(restored.latest?.value).toBe("deep");
-    expect(restored.claims.find((c) => c.uri === r.writes.fordDana?.uri)?.negated).toBe(false);
+    expect(restored.latest).toEqual({ value: "deep", uri: r.writes.fordDana?.uri });
+    expect(restored.claims.find((c) => c.uri === r.writes.fordDana?.uri)?.disputedBy).toEqual([]);
   });
 
   it("c: a claim by ada on PDS one about dana on PDS two is withheld until dana writes a claim", () => {
