@@ -407,8 +407,10 @@ The almanac never picks a winner. A negation has one of two effects. Its author 
 - A negation by any other author is a dispute. A dispute removes nothing.
 - A disputed claim stays in `latest`, `selfFirst` and `keepAll`.
 - An answer whose claim has a dispute carries `disputed: true`.
-- `conflict` is true when the current values of two authors differ, or when a current claim is
-  disputed.
+- `conflict` is true when the values in `keepAll` differ, or when an answer is disputed.
+- An answer is `latest`, `selfFirst` or a `keepAll` entry. A reader can check `conflict` from them.
+- A dispute of an older claim that its author replaced with a newer one sets no `conflict`. Its
+  claim line still shows the dispute in `disputedBy`.
 - A dispute is also a claim. Its value answers for its author, as any claim does.
 - A negation dated after `now` does nothing yet.
 - A deleted negation, or a negation from an account that is away, does nothing.

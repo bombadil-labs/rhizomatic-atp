@@ -303,17 +303,16 @@ function model(w: World): Answer[] {
     const own = rs.filter((r) => r.did === subject);
     const self = own.length > 0 ? newest(own) : latest;
     const authors = [...new Set(rs.map((r) => r.did))].sort();
-    const keepAll = authors.map((did) => ({
-      author: did,
-      ...answer(newest(rs.filter((r) => r.did === did))),
-    }));
+    const heads = authors.map((did) => newest(rs.filter((r) => r.did === did)));
+    const keepAll = heads.map((r) => ({ author: r.did, ...answer(r) }));
     out.push([
       subject,
       key,
       answer(latest),
       answer(self),
       keepAll,
-      new Set(keepAll.map((a) => a.value)).size > 1 || rs.some((r) => by(r, false)),
+      new Set(keepAll.map((a) => a.value)).size > 1 ||
+        [latest, self, ...heads].some((r) => by(r, false)),
     ]);
   }
   const order = (a: Answer) => JSON.stringify([a[0], a[1]]);

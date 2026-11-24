@@ -234,7 +234,7 @@ function keyView(read: Read, key: string, spellings: readonly string[]): KeyView
     ...(latest === undefined ? {} : { latest }),
     ...(selfFirst === undefined ? {} : { selfFirst }),
     keepAll,
-    conflict: distinct.size > 1 || disputed.size > 0,
+    conflict: distinct.size > 1 || [latest, selfFirst, ...keepAll].some((a) => a?.disputed),
     claims,
   };
 }

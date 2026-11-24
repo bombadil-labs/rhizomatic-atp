@@ -1009,6 +1009,24 @@ describe("a negation retracts only its author's own claim; any other negation is
     expect(line(k, no)?.source).toBe("stale");
   });
 
+  it("a dispute of an author's older claim that a newer one replaced marks only that line and raises no conflict", () => {
+    const maybe = fetch(WREN, "3lfetchmaybe", 10, "maybe", 1_500);
+    const dispute = note(FERN, "3lnotyes", 11, 2_000, yes);
+    const reader = read([yes, maybe, dispute]);
+    expect(negationsOf(reader, yes)).toEqual([FERN]);
+    const k = urls(reader);
+    expect(k.keepAll).toEqual([{ author: WREN, value: "maybe", uri: maybe.uri }]);
+    expect([k.latest, k.selfFirst]).toEqual([
+      { value: "maybe", uri: maybe.uri },
+      { value: "maybe", uri: maybe.uri },
+    ]);
+    expect(k.conflict).toBe(false);
+    expect(line(k, yes)).toMatchObject({
+      retracted: false,
+      disputedBy: [{ uri: dispute.uri, author: FERN }],
+    });
+  });
+
   it("a dispute dated after now marks nothing until its time comes", () => {
     const later = fetch(FERN, "3lfetchlater", 4, "no", NOW + 1_000, ref(yes));
     const reader = read([yes, later]);
