@@ -157,9 +157,16 @@ A property test checks this with random records.
 - Only HTTP 200 is a good page. Any other status, also another 2xx such as 206, is the error
   `http_<status>`.
 - A read that needed more than one page is checked at the end. The poll sends one
-  `com.atproto.sync.getLatestCommit` for that DID and compares its `rev` with the listed `rev`.
-  If they differ, or that request fails, the read failed. A 429 or a stop there halts the poll.
-  A read of one page needs no check.
+  `com.atproto.sync.getLatestCommit` for that DID. When its `rev` equals the listed `rev`, the
+  read is accepted.
+- When the `rev` differs, the repository changed after the listing. The poll reads the pages
+  again at once and asks `getLatestCommit` again. When the two answers agree, the second read is
+  accepted and saved under that verified `rev`.
+- When they differ again, the repository is `stale` this cycle with the code
+  `changed_during_read`. The old snapshot stays. This is not a counted failure and starts no
+  backoff, so the next cycle reads it again.
+- A failed `getLatestCommit` or page is an ordinary failed read, with its count and backoff. A
+  429 or a stop there halts the poll. A read of one page needs no check.
 - Reads use `redirect: "manual"`. A 3xx is the error `redirect_refused`. A redirected listing is
   incomplete, so the cycle publishes nothing.
 - A failed repository read gives no partial snapshot.
@@ -558,8 +565,11 @@ Limits:
   per cycle grow with the network.
 - A repository deleted or deactivated between its listing and its read must fail its read. A PDS
   that answers such a read with an empty collection makes its records `gone`.
-- Each repository read of more than one page costs one more request. The local PDS returns a
-  cursor on every page that holds records, so there each non-empty read costs one more request.
+- Each repository read of more than one page costs one more request. A read of a repository
+  that changed since its listing costs its pages and one more request again. The local PDS
+  returns a cursor on every page that holds records, so there each non-empty read is a read of
+  more than one page.
+- A repository that changes during every read stays `stale` for as long as it does.
 - In the first poll that sees a new DID on two sources, both sources read it. From the next poll,
   only the pinned source reads it.
 

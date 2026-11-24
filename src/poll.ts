@@ -298,11 +298,13 @@ export function listCollection(options: ListOptions, did: string): Promise<Liste
   );
 }
 
-async function readRepo(
+type Read =
+  { records: FetchedRecord[]; rev: string } | { error: string; status?: number; uncounted?: true };
+
+async function collect(
   options: ListOptions,
   did: string,
-  rev: string,
-): Promise<{ records: FetchedRecord[] } | { error: string; status?: number }> {
+): Promise<{ records: FetchedRecord[]; pages: number } | { error: string; status?: number }> {
   const listed = await listCollection(options, did);
   const failed = {
     error: listed.error ?? "",
@@ -319,16 +321,28 @@ async function readRepo(
     }
     records.push({ uri: r.uri, cid: r.cid, value: r.value });
   }
-  if (listed.error !== undefined) return failed;
-  if ((listed.pages ?? 1) < 2) return { records };
-  return (await sameRev(options, did, rev)) ?? { records };
+  return listed.error === undefined ? { records, pages: listed.pages ?? 1 } : failed;
 }
 
-async function sameRev(
+async function readRepo(options: ListOptions, did: string, rev: string): Promise<Read> {
+  const first = await collect(options, did);
+  if ("error" in first) return first;
+  if (first.pages < 2) return { records: first.records, rev };
+  const r2 = await latestRev(options, did);
+  if (typeof r2 !== "string") return r2;
+  if (r2 === rev) return { records: first.records, rev };
+  const again = await collect(options, did);
+  if ("error" in again) return again;
+  const r3 = await latestRev(options, did);
+  if (typeof r3 !== "string") return r3;
+  if (r3 === r2) return { records: again.records, rev: r2 };
+  return { error: "changed_during_read", uncounted: true };
+}
+
+async function latestRev(
   options: ListOptions,
   did: string,
-  rev: string,
-): Promise<{ error: string; status?: number } | undefined> {
+): Promise<string | { error: string; status?: number }> {
   if (options.signal?.aborted === true) return { error: "stopped" };
   const query = new URLSearchParams({ did });
   const url = `${normalizePdsUrl(options.pdsUrl)}/xrpc/com.atproto.sync.getLatestCommit?${query}`;
@@ -338,7 +352,8 @@ async function sameRev(
     const status = page.status === 429 ? { status: 429 } : {};
     return { error: stopped ? "stopped" : page.message, ...status };
   }
-  return page.body.rev === rev ? undefined : { error: "repo_changed_during_read" };
+  const rev = page.body.rev;
+  return typeof rev === "string" && rev !== "" ? rev : { error: "bad_latest_commit" };
 }
 
 export function normalizePdsUrl(pdsUrl: string): string {
@@ -452,14 +467,14 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
       if (stopped || read.status === 429) {
         halted = stopped ? "stopped" : "rate_limited";
         if (failed !== undefined) failures.set(did, failed);
-      } else if (typeof rev !== "string" || rev === "") {
+      } else if (typeof rev !== "string" || rev === "" || "uncounted" in read) {
         if (failed !== undefined) failures.set(did, failed);
       } else {
         const n = again ? Math.min(failed.failures + 1, MAX_FAILURES) : 1;
         failures.set(did, { rev, failures: n, wait: Math.min(2 ** (n - 1), MAX_BACKOFF_CYCLES) });
       }
     } else {
-      repos.set(did, { rev: rev as string, records: read.records });
+      repos.set(did, { rev: read.rev, records: read.records });
       fresh.add(did);
     }
   }
@@ -510,7 +525,7 @@ export async function readOneRepo(
     return {
       state: {
         ...state,
-        repos: sorted({ ...state.repos, [did]: { rev: rev as string, records: read.records } }),
+        repos: sorted({ ...state.repos, [did]: { rev: read.rev, records: read.records } }),
         failures,
       },
       fresh: true,
@@ -518,7 +533,8 @@ export async function readOneRepo(
   }
   const stopped = read.error === "stopped" || options.signal?.aborted === true;
   const halted = stopped ? "stopped" : read.status === 429 ? "rate_limited" : undefined;
-  const counted = halted === undefined && typeof rev === "string" && rev !== "";
+  const counted =
+    halted === undefined && !("uncounted" in read) && typeof rev === "string" && rev !== "";
   return {
     state: counted
       ? { ...state, failures: sorted({ ...state.failures, [did]: { rev, failures: 1, wait: 1 } }) }

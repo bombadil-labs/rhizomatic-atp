@@ -1759,7 +1759,7 @@ describe("review round 2", () => {
 });
 
 describe("review round 3", () => {
-  it("H1 (Astra 1): a record deleted between two pages of a read does not delete the other record", async () => {
+  it("H1b (b): a record deleted between two pages is read again at once; the other record stays live in the same cycle", async () => {
     const n = net();
     const x = n.one.claim(A, "x", "topic:x", "x");
     const y = n.one.claim(A, "y", "topic:y", "y");
@@ -1787,24 +1787,114 @@ describe("review round 3", () => {
       state: first.state,
     });
     expect(deleted).toBe(true);
-    expect(moved.stale).toEqual([A]);
+    expect(moved.stale).toEqual([]);
     const uri = (k: string) => `at://${A}/${CLAIM_NSID}/${k}`;
-    expect(moved.state.reader.statusOf({ uri: uri("y"), cid: y.cid })).toBe("stale");
-    const next = await runCycle({
+    expect(moved.state.reader.statusOf({ uri: uri("y"), cid: y.cid })).toBe("live");
+    expect(moved.state.reader.statusOf({ uri: uri("x"), cid: x.cid })).toBe("gone");
+    expect(moved.state.poll?.sources[TWO]?.repos[A]?.rev).toBe("rev372");
+    expect(viewOf(n.two, "topic:y")?.keys[0]?.latest?.value).toBe("y");
+    expect(viewOf(n.two, "topic:x")).toBeUndefined();
+  });
+
+  it("H1b (a): a repository that moved on after its listing is read again once and saved under the verified revision", async () => {
+    const n = net();
+    n.one.claim(A, "x", "topic:x", "x");
+    n.one.claim(A, "y", "topic:y", "y");
+    n.one.pageCap = 1;
+    let wrote = false;
+    n.one.fault = (m, u) => {
+      if (!wrote && m.endsWith("listRecords") && u.searchParams.get("repo") === A) {
+        wrote = true;
+        n.one.revs.set(A, 500);
+      }
+      return undefined;
+    };
+    const r = await pollSources({ fetch: n.fetch, sources: [ONE], collection: CLAIM_NSID });
+    expect(r.fresh).toEqual([A]);
+    expect(r.state.sources[ONE]?.repos[A]?.rev).toBe("rev500");
+    expect(r.state.sources[ONE]?.failures).toEqual({});
+    expect(n.one.count("listRecords")).toBe(4);
+    expect(n.one.count("getLatestCommit")).toBe(2);
+    n.one.sent.length = 0;
+    const next = await pollSources({
+      fetch: n.fetch,
+      sources: [ONE],
+      collection: CLAIM_NSID,
+      state: r.state,
+    });
+    expect(next.fresh).toEqual([A]);
+    expect(n.one.count("listRecords")).toBe(0);
+  });
+
+  it("H1b (c): a repository that changes on every request is stale with changed_during_read, not counted, and read again until it is quiet", async () => {
+    const n = net();
+    n.one.claim(A, "x", "topic:x", "x");
+    n.one.claim(A, "y", "topic:y", "y");
+    n.one.pageCap = 1;
+    const first = await pollSources({ fetch: n.fetch, sources: [ONE], collection: CLAIM_NSID });
+    let busy = true;
+    let rev = 600;
+    n.one.fault = (m, u) => {
+      if (busy && m.endsWith("listRecords") && u.searchParams.get("repo") === A)
+        n.one.revs.set(A, ++rev);
+      return undefined;
+    };
+    let state = first.state;
+    for (let i = 0; i < 2; i++) {
+      n.one.sent.length = 0;
+      n.one.revs.set(A, ++rev);
+      const r = await pollSources({
+        fetch: n.fetch,
+        sources: [ONE],
+        collection: CLAIM_NSID,
+        state,
+      });
+      expect(r.stale).toEqual([A]);
+      expect(r.errors.map((e) => e.message)).toEqual(["changed_during_read"]);
+      expect(r.state.sources[ONE]?.failures).toEqual({});
+      expect(r.state.sources[ONE]?.repos[A]).toEqual(first.state.sources[ONE]?.repos[A]);
+      expect(n.one.count("listRecords")).toBe(4);
+      state = r.state;
+    }
+    busy = false;
+    const quiet = await pollSources({
+      fetch: n.fetch,
+      sources: [ONE],
+      collection: CLAIM_NSID,
+      state,
+    });
+    expect(quiet.fresh).toEqual([A]);
+    expect(quiet.state.sources[ONE]?.repos[A]?.rev).toBe(`rev${rev}`);
+  });
+
+  it("H1b: a moved repository that changes during both targeted reads is stale, flagged reread, and not counted", async () => {
+    const n = net();
+    n.one.claim(A, "x", "topic:x", "x");
+    n.one.claim(A, "y", "topic:y", "y");
+    const session = await login(n.two, TWO);
+    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    n.two.repos.set(A, new Map(n.one.repos.get(A)));
+    n.two.revs.set(A, 700);
+    n.one.inactive.add(A);
+    n.one.revs.set(A, 701);
+    n.two.pageCap = 1;
+    let rev = 702;
+    n.two.fault = (m, u) => {
+      if (m.endsWith("listRecords") && u.searchParams.get("repo") === A) n.two.revs.set(A, ++rev);
+      return undefined;
+    };
+    const r = await runCycle({
       fetch: n.fetch,
       session,
       sources: [ONE, TWO],
       now: NOW,
-      state: { ...moved.state },
+      state: first.state,
     });
-    let state = next.state;
-    for (let i = 0; i < 2 && next.stale.length > 0; i++) {
-      state = (await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW, state }))
-        .state;
-    }
-    expect(state.reader.statusOf({ uri: uri("y"), cid: y.cid })).toBe("live");
-    expect(state.reader.statusOf({ uri: uri("x"), cid: x.cid })).toBe("gone");
-    expect(viewOf(n.two, "topic:y")?.keys[0]?.latest?.value).toBe("y");
+    expect(r.state.poll?.pins[A]).toBe(TWO);
+    expect(r.stale).toEqual([A]);
+    expect(r.errors).toContain(`poll_listRecords_failed ${TWO} ${A}`);
+    expect(r.state.poll?.sources[TWO]?.failures).toEqual({});
+    expect(r.state.poll?.sources[TWO]?.repos[A]?.reread).toBe(true);
   });
 
   it("H1: an unchanged read of two pages costs one getLatestCommit and is accepted", async () => {
