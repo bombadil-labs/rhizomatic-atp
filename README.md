@@ -89,8 +89,12 @@ A property test checks this with random records.
 - `options.fresh` lists DIDs whose records are complete in this call. Their missing URIs are `gone`.
 - `options.stale` lists DIDs whose read failed. Their URIs are `stale`: their claims give no
   answer, and their negations stay in force.
+- `options.away` lists DIDs whose account is away: inactive, not listed, or with no source that
+  speaks for it. Their URIs are `away`. Their claims give no answer, their negations do not
+  hold, their opt-in does not hold, and their claims leave the views. They are not `gone`.
+- When an away account returns with the same versions, they are `live` again.
 - Other missing URIs keep their status.
-- `statusOf(claim)` answers `live`, `replaced`, `gone`, `ambiguous` or `stale`.
+- `statusOf(claim)` answers `live`, `replaced`, `gone`, `ambiguous`, `stale` or `away`.
 - Claim deltas are never removed. A replaced or deleted record keeps its claim delta.
 - An invalid record still counts as seen. So its valid predecessor is `replaced`.
 - A URI listed with two CIDs or two contents in one call is `ambiguous`. All its records are
@@ -118,8 +122,8 @@ A property test checks this with random records.
   and the count. The next read waits 1, 2, 4, ... cycles, at most 32. A new `rev` is read at once.
   The repository stays `stale` while it waits.
 - A repository listed with `active: false` is not read. It is `fresh` with no records.
-- A listing entry whose `did` is not a valid DID, or one DID listed twice with different entries,
-  makes the listing incomplete. So the cycle publishes and deletes nothing.
+- A listing entry whose `did` is not a valid DID, whose `active` is present and not a boolean, or
+  one DID listed twice with different entries, makes the listing incomplete. So the cycle publishes and deletes nothing.
 - A repository entry with an empty `rev` is a failed read. It keeps the old snapshot and the
   saved failure and wait.
 - The poll checks only the AT envelope of each listed record: a URI `at://<did>/<collection>/<rkey>`
@@ -182,24 +186,34 @@ Who speaks for a DID:
 - A DID belongs to the first source in the list that lists it as active. That pin is saved in
   the state.
 - An entry with `active: false` does not count as listing the DID. It never makes a pin.
-- New pins are made only in a poll where every source listed its accounts to the end. So a
-  source that fails for one cycle cannot lose its accounts to a later source.
+- Pins are made, moved or dropped only in a settled poll: every source listed its accounts to the
+  end, and no 429 or stop halted the poll. So a source that fails for one cycle cannot lose its
+  accounts to a later source.
 - A pin holds against the order. A DID pinned to the second source stays there when the first
   source lists it later.
 - When another source also lists a pinned DID as active, the DID is reported in `claimedTwice`.
   A second source that lists it inactive is not a conflict.
 - A source does not read a DID that another source speaks for. It sends no `listRecords` for
   that DID and keeps no snapshot of it.
-- A pin is dropped when its source lists its accounts to the end without that DID.
-- A pin is also dropped when its source lists the DID inactive, in a poll where every source is
-  complete. The next source that lists the DID as active then gets the pin. So an account that
-  moves to another source speaks from its new source after one complete poll.
+- In a settled poll, a pin is dropped when its source does not list the DID, or lists it
+  inactive. The next source that lists the DID as active then gets the pin. So an account that
+  moves to another source speaks from its new source after one settled poll.
 - When the pin moves to a source that skipped the DID in that poll, that source is polled once
   more. Its `listRepos` pages are read again.
+- A pin move keeps the saved records. The old snapshot moves to the new source with the revision
+  `moved`, so the new source always reads it again. Until that read succeeds, the DID is `stale`
+  with the old records in force. This holds after a restart too.
+- A pinned DID keeps its saved snapshot while the pin holds, also while its source lists it
+  inactive or does not list it. The snapshot leaves the state only when the pin moves and the new
+  source reads the DID with success, or when the pin is dropped in a settled poll.
 - While its pinned source lists it inactive and another source is incomplete, the pin holds and
-  the DID is `stale`.
-- A DID that every source lists inactive has no pin. It is `fresh` with no records, as an
-  inactive account is on one PDS.
+  the DID is `away`.
+- A DID with no pin is `away`. This covers a DID that every source lists inactive, and one that
+  no complete source lists.
+- `fresh` lists only DIDs that the pinned source lists active and that were read with success,
+  or whose revision did not change.
+- `records` holds the saved records of every `fresh` and every `stale` DID. So a stale DID's last
+  records are in force in every cycle, not only after a restart.
 - Only the pinned source decides whether a DID is `fresh` or `stale`. A failed read on another
   source changes nothing.
 - The DID document is not checked. A source is trusted for each account it lists first.
@@ -348,6 +362,10 @@ each part.
 - A claim whose record its author deleted (`gone`). It leaves the answers and the claims list.
   The reader still keeps it. A `replaced` version stays in the claims list.
 - A version once seen as deleted stays unpublished for good, also when its URI is used again.
+- A version is seen as deleted only when its repository was read with success, from an active
+  listing entry, on the source that speaks for the DID, and the read did not hold it. An account
+  that is away (inactive, not listed, or without a pin) deletes nothing. Its claims leave the
+  views and return when the account returns.
 - A subject whose only claims are deleted has no view record. It leaves the index.
 - A claim about an account, when the account has not opted in. A claim whose `subject` is a DID
   other than its author is published only while that DID has at least one live or stale, valid
@@ -412,9 +430,13 @@ the view records to the session's own repository, in the collection `VIEW_NSID`.
 - The result lists each source with its status, and the DIDs claimed twice.
 - Without a session, the cycle writes nothing. `planned` lists the puts and deletes it would
   make, compared with the views of its previous cycle.
-- A state with no reader, as after a restart, gets a new reader. That reader first observes the
-  saved records of each pinned DID, from its pinned source only. So a stale repository's last
-  negations stay in force, and a DID claimed twice is not read as two versions.
+- A state with no reader, as after a restart, gets a new reader. A reader is kept only for the set
+  of sources it was built for. A cycle with another set builds a new reader.
+- Each cycle observes the saved records of every fresh and stale DID, from its pinned source
+  only. So a stale repository's last negations stay in force, and a DID claimed twice is not
+  read as two versions.
+- The cycle never tells the reader that its records are the whole collection. A version is
+  `gone` only when an active, successful read on the pinned source omits it.
 - A stale repository does not stop publication. Its claims give no current answer, its
   negations stay in force, and the index names it in `staleRepos`.
 - It keeps no "last published" map, on disk or in memory. Only the poll state may be saved. Each
@@ -438,8 +460,8 @@ the view records to the session's own repository, in the collection `VIEW_NSID`.
 
 Arguments:
 
-- `--source <url>` names a PDS to read. Give it once for each source, in order. At least one is
-  required. Each must be `https:`, or `http:` on a loopback host. A source given twice stops the
+- `--source <url>` names a PDS to read. Give it once for each source, in order. At least one and
+  at most 32 are required. Each normalized URL is at most 512 bytes. Each must be `https:`, or `http:` on a loopback host. A source given twice stops the
   process with exit 2.
 - `--env <file>` names the credential file. It holds `ATP_IDENTIFIER`, `ATP_APP_PASSWORD` and
   `ATP_PDS_URL`, one `KEY=value` per line. Lines that start with `#` are ignored.

@@ -249,15 +249,17 @@ function publishable(
       optedIn.add(d.claims.author);
     }
   }
+  const out = (record: NonNullable<ReturnType<AtReader["recordOf"]>>) =>
+    ["gone", "away"].includes(reader.statusOf(record));
   const shown = (record: ReturnType<AtReader["recordOf"]>): boolean => {
-    if (record === undefined || reader.statusOf(record) === "gone") return false;
+    if (record === undefined || out(record)) return false;
     const subject = record.record.subject;
     return !subject.startsWith("did:") || subject === record.author || optedIn.has(subject);
   };
   const withheld = new Set<string>();
   for (const d of reader.set) {
     const record = reader.recordOf(d.id);
-    if (record !== undefined && record.delta.id === d.id && reader.statusOf(record) !== "gone") {
+    if (record !== undefined && record.delta.id === d.id && !out(record)) {
       if (!shown(record)) withheld.add(d.id);
     }
   }

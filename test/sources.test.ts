@@ -543,7 +543,7 @@ describe("account migration: an inactive listing does not hold a pin", () => {
 
   it("a DID inactive on its pinned source while the other listing is incomplete: nothing is published and the pin holds", async () => {
     const n = net();
-    n.one.claim(A, "r1", "topic:x", "moving");
+    const held = n.one.claim(A, "r1", "topic:x", "moving");
     const session = await login(n.two, TWO);
     const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
     moveTo(n.one, n.two, A);
@@ -559,15 +559,36 @@ describe("account migration: an inactive listing does not hold a pin", () => {
     expect(blocked.skipped).toBe("listing_incomplete");
     expect(writes(n.two)).toBe(0);
     expect(blocked.state.poll?.pins[A]).toBe(ONE);
-    n.two.fault = undefined;
+    expect(blocked.state.poll?.sources[ONE]?.repos[A]?.records.length).toBe(1);
+    expect(blocked.state.poll?.sources[ONE]?.repos[A]?.rev).toBe(
+      first.state.poll?.sources[ONE]?.repos[A]?.rev,
+    );
+    expect(
+      blocked.state.reader.statusOf({ uri: `at://${A}/${CLAIM_NSID}/r1`, cid: held.cid }),
+    ).toBe("away");
+    const path = join(tempDir(), "state.json");
+    saveState(path, blocked.state.poll as SourcesState);
+    n.two.fault = (m, u) =>
+      m.endsWith("listRecords") && u.searchParams.get("repo") === A ? reply(503, {}) : undefined;
     const next = await runCycle({
       fetch: n.fetch,
       session,
       sources: [ONE, TWO],
       now: NOW,
-      state: blocked.state,
+      state: { rejections: new Map(), poll: loadState(path, [ONE, TWO]) as SourcesState },
     });
     expect(next.state.poll?.pins[A]).toBe(TWO);
+    expect(next.stale).toEqual([A]);
+    expect(claimLines(n.two)).toEqual([["moving", "stale"]]);
+    n.two.fault = undefined;
+    n.two.revs.set(A, 502);
+    await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: next.state,
+    });
     expect(claimLines(n.two)).toEqual([["moving", "live"]]);
   });
 
@@ -595,7 +616,8 @@ describe("account migration: an inactive listing does not hold a pin", () => {
       collection: CLAIM_NSID,
       state: r.state.poll as SourcesState,
     });
-    expect(polled.fresh).toContain(A);
+    expect(polled.away).toContain(A);
+    expect(polled.fresh).not.toContain(A);
     expect(polled.records.filter((x) => x.uri.includes(A))).toEqual([]);
     expect(viewOf(n.two, "topic:y")?.keys[0]?.latest?.value).toBe("bystander");
   });
@@ -669,9 +691,10 @@ describe("rule 5: the rate cap", () => {
         t += ms;
       },
     );
-    await Promise.all([limited(`${ONE}/a`), limited(`${ONE}/b`), limited(`${TWO}/c`)]);
+    const [p1, p2] = ["http://127.0.0.1:4001", "http://127.0.0.1:4002"];
+    await Promise.all([limited(`${p1}/a`), limited(`${p1}/b`), limited(`${p2}/c`)]);
     expect(delays).toEqual([200]);
-    expect(sent.sort()).toEqual([`${ONE}/a`, `${ONE}/b`, `${TWO}/c`]);
+    expect(sent.sort()).toEqual([`${p1}/a`, `${p1}/b`, `${p2}/c`]);
   });
 
   it("a stop still ends a wait of the rate cap on any origin, and no request follows", async () => {
@@ -773,6 +796,18 @@ describe("rule 7: the index", () => {
 });
 
 describe("the serve and poll commands", () => {
+  it.each([
+    [
+      "33 sources",
+      Array.from({ length: 33 }, (_, i) => ["--source", `https://s${i}.example`]).flat(),
+    ],
+    ["a 513-byte source URL", ["--source", `https://a.example/${"p".repeat(495)}`]],
+  ])("serve refuses %s with exit 2", (_, args) => {
+    const r = runTs("apps/almanac/serve.ts", "--no-publish", ...args);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("refused");
+  });
+
   it("parseArgs collects a list flag in order and still refuses a list flag with no value", () => {
     const spec = { values: ["--state"], switches: [], lists: ["--source"] };
     expect(parseArgs(["--source", "a", "--state", "s", "--source", "b"], spec)).toEqual({
@@ -894,6 +929,441 @@ describe("a property: splitting accounts across two sources does not change the 
         },
       ),
       { numRuns: 200 },
+    );
+  });
+});
+
+describe("S4: an account that is away is not deleted", () => {
+  const uriOf = (did: string, rkey: string) => `at://${did}/${CLAIM_NSID}/${rkey}`;
+
+  it("Astra 1: the account activates on one after one's listing and goes inactive on two before two's listing; one cycle away, then live again", async () => {
+    const n = net();
+    const held = n.two.claim(A, "r1", "topic:x", "moving");
+    const session = await login(n.two, TWO);
+    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    expect(first.state.poll?.pins[A]).toBe(TWO);
+    let flipped = false;
+    const between: HttpLike = (url, init) => {
+      const u = new URL(url);
+      if (!flipped && u.origin === TWO && u.pathname.endsWith("listRepos")) {
+        flipped = true;
+        n.one.repos.set(A, new Map(n.two.repos.get(A)));
+        n.one.revs.set(A, 600);
+        n.two.inactive.add(A);
+        n.two.revs.set(A, 601);
+      }
+      return n.fetch(url, init);
+    };
+    const away = await runCycle({
+      fetch: between,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: first.state,
+    });
+    expect(flipped).toBe(true);
+    expect(away.skipped).toBeUndefined();
+    expect(away.state.poll?.pins[A]).toBeUndefined();
+    expect(away.state.reader.statusOf({ uri: uriOf(A, "r1"), cid: held.cid })).toBe("away");
+    expect(viewOf(n.two, "topic:x")).toBeUndefined();
+    const back = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: away.state,
+    });
+    expect(back.state.poll?.pins[A]).toBe(ONE);
+    expect(back.state.reader.statusOf({ uri: uriOf(A, "r1"), cid: held.cid })).toBe("live");
+    expect(viewOf(n.two, "topic:x")?.keys[0]?.claims.map((c) => [c.value, c.source])).toEqual([
+      ["moving", "live"],
+    ]);
+  });
+
+  it("an account deactivated, then unlisted, then reactivated with unchanged records: away, then its claims, negations and opt-in return", async () => {
+    const n = net();
+    const wrong = n.one.claim(B, "r1", "topic:x", "wrong");
+    const neg = n.one.claim(A, "n1", "topic:x", "right", {
+      negates: { uri: uriOf(B, "r1"), cid: wrong.cid },
+      createdAt: "2026-01-02T00:00:00Z",
+    });
+    n.one.claim(B, "r2", A, "about ada");
+    const session = await login(n.two, TWO);
+    const run = (state?: CycleResult["state"]) =>
+      runCycle({
+        fetch: n.fetch,
+        session,
+        sources: [ONE, TWO],
+        now: NOW,
+        ...(state === undefined ? {} : { state }),
+      });
+    const values = () =>
+      viewOf(n.two, "topic:x")
+        ?.keys[0]?.keepAll.map((x) => x.value)
+        .sort();
+    const first = await run();
+    expect(values()).toEqual(["right"]);
+    expect(viewOf(n.two, A)?.keys[0]?.latest?.value).toBe("about ada");
+    n.one.inactive.add(A);
+    n.one.revs.set(A, 700);
+    const away = await run(first.state);
+    expect(away.state.reader.statusOf({ uri: uriOf(A, "n1"), cid: neg.cid })).toBe("away");
+    expect(values()).toEqual(["wrong"]);
+    expect(viewOf(n.two, A)).toBeUndefined();
+    n.one.revs.delete(A);
+    const still = await run(away.state);
+    expect(still.state.reader.statusOf({ uri: uriOf(A, "n1"), cid: neg.cid })).toBe("away");
+    n.one.inactive.delete(A);
+    n.one.revs.set(A, 701);
+    await run(still.state);
+    expect(values()).toEqual(["right"]);
+    expect(viewOf(n.two, A)?.keys[0]?.latest?.value).toBe("about ada");
+  });
+
+  it("a record that an active, successful read omits is gone for good, also when it returns", async () => {
+    const n = net();
+    const held = n.one.claim(A, "r1", "topic:x", "deleted");
+    n.one.claim(A, "r2", "topic:y", "kept");
+    const session = await login(n.two, TWO);
+    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    n.one.repos.get(A)?.delete(`${CLAIM_NSID}/r1`);
+    n.one.revs.set(A, 800);
+    const omitted = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: first.state,
+    });
+    expect(omitted.state.reader.statusOf({ uri: uriOf(A, "r1"), cid: held.cid })).toBe("gone");
+    n.one.repos.get(A)?.set(`${CLAIM_NSID}/r1`, held);
+    n.one.revs.set(A, 801);
+    await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: omitted.state,
+    });
+    expect(viewOf(n.two, "topic:x")).toBeUndefined();
+    expect(viewOf(n.two, "topic:y")?.keys[0]?.latest?.value).toBe("kept");
+  });
+});
+
+describe("review round 1 fixes", () => {
+  it("F2: a reader built for one source set is not reused for another set", async () => {
+    const n = net();
+    n.two.claim(D, "r1", "topic:y", "from two");
+    const session = await login(n.two, TWO);
+    const both = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    expect(viewOf(n.two, "topic:y")?.keys[0]?.latest?.value).toBe("from two");
+    const onlyOne = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE],
+      now: NOW,
+      state: both.state,
+    });
+    expect(viewOf(n.two, "topic:y")).toBeUndefined();
+    let state = onlyOne.state;
+    for (let i = 0; i < 2; i++) {
+      state = (await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW, state }))
+        .state;
+    }
+    expect(viewOf(n.two, "topic:y")?.keys[0]?.latest?.value).toBe("from two");
+  });
+
+  it("F3: a pin move whose destination read fails keeps the old records in force, also after a restart", async () => {
+    const n = net();
+    const target = n.two.claim(D, "r1", "topic:x", "wrong");
+    n.one.claim(A, "n1", "topic:x", "right", {
+      negates: { uri: `at://${D}/${CLAIM_NSID}/r1`, cid: target.cid },
+      createdAt: "2026-01-02T00:00:00Z",
+    });
+    const session = await login(n.two, TWO);
+    const values = () => viewOf(n.two, "topic:x")?.keys[0]?.keepAll.map((x) => x.value);
+    const lines = () =>
+      viewOf(n.two, "topic:x")
+        ?.keys[0]?.claims.map((c) => [c.value, c.source, c.negated])
+        .sort();
+    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    expect(values()).toEqual(["right"]);
+    n.two.repos.set(A, new Map(n.one.repos.get(A)));
+    n.two.revs.set(A, 900);
+    n.one.inactive.add(A);
+    n.one.revs.set(A, 901);
+    n.two.fault = (m, u) =>
+      m.endsWith("listRecords") && u.searchParams.get("repo") === A ? reply(503, {}) : undefined;
+    const moved = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: first.state,
+    });
+    expect(moved.state.poll?.pins[A]).toBe(TWO);
+    expect(moved.stale).toEqual([A]);
+    expect(values()).toEqual([]);
+    expect(lines()).toEqual([
+      ["right", "stale", false],
+      ["wrong", "live", true],
+    ]);
+    const path = join(tempDir(), "state.json");
+    saveState(path, moved.state.poll as SourcesState);
+    const restarted = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: { rejections: new Map(), poll: loadState(path, [ONE, TWO]) as SourcesState },
+    });
+    expect(restarted.stale).toEqual([A]);
+    expect(values()).toEqual([]);
+    expect(lines()).toEqual([
+      ["right", "stale", false],
+      ["wrong", "live", true],
+    ]);
+  });
+
+  it.each(["rate_limited", "stopped"])(
+    "F3c: a poll %s during record reads makes, moves and drops no pin",
+    async (halt) => {
+      const n = net();
+      n.one.claim(A, "r1", "topic:x", "moving");
+      n.two.claim(D, "r1", "topic:y", "dana");
+      const session = await login(n.two, TWO);
+      const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+      n.two.repos.set(A, new Map(n.one.repos.get(A)));
+      n.two.revs.set(A, 400);
+      n.one.inactive.add(A);
+      n.one.revs.set(A, 401);
+      n.one.claim(B, "r1", "topic:z", "new");
+      n.two.revs.set(D, 402);
+      const stop = new AbortController();
+      n.two.fault = (m, u) => {
+        if (!m.endsWith("listRecords") || u.searchParams.get("repo") !== D) return undefined;
+        if (halt === "stopped") {
+          stop.abort();
+          return undefined;
+        }
+        return reply(429, {});
+      };
+      const r = await runCycle({
+        fetch: n.fetch,
+        session,
+        sources: [ONE, TWO],
+        now: NOW,
+        signal: stop.signal,
+        state: first.state,
+      });
+      expect(r.skipped).toBe(halt);
+      expect(r.state.poll?.pins).toEqual(first.state.poll?.pins);
+      expect(r.state.poll?.pins[B]).toBeUndefined();
+      expect(r.state.poll?.sources[ONE]?.repos[A]?.records.length).toBe(1);
+    },
+  );
+
+  it("F4: a DID pinned while its read fails is observed from its saved snapshot in the same reader", async () => {
+    const n = net();
+    const target = n.two.claim(D, "r1", "topic:x", "wrong");
+    n.one.claim(A, "n1", "topic:x", "right", {
+      negates: { uri: `at://${D}/${CLAIM_NSID}/r1`, cid: target.cid },
+      createdAt: "2026-01-02T00:00:00Z",
+    });
+    const session = await login(n.two, TWO);
+    n.two.fault = (m) => (m.endsWith("listRepos") ? reply(500, {}) : undefined);
+    const cold = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    expect(cold.state.poll?.sources[ONE]?.repos[A]).toBeDefined();
+    n.two.fault = undefined;
+    n.one.revs.set(A, 950);
+    n.one.fault = (m, u) =>
+      m.endsWith("listRecords") && u.searchParams.get("repo") === A ? reply(500, {}) : undefined;
+    let state = cold.state;
+    for (let i = 0; i < 2; i++) {
+      const r = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW, state });
+      expect(r.stale).toEqual([A]);
+      expect(r.skipped).toBeUndefined();
+      expect(viewOf(n.two, "topic:x")?.keys[0]?.latest?.value).not.toBe("wrong");
+      state = r.state;
+    }
+  });
+
+  it("F5: a listing entry whose active field is not a boolean makes the listing incomplete; nothing is deleted", async () => {
+    const n = net();
+    n.one.claim(A, "r1", "topic:x", "moving");
+    const session = await login(n.two, TWO);
+    const first = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    n.two.repos.set(A, new Map(n.one.repos.get(A)));
+    n.two.revs.set(A, 300);
+    n.one.fault = (m) =>
+      m.endsWith("listRepos")
+        ? reply(200, { repos: [{ did: A, rev: "rev301", active: "false" }] })
+        : undefined;
+    n.two.sent.length = 0;
+    const bad = await runCycle({
+      fetch: n.fetch,
+      session,
+      sources: [ONE, TWO],
+      now: NOW,
+      state: first.state,
+    });
+    expect(bad.skipped).toBe("listing_incomplete");
+    expect(bad.sources[0]).toEqual({ url: ONE, status: "bad_repo_entry" });
+    expect(writes(n.two)).toBe(0);
+    n.one.fault = undefined;
+    n.one.inactive.add(A);
+    n.one.revs.set(A, 302);
+    await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW, state: bad.state });
+    expect(viewOf(n.two, "topic:x")?.keys[0]?.claims.map((c) => [c.value, c.source])).toEqual([
+      ["moving", "live"],
+    ]);
+  });
+
+  it("F6: at most 32 sources, and each normalized URL at most 512 bytes", () => {
+    const many = (k: number) => Array.from({ length: k }, (_, i) => `https://s${i}.example`);
+    expect(sourceList(many(32)).length).toBe(32);
+    expect(() => sourceList(many(33))).toThrow("refused: more than 32 sources");
+    const at = (bytes: number) =>
+      `https://a.example/${"p".repeat(bytes - "https://a.example/".length)}`;
+    expect(sourceList([at(512)])).toEqual([at(512)]);
+    expect(() => sourceList([at(513)])).toThrow("refused: a source URL is longer than 512 bytes");
+  });
+
+  it("an unpinned read failure on the second source does not make the DID stale", async () => {
+    const n = net();
+    n.one.claim(A, "r1", "topic:x", "one says");
+    n.two.claim(A, "r1", "topic:x", "two says");
+    n.two.fault = (m, u) =>
+      m.endsWith("listRecords") && u.searchParams.get("repo") === A ? reply(500, {}) : undefined;
+    const session = await login(n.two, TWO);
+    const r = await runCycle({ fetch: n.fetch, session, sources: [ONE, TWO], now: NOW });
+    expect(n.two.sent.some((x) => x.method.endsWith("listRecords") && x.repo === A)).toBe(true);
+    expect(r.state.poll?.pins[A]).toBe(ONE);
+    expect(r.stale).toEqual([]);
+    expect(viewOf(n.two, "topic:x")?.keys[0]?.claims.map((c) => [c.value, c.source])).toEqual([
+      ["one says", "live"],
+    ]);
+  });
+});
+
+describe("a property: account-level events never delete a version", () => {
+  const PEOPLE = [A, D];
+  const place = fc.constantFrom("absent", "active", "inactive");
+  const config = fc.record({
+    one: fc.array(place, { minLength: 2, maxLength: 2 }),
+    two: fc.array(place, { minLength: 2, maxLength: 2 }),
+    listingFails: fc.constantFrom("none", "none", "one", "two"),
+    readFails: fc.array(fc.constantFrom("none", "none", "one", "two"), {
+      minLength: 2,
+      maxLength: 2,
+    }),
+  });
+  type Config = typeof config extends fc.Arbitrary<infer T> ? T : never;
+  const records = PEOPLE.map((did, i) => ({
+    did,
+    rkey: "r1",
+    held: {
+      cid: `bafyaccount${"ab"[i]}`,
+      value: {
+        $type: CLAIM_NSID,
+        subject: i === 0 ? "topic:p" : A,
+        key: "k",
+        value: `by ${i}`,
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+    },
+  }));
+
+  it("with unchanged records, no version is ever gone, and every version is live once the accounts settle", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(fc.record({ start: config, between: fc.option(config, { nil: undefined }) }), {
+          minLength: 1,
+          maxLength: 6,
+        }),
+        async (steps) => {
+          const one = new FakePds();
+          const two = new FakePds();
+          let rev = 0;
+          const apply = (c: Config) => {
+            for (const [pds, places, name] of [
+              [one, c.one, "one"],
+              [two, c.two, "two"],
+            ] as const) {
+              records.forEach(({ did, rkey, held }, i) => {
+                const where = places[i];
+                pds.inactive.delete(did);
+                if (where === "absent") {
+                  pds.repos.delete(did);
+                  pds.revs.delete(did);
+                  return;
+                }
+                pds.repos.set(did, new Map([[`${CLAIM_NSID}/${rkey}`, held]]));
+                pds.revs.set(did, ++rev);
+                if (where === "inactive") pds.inactive.add(did);
+              });
+              pds.fault = (m, u) => {
+                if (m.endsWith("listRepos") && c.listingFails === name) return reply(500, {});
+                const i = PEOPLE.indexOf(u.searchParams.get("repo") ?? "");
+                if (m.endsWith("listRecords") && i >= 0 && c.readFails[i] === name)
+                  return reply(500, {});
+                return undefined;
+              };
+            }
+          };
+          let pending: Config | undefined;
+          const fetch: HttpLike = (url, init) => {
+            const u = new URL(url);
+            if (pending !== undefined && u.origin === TWO && u.pathname.endsWith("listRepos")) {
+              apply(pending);
+              pending = undefined;
+            }
+            return (u.origin === ONE ? one : two).fetch(url, init);
+          };
+          const reader = new AtReader();
+          let state: SourcesState | undefined;
+          const poll = async () => {
+            const polled = await pollSources({
+              fetch,
+              sources: [ONE, TWO],
+              collection: CLAIM_NSID,
+              ...(state === undefined ? {} : { state }),
+            });
+            state = polled.state;
+            reader.observe(polled.records, {
+              complete: false,
+              fresh: polled.fresh,
+              stale: polled.stale,
+              away: polled.away,
+            });
+            for (const { did, rkey, held } of records) {
+              const uri = `at://${did}/${CLAIM_NSID}/${rkey}`;
+              const seen = reader.set.ids().some((id) => reader.recordOf(id)?.uri === uri);
+              if (seen) expect(reader.statusOf({ uri, cid: held.cid })).not.toBe("gone");
+            }
+          };
+          for (const s of steps) {
+            apply(s.start);
+            pending = s.between;
+            await poll();
+          }
+          const settled: Config = {
+            one: ["active", "active"],
+            two: ["absent", "inactive"],
+            listingFails: "none",
+            readFails: ["none", "none"],
+          };
+          for (let i = 0; i < 2; i++) {
+            apply(settled);
+            await poll();
+          }
+          for (const { did, rkey, held } of records) {
+            const uri = `at://${did}/${CLAIM_NSID}/${rkey}`;
+            expect(reader.statusOf({ uri, cid: held.cid })).toBe("live");
+          }
+        },
+      ),
+      { numRuns: 300 },
     );
   });
 });

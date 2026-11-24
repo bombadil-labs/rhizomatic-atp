@@ -4,9 +4,8 @@ import {
   Publisher,
   VIEW_NSID,
   describeFailure,
-  boundTo,
   isDid,
-  pinnedRecords,
+  sourceList,
   pollSources,
   writesNeeded,
   type Dangling,
@@ -22,6 +21,7 @@ import { almanac, buildViewRecords, withheldCount } from "./almanac.js";
 
 export interface CycleState {
   readonly reader: AtReader;
+  readonly readerFor?: string;
   readonly poll?: SourcesState;
   readonly rejections: ReadonlyMap<string, number>;
   readonly planned?: ReadonlyMap<string, string>;
@@ -56,14 +56,6 @@ export interface CycleResult {
   readonly ms: { readonly poll: number; readonly compute: number; readonly publish: number };
 }
 
-export function primed(poll: SourcesState | undefined, sources: readonly string[]): AtReader {
-  const reader = new AtReader();
-  if (poll !== undefined && boundTo(poll, sources, CLAIM_NSID)) {
-    reader.observe(pinnedRecords(poll), { complete: false });
-  }
-  return reader;
-}
-
 export async function runCycle(options: CycleOptions): Promise<CycleResult> {
   const requests: Record<string, number> = {};
   const reads: string[] = [];
@@ -78,7 +70,9 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
     return options.fetch(url, init);
   };
   const { session, sources } = options;
-  const reader = options.state?.reader ?? primed(options.state?.poll, sources);
+  const readerFor = sourceList(sources).sort().join(" ");
+  const kept = options.state?.readerFor === readerFor ? options.state.reader : undefined;
+  const reader = kept ?? new AtReader();
   const publisher = session === undefined ? undefined : new Publisher(session, VIEW_NSID);
   const rejections = new Map(options.state?.rejections ?? []);
   const errors: string[] = [];
@@ -96,9 +90,10 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
   }
   const t1 = performance.now();
   const observe = reader.observe(polled.records, {
-    complete: polled.complete,
+    complete: false,
     fresh: polled.fresh,
     stale: polled.stale,
+    away: polled.away,
   });
   const rejected = observe.rejected.filter((r) => {
     const key = `${r.uri} ${r.cid}`;
@@ -159,6 +154,7 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
   return {
     state: {
       reader,
+      readerFor,
       poll: polled.state,
       rejections,
       ...(plannedMap === undefined ? {} : { planned: plannedMap }),

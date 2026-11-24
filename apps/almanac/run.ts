@@ -1,7 +1,12 @@
-import { CLAIM_NSID, pollSources, sourceList, type SourcesState } from "../../src/index.js";
+import {
+  AtReader,
+  CLAIM_NSID,
+  pollSources,
+  sourceList,
+  type SourcesState,
+} from "../../src/index.js";
 import { almanac, viewRecords } from "./almanac.js";
 import { parseArgs } from "./args.js";
-import { primed } from "./cycle.js";
 import { loadState, saveState } from "./loop.js";
 
 function fail(message: string): never {
@@ -50,11 +55,12 @@ for (const e of polled.errors) {
   process.stderr.write(`poll error (${e.stage}) ${e.source ?? ""}: ${e.message}\n`);
 }
 for (const did of polled.claimedTwice) process.stderr.write(`did_claimed_twice ${did}\n`);
-const reader = primed(state, sources);
+const reader = new AtReader();
 const report = reader.observe(polled.records, {
-  complete: polled.complete,
+  complete: false,
   fresh: polled.fresh,
   stale: polled.stale,
+  away: polled.away,
 });
 for (const r of report.rejected) process.stderr.write(`rejected ${r.uri}: ${r.reason}\n`);
 for (const d of report.dangling) {

@@ -3,7 +3,7 @@ import { encodeRecord, type AtValue } from "./atjson.js";
 import { parseAtUri, type FetchedRecord, type StrongRef } from "./lexicon.js";
 import { mapRecord, negationDelta, refKey, type MappedClaim } from "./map.js";
 
-export type SourceStatus = "live" | "replaced" | "gone" | "ambiguous" | "stale";
+export type SourceStatus = "live" | "replaced" | "gone" | "ambiguous" | "stale" | "away";
 
 export const MAX_NEGATION_CHAIN = 32;
 
@@ -30,11 +30,13 @@ export interface ObserveOptions {
   readonly complete: boolean;
   readonly fresh?: readonly string[];
   readonly stale?: readonly string[];
+  readonly away?: readonly string[];
 }
 
 interface Seen {
   readonly cid: string | null;
   readonly stale: boolean;
+  readonly away?: boolean;
 }
 
 const AMBIGUOUS = "uri appears with more than one cid in one snapshot";
@@ -69,6 +71,7 @@ export class AtReader {
     const rejected: Rejection[] = [];
     const stale = new Set(options.stale ?? []);
     const fresh = new Set(options.fresh ?? []);
+    const away = new Set(options.away ?? []);
     const groups = new Map<string, FetchedRecord[]>();
     for (const input of records) {
       const uri = String(input.uri);
@@ -104,6 +107,8 @@ export class AtReader {
       const did = didOf(uri);
       const was = this.seen.get(uri);
       if (stale.has(did) && was !== undefined) this.seen.set(uri, { cid: was.cid, stale: true });
+      else if (away.has(did) && was !== undefined)
+        this.seen.set(uri, { cid: was.cid, stale: false, away: true });
       else if (options.complete || fresh.has(did)) {
         this.seen.delete(uri);
         for (const { claim } of this.admitted.values()) {
@@ -178,6 +183,7 @@ export class AtReader {
     const now = this.seen.get(claim.uri);
     if (now === undefined || this.goneVersions.has(refKey(claim))) return "gone";
     if (now.cid === null) return "ambiguous";
+    if (now.away === true) return "away";
     if (now.cid !== claim.cid) return "replaced";
     return now.stale ? "stale" : "live";
   }

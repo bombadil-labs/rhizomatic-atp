@@ -326,6 +326,8 @@ describe("the rehearsal against two local PDSes that share one PLC", () => {
     expect(r.homes.bo).toBe("one");
     expect(step("cycle 6").cycle.stale).toEqual([r.dids.bo]);
     expect(step("cycle 6").cycle.skipped).toBeUndefined();
+    expect(puts(step("cycle 6")).length).toBeGreaterThan(0);
+    expect(keyOf(r.views["river 6"], "depth").latest?.value).toBe("4 m");
   });
 
   it("f: a quiet cycle writes nothing; PDS one costs its listing, PDS two its listing and the own views", () => {

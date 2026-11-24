@@ -1,4 +1,4 @@
-import { checkOrigin, type SourcesState } from "../../src/index.js";
+import { checkOrigin, sourceList, type SourcesState } from "../../src/index.js";
 import { parseArgs } from "./args.js";
 import { credentialLogin, readCredentials } from "./env.js";
 import { exitCode, loadState, rateLimit, saveState, serveLoop, sleepFor } from "./loop.js";
@@ -35,6 +35,11 @@ if (sources.some((url) => url === undefined)) {
   fail("each --source must be https, or http on a loopback host");
 }
 if (new Set(sources).size !== sources.length) fail("a --source is given twice");
+try {
+  sourceList(sources as string[]);
+} catch (e) {
+  fail(e instanceof Error ? e.message : "refused: the sources");
+}
 if ("--no-publish" in flags) {
   if (envPath !== undefined) fail("--no-publish needs no credentials; do not pass --env");
 } else {

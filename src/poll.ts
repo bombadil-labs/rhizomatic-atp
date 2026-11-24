@@ -354,7 +354,7 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
   const stale = new Set<string>();
   for (const repo of listed.items) {
     const { did, rev, active } = (repo ?? {}) as Record<string, unknown>;
-    if (!isDid(did)) {
+    if (!isDid(did) || (active !== undefined && typeof active !== "boolean")) {
       errors.push({ stage: "listRepos", message: "bad_repo_entry" });
       enumerated = false;
       continue;
