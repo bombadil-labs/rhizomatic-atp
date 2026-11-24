@@ -16,6 +16,8 @@ import {
   type View,
 } from "@bombadil/rhizomatic";
 import {
+  CLAIM_NSID,
+  LIMITS,
   MAX_RECORD_BYTES,
   PUBLISH_BOUNDS,
   ROLES,
@@ -403,6 +405,7 @@ export interface ViewReport {
   readonly answersOmitted: readonly { readonly rkey: string; readonly count: number }[];
   readonly subjectsOmitted: number;
   readonly tooLarge: readonly string[];
+  readonly unfit: readonly string[];
   readonly skipped: readonly string[];
 }
 
@@ -507,13 +510,17 @@ export function allocateSubjects(
   return picks;
 }
 
-function omittedList(counts: ReadonlyMap<string, number>, field: "answers" | "subjects") {
+function omittedList(
+  counts: ReadonlyMap<string, number>,
+  field: "answers" | "subjects",
+  limit = OMITTED_LIST,
+) {
   const named = [...counts].filter(([, n]) => n > 0).sort(([a, x], [b, y]) => y - x || cmp(a, b));
   return {
-    ...(named.length === 0
+    ...(named.length === 0 || limit === 0
       ? {}
-      : { omitted: named.slice(0, OMITTED_LIST).map(([author, n]) => ({ author, [field]: n })) }),
-    ...(named.length > OMITTED_LIST ? { omittedTruncated: named.length - OMITTED_LIST } : {}),
+      : { omitted: named.slice(0, limit).map(([author, n]) => ({ author, [field]: n })) }),
+    ...(named.length > limit ? { omittedTruncated: named.length - limit } : {}),
   };
 }
 
@@ -522,11 +529,42 @@ const sizeOf = (record: Json): number => {
   return json === undefined ? Infinity : new TextEncoder().encode(json).length;
 };
 
+const MAX_COUNT = Number.MAX_SAFE_INTEGER;
+const MAX_DID = `did:a:${"a".repeat(LIMITS.uri - `at:///${CLAIM_NSID}/a`.length - 6)}`;
+
+export function answerCost(key: KeyView, answer: KeyView["keepAll"][number]): number {
+  const worst = { ...answer, disputed: true };
+  const copy = { value: worst.value, uri: worst.uri, disputed: true };
+  const alone = {
+    key: key.key,
+    spellings: key.spellings,
+    keepAll: [worst],
+    claims: [],
+    conflict: false,
+    answersTruncated: true,
+    latest: copy,
+    selfFirst: copy,
+  };
+  return sizeOf(alone as unknown as Json) + 1;
+}
+
+export function subjectFrame(subject: string, aliasing: boolean): number {
+  return sizeOf({
+    $type: VIEW_NSID,
+    kind: "subject",
+    subject,
+    aliasing,
+    keys: [],
+    historyTruncated: MAX_COUNT,
+    omitted: Array.from({ length: OMITTED_LIST }, () => ({ author: MAX_DID, answers: MAX_COUNT })),
+    omittedTruncated: MAX_COUNT,
+  });
+}
+
 interface Item {
   readonly key: KeyView;
   readonly answer: KeyView["keepAll"][number];
   readonly at: string;
-  readonly cost: number;
 }
 
 function answerRecord(
@@ -535,89 +573,73 @@ function answerRecord(
 ): { json: string; omitted: number } | undefined {
   const lines = view.keys.flatMap((k) => k.claims);
   const items = new Map<string, Item[]>();
+  const costs = new Map<Item, number>();
   for (const key of view.keys) {
     const times = new Map<string, string>();
-    for (const c of key.claims)
-      if (c.createdAt > (times.get(c.uri) ?? "")) times.set(c.uri, c.createdAt);
+    for (const c of key.claims) if (c.source === "live") times.set(c.uri, c.createdAt);
     for (const answer of key.keepAll) {
-      const { latest, selfFirst, ...rest } = key;
-      const alone = {
-        ...rest,
-        keepAll: [answer],
-        claims: [],
-        answersTruncated: true,
-        ...(latest?.uri === answer.uri ? { latest } : {}),
-        ...(selfFirst?.uri === answer.uri ? { selfFirst } : {}),
-      };
-      const at = times.get(answer.uri) ?? "";
-      const item = { key, answer, at, cost: sizeOf(alone as unknown as Json) + 1 };
+      const item = { key, answer, at: times.get(answer.uri) ?? "" };
+      costs.set(item, answerCost(key, answer));
       const mine = items.get(answer.author);
       if (mine === undefined) items.set(answer.author, [item]);
       else mine.push(item);
     }
   }
-  for (const list of items.values()) {
-    list.sort((a, b) => cmp(b.at, a.at) || cmp(a.key.key, b.key.key));
+  const newest = (a: Item, b: Item) =>
+    cmp(b.at, a.at) || cmp(a.key.key, b.key.key) || cmp(a.answer.author, b.answer.author);
+  for (const list of items.values()) list.sort(newest);
+  const budget = Math.min(maxBytes, MAX_RECORD_BYTES) - subjectFrame(view.subject, view.aliasing);
+  const record = (kept: ReadonlySet<Item>) => {
+    const shown = new Set([...kept].map((t) => t.answer));
+    const keys = [...view.keys]
+      .sort((a, b) => cmp(a.key, b.key))
+      .flatMap((k) => {
+        const keepAll = k.keepAll.filter((a) => shown.has(a));
+        if (keepAll.length === 0) return [];
+        const has = (a: Answer | undefined) => keepAll.some((x) => x.uri === a?.uri);
+        const { latest, selfFirst, ...rest } = k;
+        return [
+          {
+            ...rest,
+            keepAll,
+            claims: [],
+            ...(latest !== undefined && has(latest) ? { latest } : {}),
+            ...(selfFirst !== undefined && has(selfFirst) ? { selfFirst } : {}),
+            ...(keepAll.length < k.keepAll.length ? { answersTruncated: true } : {}),
+          },
+        ];
+      });
+    const omitted = new Map(
+      [...items].map(([a, list]) => [a, list.filter((t) => !kept.has(t)).length]),
+    );
+    const json = tryEncode(
+      {
+        $type: VIEW_NSID,
+        kind: "subject",
+        subject: view.subject,
+        aliasing: view.aliasing,
+        keys,
+        historyTruncated: lines.length,
+        ...omittedList(omitted, "answers"),
+      } as unknown as Json,
+      maxBytes,
+    );
+    const count = [...omitted.values()].reduce((a, b) => a + b, 0);
+    return json === undefined ? undefined : { json, omitted: count };
+  };
+  const kept = allocateBytes(items, (t) => costs.get(t) ?? Infinity, budget);
+  if (kept.size > 0) return record(kept);
+  for (const item of [...items.values()].flat().sort(newest)) {
+    const single = record(new Set([item]));
+    if (single !== undefined) return single;
   }
-  const totals = new Map([...items].map(([a, list]) => [a, list.length]));
-  const worst = [...totals]
-    .map(([author, answers]) => ({ author, answers }))
-    .sort((a, b) => JSON.stringify(b).length - JSON.stringify(a).length || cmp(a.author, b.author))
-    .slice(0, OMITTED_LIST);
-  const frame = sizeOf({
-    $type: VIEW_NSID,
-    kind: "subject",
-    subject: view.subject,
-    aliasing: view.aliasing,
-    keys: [],
-    historyTruncated: lines.length,
-    omitted: worst,
-    omittedTruncated: totals.size,
-  });
-  const kept = allocateBytes(items, (t) => t.cost, Math.min(maxBytes, MAX_RECORD_BYTES) - frame);
-  if (kept.size === 0) return undefined;
-  const shown = new Set([...kept].map((t) => t.answer));
-  const keys = [...view.keys]
-    .sort((a, b) => cmp(a.key, b.key))
-    .flatMap((k) => {
-      const keepAll = k.keepAll.filter((a) => shown.has(a));
-      if (keepAll.length === 0) return [];
-      const has = (a: Answer | undefined) => keepAll.some((x) => x.uri === a?.uri);
-      const { latest, selfFirst, ...rest } = k;
-      return [
-        {
-          ...rest,
-          keepAll,
-          claims: [],
-          ...(latest !== undefined && has(latest) ? { latest } : {}),
-          ...(selfFirst !== undefined && has(selfFirst) ? { selfFirst } : {}),
-          ...(keepAll.length < k.keepAll.length ? { answersTruncated: true } : {}),
-        },
-      ];
-    });
-  const omitted = new Map(
-    [...items].map(([a, list]) => [a, list.filter((t) => !kept.has(t)).length]),
-  );
-  const json = tryEncode(
-    {
-      $type: VIEW_NSID,
-      kind: "subject",
-      subject: view.subject,
-      aliasing: view.aliasing,
-      keys,
-      historyTruncated: lines.length,
-      ...omittedList(omitted, "answers"),
-    } as unknown as Json,
-    maxBytes,
-  );
-  const count = [...omitted.values()].reduce((a, b) => a + b, 0);
-  return json === undefined ? undefined : { json, omitted: count };
+  return undefined;
 }
 
 function subjectRecord(
   view: SubjectView,
   maxBytes: number,
-): { json: string; truncated: number; omitted: number; tooLarge: boolean } {
+): { json?: string; truncated: number; omitted: number; tooLarge: boolean } {
   const keys = [...view.keys].sort((a, b) => cmp(a.key, b.key));
   const base = { $type: VIEW_NSID, kind: "subject", ...view };
   const lines = keys.flatMap((k) => k.claims);
@@ -643,8 +665,16 @@ function subjectRecord(
   }
   const partial = answerRecord(view, maxBytes);
   if (partial !== undefined) return { ...partial, truncated: lines.length, tooLarge: false };
-  const minimal = { $type: VIEW_NSID, kind: "subject", subject: view.subject, tooLarge: true };
-  return { json: encodeRecord(minimal), truncated: lines.length, omitted: 0, tooLarge: true };
+  const minimal = tryEncode(
+    { $type: VIEW_NSID, kind: "subject", subject: view.subject, tooLarge: true },
+    maxBytes,
+  );
+  return {
+    ...(minimal === undefined ? {} : { json: minimal }),
+    truncated: lines.length,
+    omitted: 0,
+    tooLarge: true,
+  };
 }
 
 function indexRecord(
@@ -653,16 +683,15 @@ function indexRecord(
   maxBytes: number,
   total: number,
   omitted: ReadonlyMap<string, number>,
-): string {
+): string | undefined {
   const stale = facts === undefined ? [] : [...facts.staleRepos].sort(cmp);
   const twice = facts === undefined ? [] : [...facts.claimedTwice].sort(cmp);
-  const named = omittedList(omitted, "subjects");
-  const build = (n: number, s: number, c: number): Json => ({
+  const build = (n: number, s: number, c: number, o: number): Json => ({
     $type: VIEW_NSID,
     kind: "index",
     subjects: index.slice(0, n).sort((a, b) => cmp(a.subject, b.subject)),
     ...(total - n > 0 ? { subjectsTruncated: total - n } : {}),
-    ...named,
+    ...omittedList(omitted, "subjects", o),
     ...(facts === undefined
       ? {}
       : {
@@ -674,14 +703,16 @@ function indexRecord(
           withheld: facts.withheld,
         }),
   });
-  const fits = (n: number, s: number, c: number) =>
-    tryEncode(build(n, s, c), maxBytes) !== undefined;
-  const all = [index.length, stale.length, twice.length] as const;
+  const fits = (n: number, s: number, c: number, o: number) =>
+    tryEncode(build(n, s, c, o), maxBytes) !== undefined;
+  const all = [index.length, stale.length, twice.length, OMITTED_LIST] as const;
   if (fits(...all)) return encodeRecord(build(...all));
-  const s = fits(0, stale.length, 0) ? stale.length : largest(stale.length, (k) => fits(0, k, 0));
-  const c = fits(0, s, twice.length) ? twice.length : largest(twice.length, (k) => fits(0, s, k));
-  const n = largest(index.length, (k) => fits(k, s, c));
-  return encodeRecord(build(n, s, c));
+  if (!fits(0, 0, 0, 0)) return undefined;
+  const o = largest(OMITTED_LIST, (k) => fits(0, 0, 0, k));
+  const s = largest(stale.length, (k) => fits(0, k, 0, o));
+  const c = largest(twice.length, (k) => fits(0, s, k, o));
+  const n = largest(index.length, (k) => fits(k, s, c, o));
+  return encodeRecord(build(n, s, c, o));
 }
 
 export const MAX_SUBJECTS = PUBLISH_BOUNDS.records - 1;
@@ -717,6 +748,7 @@ export function buildViewRecords(
   const answersOmitted: { rkey: string; count: number }[] = [];
   const tooLarge: string[] = [];
   const skipped: string[] = [];
+  const unfit: string[] = [];
   const valid = new Map<string, SubjectView>();
   for (const view of [...views].sort((a, b) => cmp(a.subject, b.subject))) {
     const rkey = rkeyFor(view.subject);
@@ -725,13 +757,17 @@ export function buildViewRecords(
     } else valid.set(view.subject, view);
   }
   const contributions = subjectsByAuthor([...valid.values()]);
-  const picks = allocateSubjects(contributions, maxSubjects);
+  const picks = allocateSubjects(contributions, Math.min(maxSubjects, MAX_SUBJECTS));
   const published = new Set(picks.map((p) => p.subject));
   for (const { subject } of picks) {
     const view = valid.get(subject) as SubjectView;
     const rkey = rkeyFor(subject);
     try {
       const r = subjectRecord(view, maxBytes);
+      if (r.json === undefined) {
+        unfit.push(rkey);
+        continue;
+      }
       out.set(rkey, r.json);
       index.push({ subject, rkey });
       if (r.tooLarge) tooLarge.push(rkey);
@@ -744,7 +780,9 @@ export function buildViewRecords(
   const omitted = new Map(
     [...contributions].map(([a, list]) => [a, list.filter((s) => !published.has(s)).length]),
   );
-  out.set(INDEX_RKEY, indexRecord(index, facts, maxBytes, valid.size, omitted));
+  const indexJson = indexRecord(index, facts, maxBytes, valid.size, omitted);
+  if (indexJson === undefined) unfit.push(INDEX_RKEY);
+  else out.set(INDEX_RKEY, indexJson);
   const byRkey = (a: { rkey: string }, b: { rkey: string }) => cmp(a.rkey, b.rkey);
   return {
     records: new Map([...out].sort(([a], [b]) => cmp(a, b))),
@@ -752,6 +790,7 @@ export function buildViewRecords(
     answersOmitted: answersOmitted.sort(byRkey),
     subjectsOmitted: valid.size - published.size,
     tooLarge: tooLarge.sort(cmp),
+    unfit: unfit.sort(cmp),
     skipped: skipped.sort(cmp),
   };
 }

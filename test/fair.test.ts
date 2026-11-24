@@ -1,14 +1,24 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
-import type { DeltaSet } from "@bombadil/rhizomatic";
-import { AtReader, MAX_RECORD_BYTES, deltaSource, type FetchedRecord } from "../src/index.js";
+import { describe, expect, it, vi } from "vitest";
+import { DeltaSet } from "@bombadil/rhizomatic";
+import {
+  AtReader,
+  CLAIM_NSID,
+  MAX_RECORD_BYTES,
+  VIEW_NSID,
+  deltaSource,
+  encodeRecord,
+  type FetchedRecord,
+} from "../src/index.js";
 import {
   OMITTED_LIST,
   allocateBytes,
   allocateSubjects,
   almanac,
+  answerCost,
   buildViewRecords,
   rkeyFor,
+  subjectFrame,
   type SubjectView,
 } from "../apps/almanac/almanac.js";
 import { claim } from "../apps/almanac/fixture.js";
@@ -122,15 +132,20 @@ describe("allocateBytes: water-filling of a byte budget among authors", () => {
     expect(run([items("a", 101)], 100)).toEqual([]);
   });
 
-  it("when every item is larger than an equal share, the leftover still keeps whole items, the lightest author first", () => {
+  it("when every item is larger than an equal share, the leftover still keeps whole items", () => {
     const groups = ["a", "b", "c"].map((a) => items(a, 40));
     expect(run(groups, 100)).toEqual(["a0", "b0"]);
   });
 
-  it("an author within an equal share keeps everything whatever the others want", () => {
-    const heavy = items("b", ...Array.from({ length: 50 }, () => 7));
-    const kept = run([items("a", 20, 25), heavy, items("c", 1000)], 100);
-    expect(kept).toEqual(expect.arrayContaining(["a0", "a1"]));
+  it("the leftover goes first to the author with the fewest kept bytes, not by DID", () => {
+    const groups = [items("a", 30, 30), items("b", 20, 20, 20), items("c", 45, 45)];
+    expect(run(groups, 120)).toEqual(["a0", "b0", "b1", "c0"]);
+  });
+
+  it("an author within an equal share keeps everything, also when a heavier author sorts first", () => {
+    const heavy = items("a", ...Array.from({ length: 50 }, () => 7));
+    const kept = run([heavy, items("z", 20, 25), items("c", 1000)], 150);
+    expect(kept).toEqual(expect.arrayContaining(["z0", "z1"]));
   });
 
   it("the result does not depend on the order of the authors in the map", () => {
@@ -285,16 +300,16 @@ describe("the size bounds cut an account's own volume first", () => {
 
   it("a truncated key: latest and selfFirst are absent when their answer is omitted, keepAll holds the kept answers, conflict is over the full data, answersTruncated is set", () => {
     const ada = says(ADA, "topic:t", "k", "a", 1_000);
-    const bramK = says(BRAM, "topic:t", "k", "b", 2_000);
+    const bramK = says(BRAM, "topic:t", "k", "b".repeat(300), 2_000);
     const dispute = says(BRAM, "topic:other", "note", "no", 2_500, ada);
     const flood = Array.from({ length: 6 }, (_, i) =>
       says(BRAM, "topic:t", `f${i}`, "w".repeat(300), 3_000 + i),
     );
     const views = viewsOf([ada, bramK, dispute, ...flood]);
     const full = views.find((v) => v.subject === "topic:t")?.keys.find((k) => k.key === "k");
-    expect(full?.latest).toEqual({ value: "b", uri: bramK.uri });
+    expect(full?.latest).toEqual({ value: "b".repeat(300), uri: bramK.uri });
     const record = parsed<SubjectRecord>(
-      buildViewRecords(views, undefined, 3_000).records,
+      buildViewRecords(views, undefined, frameOf("topic:t") + 2_800).records,
       rkeyFor("topic:t"),
     );
     const key = record?.keys?.find((k) => k.key === "k");
@@ -331,8 +346,175 @@ describe("the size bounds cut an account's own volume first", () => {
     expect(record?.omitted?.length).toBe(OMITTED_LIST);
     const counts = record?.omitted?.map((o) => o.answers) ?? [];
     expect(counts).toEqual([...counts].sort((a, b) => b - a));
-    expect(record?.omittedTruncated).toBeGreaterThan(0);
+    expect(new Set(counts).size).toBeGreaterThan(1);
+    expect(record?.omittedTruncated).toBe(3);
   });
+});
+
+const A = "did:plc:a";
+const B = "did:plc:b";
+const X = (n: number) => "x".repeat(n);
+const MAX_DID = `did:a:${"a".repeat(512 - `at:///${CLAIM_NSID}/a`.length - 6)}`;
+const worstCost = (key: string, a: { author: string; value: string; uri: string }) => {
+  const copy = { value: a.value, uri: a.uri, disputed: true };
+  const alone = {
+    key,
+    spellings: [key],
+    keepAll: [{ ...a, disputed: true }],
+    claims: [],
+    conflict: false,
+    answersTruncated: true,
+    latest: copy,
+    selfFirst: copy,
+  };
+  return bytes(encodeRecord(alone)) + 1;
+};
+const frameOf = (subject: string) =>
+  bytes(
+    encodeRecord({
+      $type: VIEW_NSID,
+      kind: "subject",
+      subject,
+      aliasing: false,
+      keys: [],
+      historyTruncated: Number.MAX_SAFE_INTEGER,
+      omitted: Array.from({ length: 10 }, () => ({
+        author: MAX_DID,
+        answers: Number.MAX_SAFE_INTEGER,
+      })),
+      omittedTruncated: Number.MAX_SAFE_INTEGER,
+    }),
+  );
+const answerOf = (r: FetchedRecord) => {
+  const v = r.value as { value: string };
+  return { author: r.uri.split("/")[2] as string, value: v.value, uri: r.uri };
+};
+const keptAt = (records: Map<string, string>, subject: string, key: string, uri: string) =>
+  parsed<SubjectRecord>(records, rkeyFor(subject))
+    ?.keys?.find((k) => k.key === key)
+    ?.keepAll.some((e) => e.uri === uri) === true;
+
+describe("an answer's cost and the frame do not depend on other accounts' writes", () => {
+  it("the exported cost and frame equal the definitions in the README", () => {
+    const r = says(A, "topic:t", "a", X(100), 1);
+    const key = viewsOf([r])[0]?.keys[0];
+    if (key === undefined) throw new Error("no key");
+    expect(answerCost(key, key.keepAll[0] as never)).toBe(worstCost("a", answerOf(r)));
+    expect(subjectFrame("topic:t", false)).toBe(frameOf("topic:t"));
+    expect(frameOf("topic:t")).toBe(5_437);
+  });
+
+  it("finding 1: an answer within its share, or kept below it, stays published when another account disputes it, or retracts its own newer answer on that key", () => {
+    const a = says(A, "topic:t", "a", X(100), 1);
+    const bKeys = Array.from({ length: 10 }, (_, i) =>
+      says(B, "topic:t", "bcdefghijk"[i] as string, X(100), 2 + i),
+    );
+    const bOnA = says(B, "topic:t", "a", X(100), 20);
+    const states = [
+      viewsOf([a, ...bKeys, bOnA]),
+      viewsOf([a, ...bKeys, bOnA, says(B, "topic:u", "d", "x", 21, a)]),
+      viewsOf([a, ...bKeys, bOnA, says(B, "topic:u", "d", "x", 22, bOnA)]),
+    ];
+    const least = frameOf("topic:t") + 2 * worstCost("a", answerOf(a));
+    for (let bound = least; bound <= least + 40; bound++) {
+      for (const views of states) {
+        expect(
+          keptAt(buildViewRecords(views, undefined, bound).records, "topic:t", "a", a.uri),
+        ).toBe(true);
+      }
+    }
+    const pairs = [
+      [viewsOf([a, ...bKeys]), viewsOf([a, ...bKeys, says(B, "topic:u", "d", "x", 21, a)])],
+      [states[0] ?? [], states[2] ?? []],
+    ];
+    for (const [before = [], after = []] of pairs) {
+      for (let bound = least - 200; bound < least; bound++) {
+        if (!keptAt(buildViewRecords(before, undefined, bound).records, "topic:t", "a", a.uri))
+          continue;
+        expect(
+          keptAt(buildViewRecords(after, undefined, bound).records, "topic:t", "a", a.uri),
+        ).toBe(true);
+      }
+    }
+  }, 60_000);
+
+  it("finding 2: an answer within its share stays published when another account adds one more key", () => {
+    const z = says(B, "topic:t", "z", X(100), 1);
+    const nine = Array.from({ length: 9 }, (_, i) =>
+      says(A, "topic:t", "abcdefghi"[i] as string, X(100), 2 + i),
+    );
+    const states = [
+      viewsOf([z, ...nine]),
+      viewsOf([z, ...nine, says(A, "topic:t", "j", X(100), 11)]),
+    ];
+    const least = frameOf("topic:t") + 2 * worstCost("z", answerOf(z));
+    for (let bound = least; bound <= least + 40; bound++) {
+      for (const views of states) {
+        expect(
+          keptAt(buildViewRecords(views, undefined, bound).records, "topic:t", "z", z.uri),
+        ).toBe(true);
+      }
+    }
+  });
+
+  it("finding 3: an answer whose cost equals its share exactly is kept", () => {
+    const a = says(A, "topic:t", "a", X(100), 1);
+    const views = viewsOf([
+      a,
+      says(B, "topic:t", "b", X(92), 2),
+      says(B, "topic:t", "c", X(92), 3),
+    ]);
+    const bound = frameOf("topic:t") + 2 * worstCost("a", answerOf(a));
+    expect(keptAt(buildViewRecords(views, undefined, bound).records, "topic:t", "a", a.uri)).toBe(
+      true,
+    );
+  });
+
+  it("finding 3: when no answer fits its worst-case cost, a record with one whole answer that fits is published, not tooLarge", () => {
+    const older = says(A, "topic:t", "a", X(100), 1);
+    const newer = says(A, "topic:t", "b", X(100), 2);
+    const report = buildViewRecords(viewsOf([older, newer]), undefined, 782);
+    const json = report.records.get(rkeyFor("topic:t")) ?? "";
+    expect(bytes(json)).toBeLessThanOrEqual(782);
+    const record = JSON.parse(json) as SubjectRecord;
+    expect(record.tooLarge).toBeUndefined();
+    expect(record.keys?.map((k) => k.key)).toEqual(["b"]);
+    expect(record.historyTruncated).toBe(2);
+    expect(record.omitted).toEqual([{ author: A, answers: 1 }]);
+    expect(report.tooLarge).toEqual([]);
+    expect(report.answersOmitted).toEqual([{ rkey: rkeyFor("topic:t"), count: 1 }]);
+  });
+});
+
+describe("no record exceeds the caller's bound", () => {
+  it("finding 4: when even the minimal subject record exceeds the bound, there is no record and the rkey is reported unfit [gap: a cycle cannot reach this at the 100,000-byte bound, so its error line is untested]", () => {
+    const report = buildViewRecords(viewsOf([says(A, "topic:t", "a", "x", 1)]), undefined, 91);
+    expect(report.records.has(rkeyFor("topic:t"))).toBe(false);
+    expect(report.unfit).toContain(rkeyFor("topic:t"));
+    for (const json of report.records.values()) expect(bytes(json)).toBeLessThanOrEqual(91);
+  });
+
+  it("finding 4: the index summarises its omitted authors to fit, and is unfit only when nothing fits", () => {
+    const views = viewsOf([says(A, "topic:t", "a", "x", 1), says(B, "topic:u", "b", "x", 2)]);
+    const report = buildViewRecords(views, undefined, 120, 1);
+    const index = report.records.get("index") ?? "";
+    expect(bytes(index)).toBeLessThanOrEqual(120);
+    const parsedIndex = JSON.parse(index) as IndexRecord;
+    expect((parsedIndex.omitted?.length ?? 0) + (parsedIndex.omittedTruncated ?? 0)).toBe(1);
+    expect(report.unfit).toEqual([]);
+    const tiny = buildViewRecords(views, undefined, 40, 1);
+    expect(tiny.records.size).toBe(0);
+    expect(tiny.unfit).toContain("index");
+  });
+
+  it("finding 5: a subject override above the publisher's bound is clamped, so at most 9,999 subjects and the index are built", () => {
+    const flood = Array.from({ length: 10_000 }, (_, i) =>
+      says(A, `topic:${String(i).padStart(4, "0")}`, "k", "x", 1 + i),
+    );
+    const report = buildViewRecords(viewsOf(flood), undefined, MAX_RECORD_BYTES, 10_000);
+    expect(report.records.size).toBe(10_000);
+    expect(report.subjectsOmitted).toBe(1);
+  }, 60_000);
 });
 
 describe("the cost of a subject is linear in its claims", () => {
@@ -348,21 +530,45 @@ describe("the cost of a subject is linear in its claims", () => {
     expect(performance.now() - start).toBeLessThan(2_000);
   }, 120_000);
 
-  const timed = (n: number): number => {
+  const work = (n: number): number => {
     const records = Array.from({ length: n }, (_, i) =>
       says(BRAM, "topic:heavy", `k${i}`, "v", 1_000 + i),
     );
-    const start = performance.now();
-    buildViewRecords(viewsOf(records));
-    return performance.now() - start;
+    const reader = new AtReader();
+    reader.observe(records, { complete: true });
+    let count = 0;
+    const proto = DeltaSet.prototype;
+    const filtered = proto.filtered;
+    const subset = proto.subset;
+    const iterate = proto[Symbol.iterator];
+    const spies = [
+      vi.spyOn(proto, "filtered").mockImplementation(function (this: DeltaSet, p) {
+        count += this.size;
+        return filtered.call(this, p);
+      }),
+      vi.spyOn(proto, "subset").mockImplementation(function (this: DeltaSet, ids) {
+        const list = [...ids];
+        count += list.length;
+        return subset.call(this, list);
+      }),
+      vi.spyOn(proto, Symbol.iterator).mockImplementation(function (this: DeltaSet) {
+        count += this.size;
+        return iterate.call(this);
+      }),
+    ];
+    try {
+      buildViewRecords(almanac(reader, { now: NOW }));
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    return count;
   };
 
-  it("5,000 claims by one account on one subject, each on its own key, take less than 8 times as long as 1,250, and less than 20 seconds", () => {
-    timed(200);
-    const small = timed(1_250);
-    const large = timed(5_000);
-    expect(large).toBeLessThan(20_000);
-    expect(large / small).toBeLessThan(8);
+  it("5,000 claims by one account on one subject, each on its own key, cost less than 6 times the delta-set work of 1,250 (4 when linear, 16 when each key scans the subject)", () => {
+    const small = work(1_250);
+    const large = work(5_000);
+    expect(small).toBeGreaterThan(1_250);
+    expect(large / small).toBeLessThan(6);
   }, 60_000);
 });
 
@@ -403,7 +609,7 @@ const plan: fc.Arbitrary<Plan> = fc.record({
     }),
     { minLength: 5, maxLength: 50 },
   ),
-  maxBytes: fc.integer({ min: 6_500, max: 9_000 }),
+  maxBytes: fc.integer({ min: 7_000, max: 12_000 }),
   maxSubjects: fc.integer({ min: 2, max: 8 }),
   seed: fc.integer({ min: 1, max: 1_000_000 }),
 });
@@ -438,39 +644,116 @@ function shuffled<T>(items: readonly T[], seed: number): T[] {
 }
 
 describe("fairness properties", () => {
-  it("property F: an account within its fair share at both levels keeps every keepAll answer, with its value, URI and dispute mark, whatever other accounts write", () => {
+  const expected = (records: readonly FetchedRecord[]) =>
+    viewsOf(records).flatMap((v) =>
+      v.keys.flatMap((k) =>
+        k.keepAll.map((e) => ({
+          subject: v.subject,
+          key: k.key,
+          author: e.author,
+          value: e.value,
+          uri: e.uri,
+        })),
+      ),
+    );
+  type Expected = ReturnType<typeof expected>;
+  const within = (p: Plan, views: SubjectView[], mine: Expected) => {
+    const authors = new Set(
+      views.flatMap((v) => v.keys.flatMap((k) => k.claims.map((c) => c.author))),
+    );
+    const subjects = new Set(mine.map((m) => m.subject));
+    if (subjects.size > Math.floor(p.maxSubjects / authors.size)) return false;
+    return [...subjects].every((subject) => {
+      const view = views.find((v) => v.subject === subject);
+      const n = new Set(view?.keys.flatMap((k) => k.keepAll.map((e) => e.author))).size;
+      const demand = mine
+        .filter((m) => m.subject === subject)
+        .reduce((sum, m) => sum + worstCost(m.key, m), 0);
+      return demand <= Math.floor((p.maxBytes - frameOf(subject)) / n);
+    });
+  };
+  const published = (records: Map<string, string>, mine: Expected) =>
+    mine.map((m) => {
+      const e = parsed<SubjectRecord>(records, rkeyFor(m.subject))
+        ?.keys?.find((k) => k.key === m.key)
+        ?.keepAll.find((x) => x.author === m.author);
+      return e === undefined ? undefined : { ...m, value: e.value, uri: e.uri };
+    });
+
+  it("property F: an account within its fair share at both levels keeps every answer it would have alone, with its value and URI, whatever other accounts write", () => {
     let floods = 0;
     let subjectFloods = 0;
     fc.assert(
       fc.property(plan, (p) => {
-        const { all } = recordsOf(p);
+        const { mine, all } = recordsOf(p);
+        const alone = expected(mine);
         const views = viewsOf(all);
-        const authors = new Set(
-          views.flatMap((v) => v.keys.flatMap((k) => k.claims.map((c) => c.author))),
-        );
-        const mineAt = views.filter((v) =>
-          v.keys.some((k) => k.claims.some((c) => c.author === ADA)),
-        );
-        fc.pre(mineAt.length <= Math.floor(p.maxSubjects / authors.size));
+        fc.pre(within(p, views, alone));
         const report = buildViewRecords(views, undefined, p.maxBytes, p.maxSubjects);
         if (report.answersOmitted.length > 0) floods++;
         if (report.subjectsOmitted > 0) subjectFloods++;
-        for (const v of mineAt) {
-          const record = parsed<SubjectRecord>(report.records, rkeyFor(v.subject));
-          expect(record?.tooLarge).toBeUndefined();
-          for (const k of v.keys) {
-            for (const a of k.keepAll.filter((x) => x.author === ADA)) {
-              const kept = record?.keys?.find((x) => x.key === k.key)?.keepAll;
-              expect(kept).toContainEqual(a);
-            }
-          }
-        }
+        expect(published(report.records, alone)).toEqual(alone);
       }),
       { numRuns: 1000, maxSkipsPerRun: 1000 },
     );
     expect(floods).toBeGreaterThan(200);
     expect(subjectFloods).toBeGreaterThan(20);
-  }, 60_000);
+  }, 120_000);
+
+  it("property S (500 runs): within its share, an account keeps the same answers when other accounts add disputes, retract their own claims or add keys, while the authors with answers on each subject stay the same", () => {
+    let changed = 0;
+    fc.assert(
+      fc.property(
+        plan,
+        fc.array(
+          fc.record({
+            did: fc.integer({ min: 0, max: OTHERS.length - 1 }),
+            kind: fc.constantFrom("dispute", "retract", "key"),
+            target: fc.nat(),
+            subject: fc.nat(),
+            size: fc.integer({ min: 1, max: 1024 }),
+          }),
+          { minLength: 1, maxLength: 8 },
+        ),
+        (p, moves) => {
+          const { mine, all } = recordsOf(p);
+          const extra = moves.flatMap((m, i) => {
+            const did = OTHERS[m.did] as string;
+            const own = all.filter((r) => r.uri.startsWith(`at://${did}/`));
+            const target =
+              m.kind === "dispute"
+                ? all[m.target % all.length]
+                : m.kind === "retract"
+                  ? own[m.target % Math.max(own.length, 1)]
+                  : undefined;
+            const home = own[m.subject % Math.max(own.length, 1)]?.value as
+              { subject: string } | undefined;
+            if ((m.kind !== "key" && target === undefined) || home === undefined) return [];
+            return [says(did, home.subject, `extra${i}`, X(m.size), 600 + i, target)];
+          });
+          const before = viewsOf(all);
+          const after = viewsOf([...all, ...extra]);
+          const authorsAt = (views: SubjectView[]) =>
+            JSON.stringify(
+              views.map((v) => [
+                v.subject,
+                [...new Set(v.keys.flatMap((k) => k.keepAll.map((e) => e.author)))].sort(),
+              ]),
+            );
+          const alone = expected(mine);
+          fc.pre(authorsAt(before) === authorsAt(after));
+          fc.pre(within(p, before, alone) && within(p, after, alone));
+          const one = buildViewRecords(before, undefined, p.maxBytes, p.maxSubjects);
+          const two = buildViewRecords(after, undefined, p.maxBytes, p.maxSubjects);
+          if ([...one.records].join() !== [...two.records].join()) changed++;
+          expect(published(one.records, alone)).toEqual(alone);
+          expect(published(two.records, alone)).toEqual(alone);
+        },
+      ),
+      { numRuns: 500, maxSkipsPerRun: 1000 },
+    );
+    expect(changed).toBeGreaterThan(100);
+  }, 120_000);
 
   it("property O: the published bytes are a function of the records, not of the order they were read in or of the order of the views", () => {
     fc.assert(

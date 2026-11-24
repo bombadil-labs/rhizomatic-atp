@@ -539,22 +539,39 @@ share leaves the rest to the others. Each author's own volume is cut first. What
 
 Answers in one subject record:
 
-- An answer is one `keepAll` entry. Its cost is the bytes of its key written alone with only
-  that answer, plus one. The copy in `latest` or `selfFirst` counts in the cost of its answer.
-- The frame is the record with no keys. It holds `historyTruncated` and room for the longest
-  possible omitted list. With `did:plc` authors and a plain ASCII subject it is under 1,000
-  bytes.
-- The budget W is 100,000 bytes minus the frame. n is the number of authors with an answer on
-  the subject.
+- An answer is one `keepAll` entry. Its cost is a worst case. No write by another account can
+  change it.
+- The cost is the encoded bytes of one key that holds only this answer, plus one byte for the
+  separator. That key has `key`, `spellings`, `keepAll: [answer]`, `claims: []`,
+  `conflict: false`, `answersTruncated: true`, and copies in `latest` and `selfFirst`.
+- The answer and both copies carry `disputed: true`. `false` is used for `conflict` because it is
+  one byte longer than `true`.
+- So the cost depends only on the answer's author, URI and value, and the key's name and
+  spellings.
+- The frame is the record with no keys and the largest possible metadata. It has
+  `historyTruncated` and `omittedTruncated` at 9,007,199,254,740,991, and ten `omitted` entries.
+  Each entry has a DID of 484 bytes, the longest that a claim URI admits, and the same count.
+- So the frame depends only on the subject. For a short subject it is 5,437 bytes.
+- The budget W is the bound, at most 100,000 bytes, minus the frame. n is the number of authors
+  with an answer on the subject.
+- At the 100,000-byte bound with `did:plc` authors and 13-byte keys, an answer costs about 517
+  bytes with a 1-byte value, 814 with 100 bytes, and 3,586 with 1,024 bytes.
+- So with 1 KiB values each author keeps at least 13 answers when 2 authors share a subject, 2
+  when 10 do, and none is promised when 100 do.
 - An author whose answers cost at most floor(W / n) in all keeps every answer.
 - An author that needs less leaves the rest to the others, round by round.
 - An author that needs more keeps its answers in its own order while they fit its share. The
-  order is newest claim first, then by key.
+  order is the time of the current version of each answer's claim, newest first, then by key.
 - The bytes still free then go to whole answers. The author with the fewest kept bytes goes
   first.
-- An answer that does not fit the budget by itself is never kept. When no answer fits, the
-  record is the minimal `tooLarge` record. The cycle reports `view_too_large`.
-- Such a record drops every claim line. `historyTruncated` counts all of them.
+- Every real key is at most the sum of the worst-case costs of its kept answers. So the record
+  always fits.
+- When no answer fits its worst-case cost, the almanac tries each answer alone, newest first,
+  with its real metadata. It publishes the first such record that fits.
+- Only when no single answer fits is the record the minimal `tooLarge` record. The cycle
+  reports `view_too_large`.
+- A record with cut answers drops every claim line. `historyTruncated` counts all of them. Spare
+  bytes are not used for claim lines.
 - A key with no kept answer leaves the record.
 - `omitted` lists `{author, answers}` for each author with omitted answers. The most omitted come
   first, then by DID. It names at most 10 authors. `omittedTruncated` counts the rest.
@@ -573,8 +590,9 @@ A key that lost an answer carries `answersTruncated: true`. Its fields mean:
 
 Subjects:
 
-- At most 9,999 subjects are published. n is the number of authors with a claim line on a
-  subject that could be published.
+- At most 9,999 subjects are published. A larger `maxSubjects` given to `buildViewRecords` is
+  lowered to 9,999, so the publisher never refuses the batch.
+- n is the number of authors with a claim line on a subject that could be published.
 - Each author orders its own subjects: the newest of its claims on the subject first, then by
   subject.
 - The almanac takes subjects in rounds. In each round each author, in DID order, takes its next
@@ -594,14 +612,29 @@ The promise, and its limit:
 
 - Take an account A, and any records by other accounts that are not in `aliasTrust`.
 - Let A have at most floor(9,999 / n) subjects. Let A's answers on each subject cost at most
-  floor(W / n). Then every `keepAll` answer of A is published.
+  floor(W / n) in all. Then every `keepAll` answer of A is published.
 - It is published on the same subject and key, with the same value and URI. Its `disputed` mark
   follows the dispute rules.
-- A property test checks this with small bounds and floods by three other accounts.
+- Other accounts can add disputes, retract their own claims or add keys. While n on each
+  subject stays the same, A's published answers stay the same.
+- This holds only within the share. An answer kept from spare bytes above the share can be
+  omitted after another account's write.
+- Two property tests check this with small bounds and writes by three other accounts.
 - n counts accounts. An attacker with many accounts makes n large. Then every share is small.
   This is not solved here.
 - The index lists only as many subjects as fit in 100,000 bytes. Its share is by count, not by
   bytes. Long subject names of one account make the list shorter for all.
+- With `aliasTrust`, a trusted account can change a key's name and spellings. So it can change
+  an answer's cost.
+
+No record is larger than the bound given to `buildViewRecords`:
+
+- When even the minimal subject record does not fit, the subject gets no record. Its rkey is in
+  `unfit`, and the cycle reports `view_unfit <rkey>`.
+- The index first lists fewer omitted authors and counts the rest in `omittedTruncated`. When
+  even an index with no subjects and no named authors does not fit, there is no index. The
+  cycle reports `view_unfit index`.
+- At the 100,000-byte bound neither case can occur.
 
 ### The cycle
 

@@ -117,6 +117,7 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
     },
   );
   for (const rkey of views.tooLarge) errors.push(`view_too_large ${rkey}`);
+  for (const rkey of views.unfit) errors.push(`view_unfit ${rkey}`);
   for (const rkey of views.skipped) errors.push(`view_skipped ${rkey}`);
   const t2 = performance.now();
   let publish: ReconcileResult | undefined;
