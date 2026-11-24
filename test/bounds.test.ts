@@ -201,8 +201,9 @@ describe("no record content can make a cycle fail", () => {
       cid: `bafyrei${n}`,
       createdAt: new Date(Date.UTC(2026, 0, 1) + n * 1000).toISOString(),
       timeFrom: "record" as const,
-      negated: false,
-      negatedBy: [],
+      retracted: false,
+      retractedBy: [],
+      disputedBy: [],
       source: "live" as const,
       delta: `d${n}`,
     });

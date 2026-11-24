@@ -41,6 +41,12 @@ export interface AlmanacOptions {
 export interface Answer {
   readonly value: string;
   readonly uri: string;
+  readonly disputed?: true;
+}
+
+export interface Dispute {
+  readonly uri: string;
+  readonly author: string;
 }
 
 export interface ClaimLine {
@@ -51,8 +57,9 @@ export interface ClaimLine {
   readonly cid: string;
   readonly createdAt: string;
   readonly timeFrom: TimeFrom;
-  readonly negated: boolean;
-  readonly negatedBy: readonly string[];
+  readonly retracted: boolean;
+  readonly retractedBy: readonly string[];
+  readonly disputedBy: readonly Dispute[];
   readonly source: SourceStatus;
   readonly delta: string;
 }
@@ -73,11 +80,7 @@ export interface SubjectView {
   readonly keys: readonly KeyView[];
 }
 
-const HISTORY = parseTerm({
-  op: "group",
-  key: "byTargetContext",
-  in: { op: "mask", policy: "annotate", in: "input" },
-});
+const HISTORY = parseTerm({ op: "group", key: "byTargetContext", in: "input" });
 
 const byTimestamp = { byTimestamp: "desc" };
 const policyOf = (order: unknown) =>
@@ -85,6 +88,12 @@ const policyOf = (order: unknown) =>
 const PICK_LATEST = policyOf(byTimestamp);
 
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+function validAt(set: DeltaSet, now: number): DeltaSet {
+  const result = evalTerm(parseTerm("input"), set, now);
+  if (result.sort !== "dset") throw new Error("the input term did not give a delta set");
+  return result.set;
+}
 
 function hviewOf(term: ReturnType<typeof parseTerm>, set: DeltaSet, now: number, root: string) {
   const result = evalTerm(term, set, now, root);
@@ -105,26 +114,15 @@ function subjectOf(delta: Delta): { id: string; key: string } | undefined {
   return { id: p.target.entity.id, key: p.target.entity.context };
 }
 
-function negatedId(delta: Delta): string | undefined {
-  const p = delta.claims.pointers.find((x) => x.role === ROLES.negates);
-  return p?.target.kind === "delta" ? p.target.deltaRef.delta : undefined;
-}
-
 function aliasDeltas(current: DeltaSet): Delta[] {
-  const memo = new Map<string, Delta | undefined>();
-  const derive = (d: Delta): Delta | undefined => {
-    if (memo.has(d.id)) return memo.get(d.id);
-    let out: Delta | undefined;
+  return [...current].flatMap((d) => {
     const subject = subjectOf(d);
     const fragment = stringAt(d, ROLES.value);
-    const target = negatedId(d);
-    const targetDelta = target === undefined ? undefined : current.get(target);
-    const from = {
-      role: "almanac.from",
-      target: { kind: "delta", deltaRef: { delta: d.id } },
-    } as const;
-    if (subject?.key === ALIAS_KEY && subject.id.startsWith("topic:") && fragment !== undefined) {
-      out = makeDelta({
+    if (subject?.key !== ALIAS_KEY || !subject.id.startsWith("topic:") || fragment === undefined) {
+      return [];
+    }
+    return [
+      makeDelta({
         ...d.claims,
         pointers: [
           { role: "rhizomatic.alias.fragment", target: { kind: "primitive", value: fragment } },
@@ -135,25 +133,11 @@ function aliasDeltas(current: DeltaSet): Delta[] {
               entity: { id: `${subject.id}#key`, context: "rhizomatic.alias.mappings" },
             },
           },
-          from,
+          { role: "almanac.from", target: { kind: "delta", deltaRef: { delta: d.id } } },
         ],
-      });
-    } else if (targetDelta !== undefined) {
-      const mirrored = derive(targetDelta);
-      if (mirrored !== undefined) {
-        out = makeDelta({
-          ...d.claims,
-          pointers: [
-            { role: ROLES.negates, target: { kind: "delta", deltaRef: { delta: mirrored.id } } },
-            from,
-          ],
-        });
-      }
-    }
-    memo.set(d.id, out);
-    return out;
-  };
-  return [...current].flatMap((d) => derive(d) ?? []);
+      }),
+    ];
+  });
 }
 
 function answerOf(view: View | undefined): Answer | undefined {
@@ -176,7 +160,8 @@ interface Read {
   readonly reader: AtReader;
   readonly current: DeltaSet;
   readonly history: HView;
-  readonly witnesses: (id: string) => readonly Delta[];
+  readonly retractions: (id: string) => readonly Delta[];
+  readonly disputes: (id: string) => readonly Delta[];
   readonly subject: string;
   readonly now: number;
   readonly trust: { json: unknown; pred: Pred } | undefined;
@@ -194,15 +179,21 @@ function keyView(read: Read, key: string, spellings: readonly string[]): KeyView
       pred: {
         hasPointer: { role: { exact: ROLES.subject }, targetEntity: { var: "root" }, context },
       },
-      in: { op: "mask", policy: "drop", in: "input" },
+      in: "input",
     },
   });
   const entries = hviewOf(term, read.current, read.now, subject).props.get(key) ?? [];
+  const uriOf = (d: Delta) => reader.recordOf(d.id)?.uri ?? d.id;
+  const disputed = new Set(
+    entries.filter((e) => read.disputes(e.delta.id).length > 0).map((e) => uriOf(e.delta)),
+  );
+  const marked = (a: Answer | undefined): Answer | undefined =>
+    a !== undefined && disputed.has(a.uri) ? { ...a, disputed: true } : a;
   const authors = [...new Set(entries.map((e) => e.delta.claims.author))].sort(cmp);
   const keepAll = authors.flatMap((author) => {
     const mine = entries.filter((e) => e.delta.claims.author === author);
     const r = applyPolicy(PICK_LATEST, mine, subject);
-    const a = r.kind === "present" ? answerOf(r.value) : undefined;
+    const a = marked(r.kind === "present" ? answerOf(r.value) : undefined);
     return a === undefined ? [] : [{ author, ...a }];
   });
   const distinct = new Set(keepAll.map((a) => viewCanonicalHex(a.value)));
@@ -210,7 +201,10 @@ function keyView(read: Read, key: string, spellings: readonly string[]): KeyView
     (read.history.props.get(spelling) ?? []).map((entry): ClaimLine => {
       const claim = reader.recordOf(entry.delta.id);
       if (claim === undefined) throw new Error(`delta ${entry.delta.id} has no source record`);
-      const by = read.witnesses(entry.delta.id).map((n) => reader.recordOf(n.id)?.uri ?? n.id);
+      const by = read.retractions(entry.delta.id).map(uriOf);
+      const against = new Map(
+        read.disputes(entry.delta.id).map((n) => [uriOf(n), n.claims.author] as const),
+      );
       return {
         author: claim.author,
         spelling,
@@ -219,23 +213,28 @@ function keyView(read: Read, key: string, spellings: readonly string[]): KeyView
         cid: claim.cid,
         createdAt: msToDatetime(claim.at),
         timeFrom: claim.timeFrom,
-        negated: entry.negated,
-        negatedBy: [...new Set(by)].sort(cmp),
+        retracted: by.length > 0,
+        retractedBy: [...new Set(by)].sort(cmp),
+        disputedBy: [...against]
+          .sort(([a], [b]) => cmp(a, b))
+          .map(([uri, author]) => ({ uri, author })),
         source: reader.statusOf(claim),
         delta: entry.delta.id,
       };
     }),
   );
   claims.sort((a, b) => cmp(a.createdAt, b.createdAt) || cmp(a.uri, b.uri) || cmp(a.cid, b.cid));
-  const latest = answer(byTimestamp, entries, subject);
-  const selfFirst = answer({ chain: [{ byAuthorRank: [subject] }, byTimestamp] }, entries, subject);
+  const latest = marked(answer(byTimestamp, entries, subject));
+  const selfFirst = marked(
+    answer({ chain: [{ byAuthorRank: [subject] }, byTimestamp] }, entries, subject),
+  );
   return {
     key,
     spellings,
     ...(latest === undefined ? {} : { latest }),
     ...(selfFirst === undefined ? {} : { selfFirst }),
     keepAll,
-    conflict: distinct.size > 1,
+    conflict: distinct.size > 1 || disputed.size > 0,
     claims,
   };
 }
@@ -277,15 +276,27 @@ export function almanac(reader: AtReader, options: AlmanacOptions): SubjectView[
   const trusted = options.aliasTrust ?? [];
   const json = { match: { field: "author", cmp: "inSet", const: [...trusted].sort(cmp) } };
   const trust = trusted.length === 0 ? undefined : { json, pred: parsePred(json) };
-  const isClaim = (d: Delta) => subjectOf(d) !== undefined && negatedId(d) === undefined;
+  const isClaim = (d: Delta) => subjectOf(d) !== undefined;
   const { visible } = publishable(reader, options.now);
-  const live = reader.set.filtered((d) => reader.counts(d.id) && visible(d));
-  const current = trust === undefined ? live : live.union(DeltaSet.from(aliasDeltas(live)));
-  const validNow = evalTerm(parseTerm("input"), current, options.now);
-  if (validNow.sort !== "dset") throw new Error("the input term did not give a delta set");
-  const valid = validNow.set;
   const historySet = reader.set.filtered((d) => (isClaim(d) || reader.counts(d.id)) && visible(d));
-  const witnesses = negationWitnesses(deltaSource(historySet), options.now, () => true);
+  const source = deltaSource(historySet);
+  const retractions = negationWitnesses(
+    source,
+    options.now,
+    (negation, target) => negation.claims.author === target.claims.author,
+  );
+  const validHistory = validAt(historySet, options.now);
+  const disputes = (id: string): Delta[] =>
+    source.negators(id).flatMap((n) => {
+      const negation = validHistory.get(n);
+      const differs = negation?.claims.author !== source.get(id)?.claims.author;
+      return negation !== undefined && differs && retractions(n).length === 0 ? [negation] : [];
+    });
+  const live = reader.set.filtered(
+    (d) => reader.counts(d.id) && visible(d) && retractions(d.id).length === 0,
+  );
+  const current = trust === undefined ? live : live.union(DeltaSet.from(aliasDeltas(live)));
+  const valid = validAt(current, options.now);
   const subjects = new Set<string>();
   for (const d of historySet) {
     const s = isClaim(d) ? subjectOf(d) : undefined;
@@ -295,10 +306,21 @@ export function almanac(reader: AtReader, options: AlmanacOptions): SubjectView[
     .sort(cmp)
     .map((subject) => {
       const history = hviewOf(HISTORY, historySet, options.now, subject);
-      const read: Read = { reader, current, history, witnesses, subject, now: options.now, trust };
+      const read: Read = {
+        reader,
+        current,
+        history,
+        retractions,
+        disputes,
+        subject,
+        now: options.now,
+        trust,
+      };
       const spellings = [...history.props.keys()].sort(cmp);
       const liveSpellings = spellings.filter((s) =>
-        (history.props.get(s) ?? []).some((e) => reader.isLive(e.delta.id) && !e.negated),
+        (history.props.get(s) ?? []).some(
+          (e) => reader.isLive(e.delta.id) && retractions(e.delta.id).length === 0,
+        ),
       );
       const groups = new Map<string, { name: string; members: string[] }>();
       for (const spelling of liveSpellings) {

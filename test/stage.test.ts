@@ -10,6 +10,7 @@ import {
   classifyMember,
   formatReport,
   jsonReport,
+  keyReport,
   portFree,
   seenInViews,
   stageReport,
@@ -290,7 +291,10 @@ describe("the stage", () => {
             latest: "42 km",
             selfFirst: "42 km",
             keepAll: ["42 km"],
+            disputed: [],
             claims: 1,
+            disputedClaims: 0,
+            retractedClaims: 0,
             conflict: false,
           },
           {
@@ -298,7 +302,10 @@ describe("the stage", () => {
             latest: "42 km",
             selfFirst: "42 km",
             keepAll: ["42 km"],
+            disputed: [],
             claims: 1,
+            disputedClaims: 0,
+            retractedClaims: 0,
             conflict: false,
           },
         ],
@@ -593,6 +600,49 @@ describe("the report's classification", () => {
       { collection: VIEW_NSID, rkey: "d" },
       { collection: "pub.rhizomatic.note", rkey: "c" },
     ]);
+  });
+
+  it("a key report names the disputed answers and counts the disputed and retracted claims", () => {
+    const yes = { value: "yes", uri: "at://a", disputed: true };
+    const no = { value: "no", uri: "at://b" };
+    const k = keyReport({
+      key: "fetches_urls",
+      latest: no,
+      selfFirst: yes,
+      keepAll: [no, yes],
+      conflict: true,
+      claims: [
+        { retracted: false, disputedBy: [{ uri: "at://b", author: "did:plc:b" }] },
+        { retracted: false, disputedBy: [] },
+        { retracted: true, disputedBy: [] },
+      ],
+    });
+    expect(k).toEqual({
+      key: "fetches_urls",
+      latest: "no",
+      selfFirst: "yes",
+      keepAll: ["no", "yes"],
+      disputed: ["selfFirst", "keepAll[1]"],
+      claims: 3,
+      disputedClaims: 1,
+      retractedClaims: 1,
+      conflict: true,
+    });
+    const text = formatReport({
+      pdsOne: "http://localhost:1",
+      pdsTwo: "http://localhost:2",
+      members: [],
+      bot: {
+        handle: "almanac.test",
+        did: BOT,
+        pds: "http://localhost:1",
+        views: [{ rkey: "s.tool:x", subject: "tool:x", keys: [k] }],
+        errors: [],
+      },
+    });
+    expect(text).toContain(
+      'key "fetches_urls": latest="no" selfFirst="yes" keepAll=["no", "yes"] disputed=[selfFirst keepAll[1]] claims=3 disputed_claims=1 retracted_claims=1 conflict=yes',
+    );
   });
 
   it("the JSON report escapes C0 and C1 control characters", () => {

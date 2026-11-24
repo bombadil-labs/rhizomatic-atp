@@ -275,13 +275,14 @@ function model(w: World): Answer[] {
   const alive = (m: ModelRecord): boolean => {
     const known = memo.get(m);
     if (known !== undefined) return known;
-    const result = negator(m) && !all.some((o) => targetOf(o) === m && alive(o));
+    const result = negator(m) && !all.some((o) => targetOf(o) === m && o.did === m.did && alive(o));
     memo.set(m, result);
     return result;
   };
-  const hidden = (t: ModelRecord) => all.some((m) => targetOf(m) === t && alive(m));
+  const by = (t: ModelRecord, same: boolean) =>
+    all.some((m) => targetOf(m) === t && (m.did === t.did) === same && alive(m));
   const shown = all.filter(
-    (r) => published(r) && statusOf(r) === "live" && r.at <= NOW && !hidden(r),
+    (r) => published(r) && statusOf(r) === "live" && r.at <= NOW && !by(r, true),
   );
   const groups = new Map<string, ModelRecord[]>();
   for (const r of shown) {
@@ -293,21 +294,26 @@ function model(w: World): Answer[] {
   const out: Answer[] = [];
   for (const [k, rs] of groups) {
     const [subject, key] = JSON.parse(k) as [string, string];
+    const answer = (r: ModelRecord) => ({
+      value: r.value,
+      uri: r.uri,
+      ...(by(r, false) ? { disputed: true } : {}),
+    });
     const latest = newest(rs);
     const own = rs.filter((r) => r.did === subject);
     const self = own.length > 0 ? newest(own) : latest;
     const authors = [...new Set(rs.map((r) => r.did))].sort();
-    const keepAll = authors.map((did) => {
-      const n = newest(rs.filter((r) => r.did === did));
-      return { author: did, value: n.value, uri: n.uri };
-    });
+    const keepAll = authors.map((did) => ({
+      author: did,
+      ...answer(newest(rs.filter((r) => r.did === did))),
+    }));
     out.push([
       subject,
       key,
-      { value: latest.value, uri: latest.uri },
-      { value: self.value, uri: self.uri },
+      answer(latest),
+      answer(self),
       keepAll,
-      new Set(keepAll.map((a) => a.value)).size > 1,
+      new Set(keepAll.map((a) => a.value)).size > 1 || rs.some((r) => by(r, false)),
     ]);
   }
   const order = (a: Answer) => JSON.stringify([a[0], a[1]]);
@@ -413,6 +419,40 @@ describe("reading is a function of the records, not of how they arrive", () => {
         expect(current(almanac(sequence(w), PLAIN))).toEqual(model(w));
       }),
       RUNS,
+    );
+  });
+
+  it("property R: no writes by another account remove an account's claim from keep-all or change whether its value is present [gap: a negation cycle through the other account's records, possible only with forged CIDs, can bring back a retracted claim]", () => {
+    const [mine, theirs] = [DIDS[0] as string, DIDS[1] as string];
+    const ownAnswers = (w: World, options: typeof PLAIN) =>
+      almanac(sequence(w), options)
+        .flatMap((v) => v.keys.flatMap((k) => k.keepAll.map((a) => [v.subject, a] as const)))
+        .filter(([, a]) => a.author === mine)
+        .map(([subject, a]) => JSON.stringify([subject, a.value, a.uri]))
+        .sort();
+    const without = (w: World): World => ({
+      ...w,
+      steps: w.steps.map((step) => ({
+        ...step,
+        versions: step.versions.map((v, slot) => (didOfSlot(w, slot) === theirs ? null : v)),
+      })),
+    });
+    const cycleFree = (w: World) => {
+      const reader = new AtReader();
+      const reports = w.steps.map((_, n) => {
+        const { records: rs, stale, away } = cycle(w, n);
+        return reader.observe(rs, { complete: true, stale, away });
+      });
+      return reports.at(-1)?.dangling.every((d) => d.reason !== "cycle") ?? true;
+    };
+    fc.assert(
+      fc.property(world, (w) => {
+        fc.pre(w.slots.some((s) => DIDS[s.did] === theirs) && cycleFree(w));
+        for (const options of [PLAIN, ALIAS]) {
+          expect(ownAnswers(w, options)).toEqual(ownAnswers(without(w), options));
+        }
+      }),
+      { ...RUNS, maxSkipsPerRun: 1000 },
     );
   });
 

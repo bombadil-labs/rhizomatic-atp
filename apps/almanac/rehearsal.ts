@@ -450,6 +450,7 @@ export class LocalPds {
 export interface ViewAnswer {
   readonly value: string;
   readonly uri: string;
+  readonly disputed?: boolean;
 }
 
 export interface ViewRecord {
@@ -467,7 +468,9 @@ export interface ViewRecord {
       readonly cid: string;
       readonly createdAt: string;
       readonly timeFrom: string;
-      readonly negated: boolean;
+      readonly retracted: boolean;
+      readonly retractedBy: readonly string[];
+      readonly disputedBy: readonly { readonly uri: string; readonly author: string }[];
       readonly source: string;
     }[];
   }[];
@@ -748,7 +751,7 @@ async function run(net: LocalNet, log: (line: string) => void): Promise<Rehearsa
   writes.modelSelf = await one.create(cy, claim(cy.did, "model", "opus", 3));
   writes.modelOther = await one.create(bo, claim(cy.did, "model", "sonnet", 4));
   writes.lake = await one.create(ada, claim(SUBJECTS.lake, "area", "10 km2", 5));
-  writes.correction = await one.create(cy, {
+  writes.correction = await one.create(ada, {
     ...claim(SUBJECTS.lake, "area", "12 km2", 6),
     negates: { uri: writes.lake.uri, cid: writes.lake.cid },
   });
@@ -787,15 +790,15 @@ async function run(net: LocalNet, log: (line: string) => void): Promise<Rehearsa
   await step("cycle 2: quiet");
   await step("cycle 2b: quiet");
 
-  await one.remove(cy, writes.correction.rkey);
+  await one.remove(ada, writes.correction.rkey);
   await one.remove(cy, writes.pond.rkey);
   const deleted = { ...writes.correction, at: performance.now() };
-  await step("cycle 3: correction and pond deleted", deleted, [SUBJECTS.lake, "area", "10 km2"]);
+  await step("cycle 3: retraction and pond deleted", deleted, [SUBJECTS.lake, "area", "10 km2"]);
   await snapshot("lake 3", SUBJECTS.lake);
   await snapshot("river 3", SUBJECTS.river);
   await snapshot("pond 3", SUBJECTS.pond);
   fetched.deletedByCid = await one.getRecord(
-    cy.did,
+    ada.did,
     CLAIM_NSID,
     writes.correction.rkey,
     writes.correction.cid,
@@ -867,10 +870,10 @@ async function run(net: LocalNet, log: (line: string) => void): Promise<Rehearsa
     ...claim(SUBJECTS.ford, "depth", "shallow", 11),
     negates: { uri: writes.fordDana.uri, cid: writes.fordDana.cid },
   });
-  await step("cycle 14: a negation on PDS one corrects a claim on PDS two", writes.fordNegation, [
+  await step("cycle 14: a negation on PDS one disputes a claim on PDS two", writes.fordNegation, [
     SUBJECTS.ford,
     "depth",
-    "shallow",
+    "deep",
   ]);
   await snapshot("ford 14", SUBJECTS.ford);
   await one.remove(ada, writes.fordNegation.rkey);
