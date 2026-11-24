@@ -22,6 +22,7 @@ interface Content {
 interface Step {
   versions: (number | null)[];
   stale: boolean[];
+  away: boolean[];
   mutate: boolean[];
 }
 
@@ -78,6 +79,7 @@ const world: fc.Arbitrary<World> = fc
             maxLength: slotCount,
           }),
           stale: fc.array(oneIn(6), { minLength: dids, maxLength: dids }),
+          away: fc.array(oneIn(5), { minLength: dids, maxLength: dids }),
           mutate: fc.array(oneIn(20), { minLength: slotCount, maxLength: slotCount }),
         }),
         { minLength: 1, maxLength: 4 },
@@ -96,15 +98,18 @@ const timeOf = (c: Content, slot: number, version: number): number =>
 interface Cycle {
   records: FetchedRecord[];
   stale: string[];
+  away: string[];
 }
 
 function cycle(w: World, n: number): Cycle {
   const step = w.steps[n] as Step;
   const stale = DIDS.slice(0, w.dids).filter((_, d) => step.stale[d]);
+  const away = DIDS.slice(0, w.dids).filter((_, d) => step.away[d] && !step.stale[d]);
   const records: FetchedRecord[] = [];
   step.versions.forEach((version, slot) => {
     const c = version === null ? undefined : w.slots[slot]?.versions[version];
-    if (version === null || c === undefined || stale.includes(didOfSlot(w, slot))) return;
+    const did = didOfSlot(w, slot);
+    if (version === null || c === undefined || stale.includes(did) || away.includes(did)) return;
     const value: Record<string, unknown> = {
       $type: CLAIM_NSID,
       subject: c.subject,
@@ -120,7 +125,7 @@ function cycle(w: World, n: number): Cycle {
     }
     records.push({ uri: uriOf(w, slot), cid: cidOf(slot, version), value });
   });
-  return { records, stale };
+  return { records, stale, away };
 }
 
 const didOf = (r: { uri: string }): string => r.uri.split("/")[2] ?? "";
@@ -141,8 +146,8 @@ const records = (views: SubjectView[]): [string, string][] => [...viewRecords(vi
 function sequence(w: World): AtReader {
   const reader = new AtReader();
   w.steps.forEach((_, n) => {
-    const { records: rs, stale } = cycle(w, n);
-    reader.observe(rs, { complete: true, stale });
+    const { records: rs, stale, away } = cycle(w, n);
+    reader.observe(rs, { complete: true, stale, away });
   });
   return reader;
 }
@@ -168,15 +173,19 @@ interface ModelRecord {
   negates?: { uri: string; cid: string };
 }
 
-function model(w: World): Answer[] {
+function track(w: World) {
   const admitted = new Map<string, { record: ModelRecord; raw: string }>();
-  let status = new Map<string, { cid: string | null; stale: boolean }>();
+  type Status = { cid: string | null; stale: boolean; away: boolean };
+  let status = new Map<string, Status>();
   const gone = new Set<string>();
   w.steps.forEach((_, n) => {
-    const { records: rs, stale } = cycle(w, n);
-    const next = new Map<string, { cid: string | null; stale: boolean }>();
+    const { records: rs, stale, away } = cycle(w, n);
+    const next = new Map<string, Status>();
     for (const [uri, s] of status) {
-      if (stale.includes(didOf({ uri }))) next.set(uri, { cid: s.cid, stale: true });
+      if (stale.includes(didOf({ uri })))
+        next.set(uri, s.away ? s : { cid: s.cid, stale: true, away: false });
+      else if (away.includes(didOf({ uri })))
+        next.set(uri, { cid: s.cid, stale: false, away: true });
     }
     for (const r of rs) {
       const v = r.value as Record<string, unknown>;
@@ -184,10 +193,10 @@ function model(w: World): Answer[] {
       const key = `${r.uri} ${r.cid}`;
       const known = admitted.get(key);
       if (known !== undefined && known.raw !== raw) {
-        next.set(r.uri, { cid: null, stale: false });
+        next.set(r.uri, { cid: null, stale: false, away: false });
         continue;
       }
-      next.set(r.uri, { cid: r.cid, stale: false });
+      next.set(r.uri, { cid: r.cid, stale: false, away: false });
       const at = Date.parse(String(v.createdAt));
       const negates = v.negates as { uri: string; cid: string } | undefined;
       const self = negates?.uri === r.uri && negates.cid === r.cid;
@@ -213,11 +222,16 @@ function model(w: World): Answer[] {
     }
     status = next;
   });
-  const statusOf = (r: ModelRecord) => {
+  const statusOf = (r: { uri: string; cid: string }) => {
     const s = status.get(r.uri);
     if (s === undefined || s.cid !== r.cid || gone.has(`${r.uri} ${r.cid}`)) return "other";
-    return s.stale ? "stale" : "live";
+    return s.away ? "away" : s.stale ? "stale" : "live";
   };
+  return { admitted, statusOf };
+}
+
+function model(w: World): Answer[] {
+  const { admitted, statusOf } = track(w);
   const admittedRecords = [...admitted.values()].map((a) => a.record);
   const optedIn = new Set(
     admittedRecords
@@ -227,7 +241,7 @@ function model(w: World): Answer[] {
   const all = admittedRecords;
   const published = (r: ModelRecord) =>
     !r.subject.startsWith("did:") || r.subject === r.did || optedIn.has(r.subject);
-  const negating = (r: ModelRecord) => statusOf(r) !== "other";
+  const negating = (r: ModelRecord) => ["live", "stale"].includes(statusOf(r));
   const targetOf = (r: ModelRecord) =>
     r.negates === undefined
       ? undefined
@@ -299,10 +313,11 @@ function goneVersions(w: World): Set<string> {
   const out = new Set<string>();
   const seen = new Map<string, Set<string>>();
   w.steps.forEach((_, n) => {
-    const { records: rs, stale } = cycle(w, n);
+    const { records: rs, stale, away } = cycle(w, n);
     const listed = new Set(rs.map((r) => r.uri));
     for (const [uri, cids] of seen) {
-      if (listed.has(uri) || stale.includes(didOf({ uri }))) continue;
+      if (listed.has(uri) || stale.includes(didOf({ uri })) || away.includes(didOf({ uri })))
+        continue;
       for (const cid of cids) out.add(`${uri} ${cid}`);
       seen.delete(uri);
     }
@@ -315,6 +330,25 @@ describe("reading is a function of the records, not of how they arrive", () => {
   it("the generator produces records that are deleted and then recreated at the same URI", () => {
     expect(fc.sample(world, { numRuns: 500, seed: 7 }).filter(recreates).length).toBeGreaterThan(
       20,
+    );
+  });
+
+  it("property W: a version whose account was only away is never gone and answers again when it returns", () => {
+    fc.assert(
+      fc.property(world, (w) => {
+        const reader = sequence(w);
+        const gone = goneVersions(w);
+        const { statusOf } = track(w);
+        for (const id of reader.set.ids()) {
+          const r = reader.recordOf(id);
+          if (r === undefined || r.delta.id !== id) continue;
+          const status = reader.statusOf(r);
+          if (status === "gone") expect(gone.has(`${r.uri} ${r.cid}`)).toBe(true);
+          const expected = statusOf(r);
+          if (expected === "live" || expected === "away") expect(status).toBe(expected);
+        }
+      }),
+      RUNS,
     );
   });
 
@@ -353,14 +387,14 @@ describe("reading is a function of the records, not of how they arrive", () => {
       fc.property(world, fc.integer({ min: 1, max: 1_000_000 }), (w, seed) => {
         const split = new AtReader();
         w.steps.forEach((_, n) => {
-          const { records: rs, stale } = cycle(w, n);
+          const { records: rs, stale, away } = cycle(w, n);
           const all = shuffled(rs, seed + n);
           const cut = seed % (all.length + 1);
           const cut2 = (seed >> 3) % (cut + 1);
           split.observe(all.slice(0, cut2), { complete: false });
           split.observe(all.slice(cut2, cut), { complete: false });
           split.observe(all.slice(cut), { complete: false });
-          split.observe(shuffled(all, seed * 7 + n), { complete: true, stale });
+          split.observe(shuffled(all, seed * 7 + n), { complete: true, stale, away });
         });
         expect(records(almanac(split, ALIAS))).toEqual(records(almanac(sequence(w), ALIAS)));
       }),
@@ -373,14 +407,14 @@ describe("reading is a function of the records, not of how they arrive", () => {
       fc.property(world, fc.integer({ min: 1, max: 1_000_000 }), (w, seed) => {
         const split = new AtReader();
         w.steps.forEach((_, n) => {
-          const { records: rs, stale } = cycle(w, n);
+          const { records: rs, stale, away } = cycle(w, n);
           const all = shuffled(rs, seed + n);
           const dids = shuffled(
-            DIDS.slice(0, w.dids).filter((d) => !stale.includes(d)),
+            DIDS.slice(0, w.dids).filter((d) => !stale.includes(d) && !away.includes(d)),
             seed + 31 * n,
           );
           const cut = seed % (dids.length + 1);
-          split.observe([], { complete: false, stale });
+          split.observe([], { complete: false, stale, away });
           for (const part of [dids.slice(0, cut), dids.slice(cut)]) {
             split.observe(
               all.filter((r) => part.includes(didOf(r))),
@@ -397,7 +431,11 @@ describe("reading is a function of the records, not of how they arrive", () => {
   it("property B: on complete fresh snapshots, a fresh reader of the final one gives the same current answers", () => {
     fc.assert(
       fc.property(world, (w) => {
-        fc.pre(w.steps.every((s) => s.stale.every((b) => !b) && s.mutate.every((b) => !b)));
+        fc.pre(
+          w.steps.every(
+            (s) => s.stale.every((b) => !b) && s.away.every((b) => !b) && s.mutate.every((b) => !b),
+          ),
+        );
         fc.pre(!recreates(w));
         const fresh = new AtReader();
         fresh.observe(cycle(w, w.steps.length - 1).records, { complete: true });

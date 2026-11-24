@@ -23,16 +23,29 @@ const LIST_REPOS = "com.atproto.sync.listRepos";
 const LIST_RECORDS = "com.atproto.repo.listRecords";
 const WRITE_METHODS = ["com.atproto.repo.putRecord", "com.atproto.repo.deleteRecord"];
 
-describe("the rehearsal against a local PDS", () => {
+const QUIET = { one: { listRepos: 2 }, two: { listRepos: 2, listRecords: 2 } };
+const AFTER_PUBLISH = { one: { listRepos: 2 }, two: { listRepos: 2, listRecords: 3 } };
+const written = (s: Step) =>
+  Object.keys(s.origins.one ?? {})
+    .concat(Object.keys(s.origins.two ?? {}))
+    .filter((m) => /(put|delete|create)Record$/.test(m));
+
+describe("the rehearsal against two local PDSes that share one PLC", () => {
   beforeAll(async () => {
     r = await rehearse();
   }, 60_000);
 
   it("only the cycles with an injected fault report errors", () => {
     for (const s of Object.values(r.steps)) {
-      if (["cycle 0", "cycle 6", "cycle 7"].some((n) => s.name.startsWith(`${n}:`))) continue;
+      if (["cycle 0", "cycle 6", "cycle 7", "cycle 16"].some((n) => s.name.startsWith(`${n}:`)))
+        continue;
       expect(s.cycle.errors, s.name).toEqual([]);
     }
+  });
+
+  it("ada, bram and cora live on PDS one; dana, the almanac and the seed keeper live on PDS two", () => {
+    expect(r.homes).toEqual({ ada: "one", bo: "one", cy: "one", dana: "two", almanac: "two" });
+    expect(r.serve?.keeperHome).toBe("two");
   });
 
   it("the PDS stores a claim of an unknown Lexicon with validationStatus unknown", () => {
@@ -89,10 +102,17 @@ describe("the rehearsal against a local PDS", () => {
     expect(step("cycle 1").index?.staleRepos).toEqual([]);
   });
 
+  it("the index lists both source URLs and no DID claimed twice", () => {
+    expect(step("cycle 1").index?.sources).toEqual(r.sources);
+    expect(step("cycle 1").index?.claimedTwice).toEqual([]);
+  });
+
   it("a claim about a DID with no claim of its own is withheld and only counted in the index", () => {
     expect(r.views["dana 1"]).toBeUndefined();
     expect(step("cycle 1").index?.withheld).toBe(1);
-    for (const json of Object.values(r.published)) {
+    const optedIn = ["dana 15", "dana 16"];
+    for (const [name, json] of Object.entries(r.published)) {
+      if (optedIn.includes(name)) continue;
       expect(json).not.toContain("withheld-value");
       expect(json).not.toContain(r.writes.aboutDana?.uri);
     }
@@ -138,13 +158,14 @@ describe("the rehearsal against a local PDS", () => {
   it("cycle 2 after a publish writes nothing and reads only the almanac's own repository: its claims once, its views in two pages", () => {
     const c = step("cycle 2").cycle;
     expect(c.publish?.writes).toEqual({ put: [], delete: [] });
-    expect(c.requests).toEqual({ [LIST_REPOS]: 2, [LIST_RECORDS]: 3 });
+    expect(c.requests).toEqual({ [LIST_REPOS]: 4, [LIST_RECORDS]: 3 });
+    expect(step("cycle 2").origins).toEqual(AFTER_PUBLISH);
     const own = `${r.dids.almanac} ${VIEW_NSID}`;
     expect(c.reads).toEqual([`${r.dids.almanac} ${CLAIM_NSID}`, own, own]);
   });
 
   it("cycle 2b writes nothing and costs exactly the two listRepos pages and the two pages of its own views", () => {
-    expect(step("cycle 2b").cycle.requests).toEqual({ [LIST_REPOS]: 2, [LIST_RECORDS]: 2 });
+    expect(step("cycle 2b").origins).toEqual(QUIET);
     expect(step("cycle 2b").cycle.publish?.writes).toEqual({ put: [], delete: [] });
   });
 
@@ -240,15 +261,93 @@ describe("the rehearsal against a local PDS", () => {
 
   it("the cycle after a publish reads the almanac's own repository once and writes nothing", () => {
     const c = step("cycle 11").cycle;
-    expect(c.requests).toEqual({ [LIST_REPOS]: 2, [LIST_RECORDS]: 3 });
+    expect(step("cycle 11").origins).toEqual(AFTER_PUBLISH);
     expect(c.publish?.writes).toEqual({ put: [], delete: [] });
   });
 
   it("the last quiet cycle writes nothing and costs exactly the two listRepos pages and the two pages of its own views", () => {
     const c = step("cycle 12").cycle;
-    expect(c.requests).toEqual({ [LIST_REPOS]: 2, [LIST_RECORDS]: 2 });
+    expect(step("cycle 12").origins).toEqual(QUIET);
     expect(c.publish?.writes).toEqual({ put: [], delete: [] });
     expect(c.publish?.put).toEqual([]);
+  });
+
+  it("a: claims written on both PDSes answer in one view in the almanac's repository on PDS two", () => {
+    const depth = keyOf(r.views["ford 13"], "depth");
+    expect(depth.keepAll.map((a) => [a.author, a.value]).sort()).toEqual(
+      [
+        [r.dids.ada, "shallow"],
+        [r.dids.dana, "deep"],
+      ].sort(),
+    );
+    expect(depth.latest?.value).toBe("deep");
+    expect(depth.conflict).toBe(true);
+    expect(puts(step("cycle 13"))).toContain(rkeyFor(SUBJECTS.ford));
+  });
+
+  it("b: a negation written on PDS one removes a claim written on PDS two; deleting it restores the claim", () => {
+    const corrected = keyOf(r.views["ford 14"], "depth");
+    expect(corrected.latest?.value).toBe("shallow");
+    expect(corrected.keepAll.map((a) => a.value)).not.toContain("deep");
+    const line = corrected.claims.find((c) => c.uri === r.writes.fordDana?.uri);
+    expect(line).toMatchObject({ value: "deep", negated: true });
+    const restored = keyOf(r.views["ford 15"], "depth");
+    expect(restored.latest?.value).toBe("deep");
+    expect(restored.claims.find((c) => c.uri === r.writes.fordDana?.uri)?.negated).toBe(false);
+  });
+
+  it("c: a claim by ada on PDS one about dana on PDS two is withheld until dana writes a claim", () => {
+    expect(r.homes.ada).toBe("one");
+    expect(r.homes.dana).toBe("two");
+    expect(r.views["dana 1"]).toBeUndefined();
+    expect(puts(step("cycle 9"))).toContain(rkeyFor(r.dids.dana as string));
+    expect(keyOf(r.views["dana 15"], "model").latest?.value).toBe("withheld-value");
+  });
+
+  it("d: when PDS one stops answering its listing the cycle publishes and deletes nothing; the next cycle recovers", () => {
+    const s = step("cycle 16");
+    expect(s.cycle.skipped).toBe("listing_incomplete");
+    expect(s.cycle.publish).toBeUndefined();
+    expect(written(s)).toEqual([]);
+    expect(s.cycle.sources).toEqual([
+      { url: r.sources[0], status: "http_500" },
+      { url: r.sources[1], status: "complete" },
+    ]);
+    expect(r.views["ford 16"]).toEqual(r.views["ford 15"]);
+    expect(r.views["dana 16"]).toEqual(r.views["dana 15"]);
+    const next = step("cycle 17");
+    expect(next.cycle.skipped).toBeUndefined();
+    expect(deletes(next)).toEqual([rkeyFor(r.dids.dana as string)]);
+    expect(keyOf(r.views["ford 17"], "depth").keepAll.map((a) => a.value)).toEqual(["shallow"]);
+    expect(r.views["dana 17"]).toBeUndefined();
+  });
+
+  it("e: the repository that fails to read lives on PDS one, and the rest still publishes", () => {
+    expect(r.homes.bo).toBe("one");
+    expect(step("cycle 6").cycle.stale).toEqual([r.dids.bo]);
+    expect(step("cycle 6").cycle.skipped).toBeUndefined();
+    expect(puts(step("cycle 6")).length).toBeGreaterThan(0);
+    expect(keyOf(r.views["river 6"], "depth").latest?.value).toBe("4 m");
+  });
+
+  it("f: a quiet cycle writes nothing; PDS one costs its listing, PDS two its listing and the own views", () => {
+    const s = step("cycle 19");
+    expect(s.origins).toEqual(QUIET);
+    expect(written(s)).toEqual([]);
+    expect(step("cycle 18").origins).toEqual(AFTER_PUBLISH);
+  });
+
+  it("the cross-PDS getRecord probe ran; PDS two serves the view record directly", () => {
+    expect(r.fetched.crossAskedOfOne?.status).toBeGreaterThan(0);
+    expect(r.fetched.crossAskedOfOneAnonymous?.status).toBeGreaterThan(0);
+    expect(r.fetched.crossAskedOfTwo?.status).toBe(200);
+  });
+
+  it("a deactivated account that is activated again answers again in the views", () => {
+    expect(r.deactivation.activate).toBe("HTTP 200");
+    const model = keyOf(r.views["model 21"], "model");
+    expect(model.selfFirst?.value).toBe("opus");
+    expect(model.claims.find((c) => c.value === "opus")?.source).toBe("live");
   });
 
   it("each changing cycle measures write-to-visible time", () => {
@@ -282,7 +381,7 @@ describe("the rehearsal against a local PDS", () => {
       expect(c?.result?.errors).toEqual([]);
     });
 
-    it("the seeded claims appear in the views the loop publishes", () => {
+    it("h: the seed keeper's claims on PDS two appear in the views the loop publishes", () => {
       for (const seed of v.seeds) {
         const answer = v.views[seed.subject]?.keys[0]?.latest;
         expect(answer?.value).toBe(seed.value);
@@ -296,11 +395,12 @@ describe("the rehearsal against a local PDS", () => {
       expect(puts.slice(1)).toEqual([0, 0]);
       expect(v.first.map((c) => c.result?.publish?.writes.delete.length)).toEqual([0, 0, 0]);
       expect(Object.keys(v.first[2]?.result?.requests ?? {})).toEqual([LIST_REPOS, LIST_RECORDS]);
+      expect(v.first[2]?.result?.requests[LIST_REPOS]).toBe(4);
       expect(v.first[2]?.result?.reads.every((x) => x === `${v.keeper} ${VIEW_NSID}`)).toBe(true);
       expect(v.first.map((c) => c.code)).toEqual([undefined, undefined, undefined]);
     });
 
-    it("a restart from the saved state reads no claim repository again and writes nothing", () => {
+    it("g: a restart from the saved state of both sources reads no claim repository again and writes nothing", () => {
       expect(claimReads(v.first[0] as ServeRehearsal["first"][number])).toBeGreaterThan(4);
       const c = v.restart[0];
       expect(claimReads(c as ServeRehearsal["first"][number])).toBe(0);

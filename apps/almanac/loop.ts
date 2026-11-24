@@ -10,12 +10,14 @@ import {
   writeSync,
 } from "node:fs";
 import {
+  CLAIM_NSID,
+  boundTo,
   describeFailure,
-  isPollState,
+  isSourcesState,
   type HttpLike,
-  type PollState,
   type Session,
   type SessionResult,
+  type SourcesState,
 } from "../../src/index.js";
 import { runCycle, type CycleResult, type CycleState } from "./cycle.js";
 
@@ -46,15 +48,17 @@ export function rateLimit(
   signal?: AbortSignal,
 ): HttpLike {
   const gap = 1000 / maxRps;
-  let last = -Infinity;
-  let queue = Promise.resolve();
+  const lanes = new Map<string, { last: number; queue: Promise<void> }>();
   return (url, init) => {
-    const turn = queue.then(async () => {
-      const wait = last + gap - clock();
+    const origin = new URL(url).origin;
+    const lane = lanes.get(origin) ?? { last: -Infinity, queue: Promise.resolve() };
+    lanes.set(origin, lane);
+    const turn = lane.queue.then(async () => {
+      const wait = lane.last + gap - clock();
       if (wait > 0) await sleep(wait, signal);
-      last = clock();
+      lane.last = clock();
     });
-    queue = turn.catch(() => undefined);
+    lane.queue = turn.catch(() => undefined);
     return turn.then(() => {
       if (signal?.aborted === true) throw new Error("stopped");
       return fetch(url, init);
@@ -62,7 +66,7 @@ export function rateLimit(
   };
 }
 
-export function loadState(path: string): PollState | undefined {
+export function loadState(path: string, sources: readonly string[]): SourcesState | undefined {
   if (!existsSync(path)) return undefined;
   let s: unknown;
   try {
@@ -70,12 +74,13 @@ export function loadState(path: string): PollState | undefined {
   } catch {
     throw new Error("state_unreadable");
   }
-  if (!isPollState(s)) throw new Error("state_unreadable");
+  if (!isSourcesState(s)) throw new Error("state_unreadable");
   try {
     JSON.stringify(s);
   } catch {
     throw new Error("state_unreadable");
   }
+  if (!boundTo(s, sources, CLAIM_NSID)) throw new Error("state_other_sources");
   return s;
 }
 
@@ -83,7 +88,7 @@ export const exitCode = (stopped: string | undefined): number => (stopped === un
 
 export function saveState(
   path: string,
-  state: PollState,
+  state: SourcesState,
   suffix = randomBytes(6).toString("hex"),
   write: (fd: number, data: Uint8Array) => number = writeSync,
 ): void {
@@ -133,15 +138,15 @@ const shown = (items: readonly string[]) =>
 
 export interface LoopOptions {
   readonly fetch: HttpLike;
-  readonly pdsUrl?: string;
+  readonly sources: readonly string[];
   readonly login?: (fetch: HttpLike, origin?: string) => Promise<SessionResult | "login_changed">;
   readonly intervalMs: number;
   readonly now: () => number;
   readonly clock: () => number;
   readonly sleep: Sleep;
   readonly signal: AbortSignal;
-  readonly poll?: PollState;
-  readonly save: (poll: PollState) => void;
+  readonly poll?: SourcesState;
+  readonly save: (poll: SourcesState) => void;
   readonly log: (line: string) => void;
   readonly onCycle?: (r: CycleResult | undefined, code: string | undefined) => void;
 }
@@ -204,7 +209,8 @@ export async function serveLoop(o: LoopOptions): Promise<string | undefined> {
           now: o.now(),
           signal: o.signal,
           state,
-          ...(session === undefined ? { pdsUrl: o.pdsUrl as string } : { session }),
+          sources: o.sources,
+          ...(session === undefined ? {} : { session }),
         });
         state = result.state;
         code = failureCode(result);
@@ -235,6 +241,7 @@ export async function serveLoop(o: LoopOptions): Promise<string | undefined> {
       : Math.max(o.intervalMs, Math.min(o.intervalMs * 2 ** failures, MAX_BACKOFF_MS));
     if (limitMs !== undefined) wait = Math.max(wait, Math.min(limitMs, MAX_BACKOFF_MS));
     const p = result?.publish;
+    const failedSources = (result?.sources ?? []).filter((x) => x.status !== "complete");
     const counts = Object.entries(requests)
       .map(([m, n]) => `${m}=${n}`)
       .join(",");
@@ -243,6 +250,10 @@ export async function serveLoop(o: LoopOptions): Promise<string | undefined> {
         `puts=${p?.put.length ?? 0} deletes=${p?.deleted.length ?? 0} ` +
         `stale=${result?.stale.length ?? 0} errors=${result?.errors.length ?? 0} ` +
         (p?.failed.length ? `failed=${shown(p.failed.map((f) => f.rkey ?? ""))} ` : "") +
+        (failedSources.length
+          ? `sources_failed=${failedSources.map((x) => `${x.url}:${x.status}`).join(" ")} `
+          : "") +
+        (result?.claimedTwice.length ? `did_claimed_twice=${shown(result.claimedTwice)} ` : "") +
         `ms=${Math.round(elapsed)} next=${Math.round(wait)}`,
     );
     if (result?.planned !== undefined) {

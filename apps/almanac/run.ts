@@ -1,29 +1,45 @@
-import { CLAIM_NSID, pollRepos, type PollState } from "../../src/index.js";
+import {
+  AtReader,
+  CLAIM_NSID,
+  pollSources,
+  sourceList,
+  type SourcesState,
+} from "../../src/index.js";
 import { almanac, viewRecords } from "./almanac.js";
-import { primed } from "./cycle.js";
+import { parseArgs } from "./args.js";
 import { loadState, saveState } from "./loop.js";
 
-const args = process.argv.slice(2);
-const at = args.indexOf("--state");
-const statePath = at === -1 ? undefined : args[at + 1];
-const rest = at === -1 ? args : args.filter((_, i) => i !== at && i !== at + 1);
-const [pdsUrl, ...aliasTrust] = rest;
-if (pdsUrl === undefined || (at !== -1 && statePath === undefined)) {
+function fail(message: string): never {
   process.stderr.write(
-    "usage: npm run poll -- <pds-url> [--state <file>] [alias-trusted-did ...]\n",
+    `${message}\nusage: npm run poll -- --source <url> [--source <url> ...] [--state <file>] ` +
+      "[--alias-trust <did> ...]\n",
   );
   process.exit(2);
 }
-let state: PollState | undefined;
+
+const parsed = parseArgs(process.argv.slice(2), {
+  values: ["--state"],
+  switches: [],
+  lists: ["--source", "--alias-trust"],
+});
+if (!parsed.ok) fail(parsed.reason);
+const statePath = parsed.flags["--state"];
+const aliasTrust = parsed.lists["--alias-trust"] ?? [];
+let sources: string[] = [];
 try {
-  state = statePath === undefined ? undefined : loadState(statePath);
+  sources = sourceList(parsed.lists["--source"] ?? []);
 } catch {
-  process.stderr.write("state_unreadable: the --state file is not a poll state\n");
-  process.exit(2);
+  fail("give at least one --source, and each one once");
 }
-const polled = await pollRepos({
+let state: SourcesState | undefined;
+try {
+  state = statePath === undefined ? undefined : loadState(statePath, sources);
+} catch (e) {
+  fail(e instanceof Error && e.message === "state_other_sources" ? e.message : "state_unreadable");
+}
+const polled = await pollSources({
   fetch,
-  pdsUrl,
+  sources,
   collection: CLAIM_NSID,
   ...(state === undefined ? {} : { state }),
 });
@@ -35,12 +51,16 @@ if (statePath !== undefined) {
     process.exitCode = 1;
   }
 }
-for (const e of polled.errors) process.stderr.write(`poll error (${e.stage}): ${e.message}\n`);
-const reader = primed(state, pdsUrl);
+for (const e of polled.errors) {
+  process.stderr.write(`poll error (${e.stage}) ${e.source ?? ""}: ${e.message}\n`);
+}
+for (const did of polled.claimedTwice) process.stderr.write(`did_claimed_twice ${did}\n`);
+const reader = new AtReader();
 const report = reader.observe(polled.records, {
-  complete: polled.complete,
+  complete: false,
   fresh: polled.fresh,
   stale: polled.stale,
+  away: polled.away,
 });
 for (const r of report.rejected) process.stderr.write(`rejected ${r.uri}: ${r.reason}\n`);
 for (const d of report.dangling) {

@@ -4,6 +4,7 @@ export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
 export interface PollError {
   readonly stage: "state" | "listRepos" | "listRecords";
+  readonly source?: string;
   readonly did?: string;
   readonly message: string;
 }
@@ -11,6 +12,7 @@ export interface PollError {
 export interface RepoSnapshot {
   readonly rev: string;
   readonly records: readonly FetchedRecord[];
+  readonly reread?: true;
 }
 
 export interface RepoFailure {
@@ -28,9 +30,9 @@ export interface PollState {
 
 export const MAX_BACKOFF_CYCLES = 32;
 
-const isMap = (v: unknown): v is Record<string, unknown> =>
+export const isMap = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
-const isText = (v: unknown): v is string => typeof v === "string" && v !== "";
+export const isText = (v: unknown): v is string => typeof v === "string" && v !== "";
 const isCount = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
 
 export const MAX_FAILURES = 1_000_000;
@@ -39,7 +41,7 @@ export const DEADLINE_MS = 30_000;
 const MAX_URI_CHARS = 8192;
 
 export function isSnapshotRecord(did: string, collection: string, r: unknown): r is FetchedRecord {
-  if (!isMap(r) || typeof r.uri !== "string" || !checkCid(r.cid).ok || r.value === undefined)
+  if (!isMap(r) || typeof r.uri !== "string" || !checkCid(r.cid).ok || !isMap(r.value))
     return false;
   const prefix = `at://${did}/${collection}/`;
   if (r.uri.length > MAX_URI_CHARS || !r.uri.startsWith(prefix)) return false;
@@ -62,6 +64,7 @@ function depthWithin(value: unknown, max: number): boolean {
 const isRepoSnapshot = (did: string, collection: string, v: unknown) =>
   isMap(v) &&
   isText(v.rev) &&
+  (v.reread === undefined || v.reread === true) &&
   Array.isArray(v.records) &&
   v.records.every((r) => isSnapshotRecord(did, collection, r));
 
@@ -108,6 +111,9 @@ export interface PollResult {
   readonly records: readonly FetchedRecord[];
   readonly errors: readonly PollError[];
   readonly complete: boolean;
+  readonly listed: readonly string[];
+  readonly inactive: readonly string[];
+  readonly skipped: { readonly [did: string]: unknown };
   readonly fresh: readonly string[];
   readonly stale: readonly string[];
   readonly halted?: "rate_limited" | "stopped";
@@ -126,6 +132,7 @@ export interface PollOptions {
   readonly shrink?: boolean;
   readonly signal?: AbortSignal;
   readonly deadlineMs?: number;
+  readonly skip?: ReadonlySet<string>;
 }
 
 export const LIST_REPOS_LIMIT = 1000;
@@ -139,7 +146,7 @@ const DEFAULTS = {
 
 type Page =
   { ok: true; body: Record<string, unknown> } | { ok: false; message: string; status?: number };
-type Listed = { items: unknown[]; error?: string; status?: number };
+type Listed = { items: unknown[]; error?: string; status?: number; pages?: number };
 
 export async function readBounded(res: Response, max: number): Promise<string | undefined> {
   if (res.body === null) return "";
@@ -214,7 +221,7 @@ async function getPage(options: ListOptions, url: string, maxBytes: number): Pro
     },
   );
   const status = a.status === undefined ? {} : { status: a.status };
-  if (a.error !== "redirect" && a.status !== undefined && (a.status < 200 || a.status >= 300)) {
+  if (a.error !== "redirect" && a.status !== undefined && a.status !== 200) {
     return { ok: false, message: `http_${a.status}`, ...status };
   }
   if (a.error !== undefined)
@@ -231,7 +238,7 @@ async function getPage(options: ListOptions, url: string, maxBytes: number): Pro
   return { ok: true, body: body as Record<string, unknown> };
 }
 
-export type ListOptions = Omit<PollOptions, "state">;
+export type ListOptions = Omit<PollOptions, "state" | "skip">;
 
 async function listAll(
   options: ListOptions,
@@ -270,7 +277,7 @@ async function listAll(
     out.push(...list);
     if (out.length > maxItems) return { items: out, error: "too_many_items" };
     const next = page.body.cursor;
-    if (next === undefined) return { items: out };
+    if (next === undefined) return { items: out, pages: n };
     if (options.shrink === true && list.length === 0) return { items: out, error: "no_progress" };
     if (typeof next !== "string" || next === "") return { items: out, error: "bad_cursor" };
     if (seen.has(next)) return { items: out, error: "repeated_cursor" };
@@ -291,10 +298,13 @@ export function listCollection(options: ListOptions, did: string): Promise<Liste
   );
 }
 
-async function readRepo(
+type Read =
+  { records: FetchedRecord[]; rev: string } | { error: string; status?: number; uncounted?: true };
+
+async function collect(
   options: ListOptions,
   did: string,
-): Promise<{ records: FetchedRecord[] } | { error: string; status?: number }> {
+): Promise<{ records: FetchedRecord[]; pages: number } | { error: string; status?: number }> {
   const listed = await listCollection(options, did);
   const failed = {
     error: listed.error ?? "",
@@ -311,7 +321,39 @@ async function readRepo(
     }
     records.push({ uri: r.uri, cid: r.cid, value: r.value });
   }
-  return listed.error === undefined ? { records } : failed;
+  return listed.error === undefined ? { records, pages: listed.pages ?? 1 } : failed;
+}
+
+async function readRepo(options: ListOptions, did: string, rev: string): Promise<Read> {
+  const first = await collect(options, did);
+  if ("error" in first) return first;
+  if (first.pages < 2) return { records: first.records, rev };
+  const r2 = await latestRev(options, did);
+  if (typeof r2 !== "string") return r2;
+  if (r2 === rev) return { records: first.records, rev };
+  const again = await collect(options, did);
+  if ("error" in again) return again;
+  const r3 = await latestRev(options, did);
+  if (typeof r3 !== "string") return r3;
+  if (r3 === r2) return { records: again.records, rev: r2 };
+  return { error: "changed_during_read", uncounted: true };
+}
+
+async function latestRev(
+  options: ListOptions,
+  did: string,
+): Promise<string | { error: string; status?: number }> {
+  if (options.signal?.aborted === true) return { error: "stopped" };
+  const query = new URLSearchParams({ did });
+  const url = `${normalizePdsUrl(options.pdsUrl)}/xrpc/com.atproto.sync.getLatestCommit?${query}`;
+  const page = await getPage(options, url, 65_536);
+  if (!page.ok) {
+    const stopped = page.message === "stopped" || Boolean(options.signal?.aborted);
+    const status = page.status === 429 ? { status: 429 } : {};
+    return { error: stopped ? "stopped" : page.message, ...status };
+  }
+  const rev = page.body.rev;
+  return typeof rev === "string" && rev !== "" ? rev : { error: "bad_latest_commit" };
 }
 
 export function normalizePdsUrl(pdsUrl: string): string {
@@ -327,8 +369,12 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
   if (options.state !== undefined && !bound) {
     errors.push({ stage: "state", message: "state_mismatch" });
   }
-  const previous = new Map(bound ? Object.entries(options.state?.repos ?? {}) : []);
-  const failedBefore = new Map(bound ? Object.entries(options.state?.failures ?? {}) : []);
+  const unskipped = <T>(m: { readonly [did: string]: T } | undefined) =>
+    new Map(
+      bound ? Object.entries(m ?? {}).filter(([did]) => options.skip?.has(did) !== true) : [],
+    );
+  const previous = unskipped(options.state?.repos);
+  const failedBefore = unskipped(options.state?.failures);
   const failures = new Map<string, RepoFailure>();
   const listed = await listAll(
     options,
@@ -345,7 +391,7 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
   const stale = new Set<string>();
   for (const repo of listed.items) {
     const { did, rev, active } = (repo ?? {}) as Record<string, unknown>;
-    if (!isDid(did)) {
+    if (!isDid(did) || (active !== undefined && typeof active !== "boolean")) {
       errors.push({ stage: "listRepos", message: "bad_repo_entry" });
       enumerated = false;
       continue;
@@ -371,7 +417,12 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
     const failed = failedBefore.get(did);
     if (failed !== undefined) failures.set(did, failed);
   }
+  const skipped = new Map<string, unknown>();
   for (const [did, { rev, active }] of entries) {
+    if (options.skip?.has(did) === true) {
+      skipped.set(did, rev);
+      continue;
+    }
     if (stale.has(did)) {
       const failed = failedBefore.get(did);
       if (failed !== undefined) failures.set(did, failed);
@@ -383,7 +434,7 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
       fresh.add(did);
       continue;
     }
-    if (kept !== undefined && kept.rev === rev) {
+    if (kept !== undefined && kept.rev === rev && kept.reread !== true) {
       repos.set(did, kept);
       fresh.add(did);
       continue;
@@ -405,7 +456,9 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
       continue;
     }
     const read =
-      typeof rev === "string" && rev !== "" ? await readRepo(options, did) : { error: "no_rev" };
+      typeof rev === "string" && rev !== ""
+        ? await readRepo(options, did, rev)
+        : { error: "no_rev" };
     if ("error" in read) {
       const stopped = read.error === "stopped" || options.signal?.aborted === true;
       if (!stopped) errors.push({ stage: "listRecords", did, message: read.error });
@@ -414,14 +467,14 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
       if (stopped || read.status === 429) {
         halted = stopped ? "stopped" : "rate_limited";
         if (failed !== undefined) failures.set(did, failed);
-      } else if (typeof rev !== "string" || rev === "") {
+      } else if (typeof rev !== "string" || rev === "" || "uncounted" in read) {
         if (failed !== undefined) failures.set(did, failed);
       } else {
         const n = again ? Math.min(failed.failures + 1, MAX_FAILURES) : 1;
         failures.set(did, { rev, failures: n, wait: Math.min(2 ** (n - 1), MAX_BACKOFF_CYCLES) });
       }
     } else {
-      repos.set(did, { rev: rev as string, records: read.records });
+      repos.set(did, { rev: read.rev, records: read.records });
       fresh.add(did);
     }
   }
@@ -431,6 +484,12 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
     records: [...fresh].sort().flatMap((did) => repos.get(did)?.records ?? []),
     errors,
     complete: enumerated,
+    listed: [...entries.keys()].sort(),
+    inactive: [...entries]
+      .filter(([, e]) => !e.active)
+      .map(([did]) => did)
+      .sort(),
+    skipped: Object.fromEntries([...skipped].sort(([a], [b]) => (a < b ? -1 : 1))),
     fresh: [...fresh].sort(),
     stale: [...stale].sort(),
     ...(halted === undefined ? {} : { halted }),
@@ -440,5 +499,48 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
       repos: Object.fromEntries(dids.map((did) => [did, repos.get(did) as RepoSnapshot])),
       failures: Object.fromEntries([...failures].sort(([a], [b]) => (a < b ? -1 : 1))),
     },
+  };
+}
+
+export interface OneRead {
+  readonly state: PollState;
+  readonly fresh: boolean;
+  readonly error?: PollError;
+  readonly halted?: "rate_limited" | "stopped";
+}
+
+export async function readOneRepo(
+  options: ListOptions,
+  state: PollState,
+  did: string,
+  rev: unknown,
+): Promise<OneRead> {
+  const read =
+    typeof rev === "string" && rev !== "" ? await readRepo(options, did, rev) : { error: "no_rev" };
+  const sorted = <T>(m: { readonly [k: string]: T }) =>
+    Object.fromEntries(Object.entries(m).sort(([a], [b]) => (a < b ? -1 : 1)));
+  if (!("error" in read)) {
+    const failures = { ...state.failures };
+    delete failures[did];
+    return {
+      state: {
+        ...state,
+        repos: sorted({ ...state.repos, [did]: { rev: read.rev, records: read.records } }),
+        failures,
+      },
+      fresh: true,
+    };
+  }
+  const stopped = read.error === "stopped" || options.signal?.aborted === true;
+  const halted = stopped ? "stopped" : read.status === 429 ? "rate_limited" : undefined;
+  const counted =
+    halted === undefined && !("uncounted" in read) && typeof rev === "string" && rev !== "";
+  return {
+    state: counted
+      ? { ...state, failures: sorted({ ...state.failures, [did]: { rev, failures: 1, wait: 1 } }) }
+      : state,
+    fresh: false,
+    ...(stopped ? {} : { error: { stage: "listRecords", did, message: read.error } }),
+    ...(halted === undefined ? {} : { halted }),
   };
 }

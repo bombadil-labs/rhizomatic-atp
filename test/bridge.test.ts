@@ -570,12 +570,17 @@ describe("pollRepos", () => {
       [records(ALICE, "&cursor=c2")]: { status: 200, body: { records: [], cursor: "c3" } },
       [records(ALICE, "&cursor=c3")]: { status: 200, body: { records: [entry(A3)] } },
       [records(BOB)]: { status: 200, body: { records: [entry(B1)] } },
+      [`com.atproto.sync.getLatestCommit?did=${encodeURIComponent(ALICE)}`]: {
+        status: 200,
+        body: { cid: "bafyhead", rev: "1" },
+      },
     });
     const result = await poll(fetch);
     expect(result.errors).toEqual([]);
     expect(result.complete).toBe(true);
     expect(result.records.map((r) => r.uri)).toEqual([A1.uri, A2.uri, A3.uri, B1.uri]);
-    expect(calls).toHaveLength(7);
+    expect(calls).toHaveLength(8);
+    expect(calls.filter((c) => c.startsWith("com.atproto.sync.getLatestCommit"))).toHaveLength(1);
   });
 
   it("reports an HTTP error, a malformed page, a non-JSON body, a foreign record and a thrown fetch, each as a fixed code with no server text", async () => {
