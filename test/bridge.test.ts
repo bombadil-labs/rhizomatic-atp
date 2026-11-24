@@ -12,12 +12,14 @@ import {
   encodeRecord,
   mapRecord,
   pollRepos,
+  tidMs,
   validateClaim,
   writesNeeded,
   type FetchLike,
   type PollState,
   type FetchedRecord,
 } from "../src/index.js";
+import { tidAtMs, tidOf } from "./tid.js";
 
 const ALICE = "did:plc:bridgetestalice";
 const BOB = "did:plc:bridgetestbob";
@@ -60,7 +62,10 @@ describe("strict claim validation", () => {
       source: "https://example.com/x",
       negates: { uri: A1.uri, cid: "bafy" },
     };
-    expect(validateClaim(full)).toEqual({ ok: true, value: full });
+    expect(validateClaim(full, "r1")).toEqual({
+      ok: true,
+      value: { record: full, at: 10, timeFrom: "record" },
+    });
   });
 
   const cases: [string, unknown, string][] = [
@@ -137,7 +142,7 @@ describe("strict claim validation", () => {
   ];
   for (const [name, value, reason] of cases) {
     it(`rejects ${name} with a reason`, () => {
-      const r = validateClaim(value);
+      const r = validateClaim(value, "r1");
       expect(r.ok).toBe(false);
       if (!r.ok) expect(r.reason).toContain(reason);
     });
@@ -147,7 +152,7 @@ describe("strict claim validation", () => {
     for (const field of ["subject", "key", "value", "source"] as const) {
       const bad =
         field === "subject" ? "topic:a\ud800" : field === "source" ? "https://x/\udc00" : "a\ud800";
-      const r = validateClaim({ ...base, [field]: bad });
+      const r = validateClaim({ ...base, [field]: bad }, "r1");
       expect(r).toEqual({ ok: false, reason: `${field} is not well-formed Unicode` });
     }
     expect(mapRecord({ ...A1, uri: `${A1.uri}\ud800` }).ok).toBe(false);
@@ -176,6 +181,112 @@ describe("strict claim validation", () => {
       expect(props[f].maxLength).toBe(LIMITS[f]);
     }
     expect([props.createdAt.type, props.createdAt.format]).toEqual(["string", "datetime"]);
+    expect(lexicon.defs.main.record.required).toEqual(["subject", "key", "value"]);
+  });
+});
+
+describe("the time of a claim", () => {
+  const NOW_US = 1795435200123456;
+  const keyless = { $type: CLAIM_NSID, subject: "topic:t", key: "k", value: "v" };
+  const tidRec = (rkey: string, cid = "bafyt", value: object = keyless) =>
+    rec(ALICE, rkey, cid, value);
+  const NO_TIME = "no createdAt, and the record key is not a TID";
+
+  it("decodes a TID record key to whole milliseconds since the Unix epoch", () => {
+    expect(tidMs("2222222222222")).toBe(0);
+    expect(tidMs("3n2y3ep66m22b")).toBe(Date.UTC(2026, 10, 23, 12, 0, 0, 123));
+    expect(tidOf(NOW_US, 7)).toBe("3n2y3ep66m22b");
+    for (const us of [0, 999, 1000, NOW_US, 2 ** 53 - 1]) {
+      for (const clock of [0, 1, 1023]) {
+        expect(tidMs(tidOf(us, clock))).toBe(Math.floor(us / 1000));
+      }
+    }
+    expect(tidMs("bzzzzzzzzzzzz")).toBe(9007199254740);
+    expect(Number((2n ** 53n - 1n) / 1000n)).toBe(9007199254740);
+  });
+
+  it("refuses a record key that is not a TID", () => {
+    for (const rkey of [
+      "",
+      "222222222222",
+      "22222222222222",
+      "k222222222222",
+      "c222222222222",
+      "jzzzzzzzzzzzz",
+      "z222222222222",
+      "1222222222222",
+      "2222222222220",
+      "222222222222A",
+      "3N2Y3EP66M22B",
+      "3n2y3ep66m2-b",
+      "seed.0123456789abcdef0123456789abcdef",
+      "r1",
+    ]) {
+      expect(tidMs(rkey), rkey).toBeUndefined();
+    }
+  });
+
+  it("a claim with no createdAt and a TID key takes the time of the key", () => {
+    const rkey = tidOf(NOW_US, 3);
+    expect(validateClaim(keyless, rkey)).toEqual({
+      ok: true,
+      value: { record: keyless, at: Math.floor(NOW_US / 1000), timeFrom: "key" },
+    });
+    const m = mapRecord(tidRec(rkey));
+    if (!m.ok) throw new Error(m.reason);
+    expect([m.value.at, m.value.timeFrom]).toEqual([Math.floor(NOW_US / 1000), "key"]);
+    expect([m.value.delta.claims.timestamp, m.value.delta.claims.validFrom]).toEqual([
+      Math.floor(NOW_US / 1000),
+      Math.floor(NOW_US / 1000),
+    ]);
+  });
+
+  it("a claim with no createdAt and a key that is not a TID is refused with the reason", () => {
+    expect(validateClaim(keyless, "r1")).toEqual({ ok: false, reason: NO_TIME });
+    expect(mapRecord(tidRec("r1"))).toEqual({ ok: false, reason: NO_TIME });
+    expect(mapRecord(tidRec("k222222222222"))).toEqual({ ok: false, reason: NO_TIME });
+  });
+
+  it("a key whose top bit is set is a legal record key but gives no time", () => {
+    expect(mapRecord(tidRec("c222222222222"))).toEqual({ ok: false, reason: NO_TIME });
+    const m = mapRecord(tidRec("c222222222222", "bafyt", base));
+    if (!m.ok) throw new Error(m.reason);
+    expect([m.value.at, m.value.timeFrom]).toEqual([10, "record"]);
+  });
+
+  it("a claim with both a createdAt and a TID key takes the createdAt", () => {
+    const m = mapRecord(tidRec(tidOf(NOW_US), "bafyt", base));
+    if (!m.ok) throw new Error(m.reason);
+    expect([m.value.at, m.value.timeFrom]).toEqual([10, "record"]);
+  });
+
+  it("a malformed createdAt is refused also when the key is a TID", () => {
+    const r = mapRecord(tidRec(tidOf(NOW_US), "bafyt", { ...base, createdAt: "yesterday" }));
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toMatch(/^createdAt must be an AT Protocol datetime/);
+    expect(validateClaim({ ...keyless, createdAt: undefined }, tidOf(NOW_US)).ok).toBe(false);
+  });
+
+  it("a keyless-time record maps to the same delta id on every read, and distinct records do not collide", () => {
+    const rkey = tidAtMs(5_000, 17, 2);
+    const one = idOf(tidRec(rkey));
+    expect(idOf(structuredClone(tidRec(rkey)))).toBe(one);
+    const reader = new AtReader();
+    reader.observe([tidRec(rkey)], { complete: true });
+    reader.observe([structuredClone(tidRec(rkey))], { complete: true });
+    expect(reader.set.ids()).toEqual([one]);
+    const others = [
+      idOf(tidRec(tidAtMs(5_000, 17, 3))),
+      idOf(tidRec(tidAtMs(5_001, 17, 2))),
+      idOf(tidRec(rkey, "bafyother")),
+      idOf(rec(BOB, rkey, "bafyt", keyless)),
+      idOf(tidRec(rkey, "bafyu", { ...keyless, createdAt: t(5_000) })),
+    ];
+    expect(new Set([one, ...others]).size).toBe(6);
+  });
+
+  it("a record with createdAt keeps the delta id it had before the record key could give the time", () => {
+    expect(idOf(A1)).toBe("1e2030e17a151852f091ea41c6173ad2e03758bbbaf77884760395edece82dd9d98e");
   });
 });
 

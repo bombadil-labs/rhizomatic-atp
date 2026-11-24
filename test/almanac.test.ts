@@ -34,6 +34,7 @@ import {
   cidFor,
   claim,
 } from "../apps/almanac/fixture.js";
+import { tidAtMs } from "./tid.js";
 
 function read(...snapshots: (readonly FetchedRecord[])[]): AtReader {
   const reader = new AtReader();
@@ -346,6 +347,61 @@ describe("review round 1", () => {
     const relay = keyOf(reader, "topic:spaces-beta", "has_relay");
     expect(relay.latest?.value).toBe("true");
     expect(relay.claims.map((c) => [c.negated, c.negatedBy])).toEqual([[false, []]]);
+  });
+
+  it("a claim dated by its TID key orders by that time, and one dated after now is not shown", () => {
+    const keyed = (did: string, ms: number, cid: string, value: string): FetchedRecord => ({
+      uri: `at://${did}/${CLAIM_NSID}/${tidAtMs(ms, 999, 5)}`,
+      cid,
+      value: { $type: CLAIM_NSID, subject: "topic:tid", key: "k", value },
+    });
+    const early = claim(FERN, "3lcreated", cidFor(20), {
+      subject: "topic:tid",
+      key: "k",
+      value: "a",
+      createdAt: NOW - 2_000,
+    });
+    const byKey = keyed(GROVE, NOW - 1_000, cidFor(21), "b");
+    const future = keyed(WREN, NOW + 1_000, cidFor(22), "c");
+    const k = keyOf(read([early, byKey, future]), "topic:tid", "k");
+    expect(k.latest).toEqual({ value: "b", uri: byKey.uri });
+    expect(k.claims.map((c) => [c.value, c.createdAt, c.timeFrom])).toEqual([
+      ["a", new Date(NOW - 2_000).toISOString(), "record"],
+      ["b", new Date(NOW - 1_000).toISOString(), "key"],
+    ]);
+    const later = claim(WREN, "3llater", cidFor(23), {
+      subject: "topic:tid",
+      key: "k",
+      value: "d",
+      createdAt: NOW - 500,
+    });
+    expect(keyOf(read([early, byKey, future, later]), "topic:tid", "k").latest).toEqual({
+      value: "d",
+      uri: later.uri,
+    });
+    const json = [...viewRecords(almanac(read([early, byKey]), { now: NOW }))]
+      .map(([, j]) => j)
+      .join("\n");
+    expect(json).toContain(`"timeFrom":"key"`);
+    expect(json).toContain(`"timeFrom":"record"`);
+  });
+
+  it("a self-claim dated by its TID key after now does not opt its author in", () => {
+    const about = claim(FERN, "3labout", cidFor(24), {
+      subject: WREN,
+      key: "k",
+      value: "about",
+      createdAt: NOW - 2_000,
+    });
+    const own = (ms: number): FetchedRecord => ({
+      uri: `at://${WREN}/${CLAIM_NSID}/${tidAtMs(ms)}`,
+      cid: cidFor(25),
+      value: { $type: CLAIM_NSID, subject: "topic:own", key: "k", value: "mine" },
+    });
+    const shown = (r: AtReader) =>
+      almanac(r, { now: NOW }).some((v) => v.subject === WREN && v.keys.length > 0);
+    expect(shown(read([about, own(NOW + 1_000)]))).toBe(false);
+    expect(shown(read([about, own(NOW - 1_000)]))).toBe(true);
   });
 
   it("deleting the middle negation of a chain reinstates the first claim in the current answer", () => {

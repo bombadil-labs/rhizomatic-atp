@@ -200,6 +200,7 @@ describe("no record content can make a cycle fail", () => {
       uri: `at://did:plc:x/${CLAIM_NSID}/r${n}`,
       cid: `bafyrei${n}`,
       createdAt: new Date(Date.UTC(2026, 0, 1) + n * 1000).toISOString(),
+      timeFrom: "record" as const,
       negated: false,
       negatedBy: [],
       source: "live" as const,

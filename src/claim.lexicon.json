@@ -8,7 +8,7 @@
       "key": "tid",
       "record": {
         "type": "object",
-        "required": ["subject", "key", "value", "createdAt"],
+        "required": ["subject", "key", "value"],
         "properties": {
           "subject": {
             "type": "string",
@@ -34,7 +34,7 @@
           "createdAt": {
             "type": "string",
             "format": "datetime",
-            "description": "When the author says the claim was made. Read to whole milliseconds."
+            "description": "When the author says the claim was made. Read to whole milliseconds. Without it, the time comes from the TID record key."
           }
         }
       }

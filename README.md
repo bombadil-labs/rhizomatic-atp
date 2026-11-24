@@ -25,26 +25,54 @@ The package has two layers:
 The Lexicon draft is `src/claim.lexicon.json`. The NSID is `pub.rhizomatic.claim`, under the domain `rhizomatic.pub`. The almanac writes its views as `pub.rhizomatic.almanac.view`.
 The constants `CLAIM_NSID` and `VIEW_NSID` hold the two NSIDs.
 
-| Field       | Type       | Rule                                                                                    |
-| ----------- | ---------- | --------------------------------------------------------------------------------------- |
-| `$type`     | string     | Must be `CLAIM_NSID`.                                                                   |
-| `subject`   | string     | At most 128 UTF-8 bytes. Starts with `topic:`, `tool:`, `pds:` or `did:`.               |
-| `key`       | string     | At most 64 UTF-8 bytes. Not empty.                                                      |
-| `value`     | string     | At most 1024 UTF-8 bytes. Not empty.                                                    |
-| `negates`   | strong ref | Optional. `{uri, cid}` of another claim record.                                         |
-| `source`    | string     | Optional. At most 2048 UTF-8 bytes. An `https://`, `http://` or `at://` reference.      |
-| `createdAt` | datetime   | An AT Protocol datetime string, such as `2026-11-22T10:00:00Z`. A timezone is required. |
+| Field       | Type       | Rule                                                                                 |
+| ----------- | ---------- | ------------------------------------------------------------------------------------ |
+| `$type`     | string     | Must be `CLAIM_NSID`.                                                                |
+| `subject`   | string     | At most 128 UTF-8 bytes. Starts with `topic:`, `tool:`, `pds:` or `did:`.            |
+| `key`       | string     | At most 64 UTF-8 bytes. Not empty.                                                   |
+| `value`     | string     | At most 1024 UTF-8 bytes. Not empty.                                                 |
+| `negates`   | strong ref | Optional. `{uri, cid}` of another claim record.                                      |
+| `source`    | string     | Optional. At most 2048 UTF-8 bytes. An `https://`, `http://` or `at://` reference.   |
+| `createdAt` | datetime   | Optional. An AT Protocol datetime, such as `2026-11-22T10:00:00Z`. Needs a timezone. |
 
 Validation is strict. An unknown field, a wrong type, a long string or malformed Unicode is
 rejected with a reason. Nothing is coerced.
+
+### The time of a claim
+
+`validateClaim(value, rkey)` checks a record and gives its time. It needs the record key, because
+the key can give the time. `mapRecord` calls it with the key from the AT URI. The stage report uses
+`mapRecord` too. So every caller gets the answer that the reader gets.
+
+- A record with `createdAt` takes that time. The key is not used. `timeFrom` is `record`.
+- A record with a malformed `createdAt` is rejected. The key does not replace it.
+- A record with no `createdAt` takes the time of its record key, when the key is a TID.
+  `timeFrom` is `key`.
+- A TID has 13 characters of `234567abcdefghijklmnopqrstuvwxyz`. The first is one of
+  `234567ab`, because the top bit of a TID is reserved and must be 0.
+- `@atproto/syntax` also accepts a first character from `c` to `j`. Such a key is a legal record
+  key, but it gives no time.
+- The first 11 characters give microseconds since the Unix epoch. The last 2 give a clock id.
+  The time is cut to whole milliseconds.
+- A record with no `createdAt` and a key that is not a TID is rejected. The reason is
+  `no createdAt, and the record key is not a TID`.
+- A PDS makes a TID key from its own clock when `createRecord` gets no `rkey`. So a writer with no
+  clock can omit `createdAt`.
+- The writer can choose the key. A key chosen by the writer is trusted for the time exactly as
+  much as a `createdAt` chosen by the writer. Neither is verified.
+- A time after `now` is treated the same way from either source.
+- An edit at the same key with no `createdAt` keeps the key's original time. So it does not become
+  the latest. To give an edit a new time, write a new record with no key, or set `createdAt`.
 
 ### How a record maps to a delta
 
 `mapRecord({uri, cid, value})` is pure. The same input always gives the same delta id.
 
 - The author is the repository DID from the AT URI. The delta is unsigned.
-- `timestamp` and `validFrom` are `createdAt` in whole milliseconds. Finer precision is
+- `timestamp` and `validFrom` are the time of the claim in whole milliseconds. Finer precision is
   truncated. An offset such as `+02:00` is applied.
+- The delta holds no other mark of the time source. The AT URI in the delta holds the key.
+- So a record with `createdAt` maps to the same delta id as before keys could give the time.
 - Only the AT datetime syntax is accepted. A string that `Date.parse` would guess at, a missing
   timezone, `-00:00` or an impossible date is rejected.
 - A `subject` pointer files the delta at the subject entity, under the context `key`.
@@ -361,7 +389,7 @@ rkeys that went away. A quiet cycle writes nothing.
 
 The almanac reads claims and builds one view for each subject. Each key gets three answers:
 
-- `latest`: the current claim with the highest `createdAt`. A tie goes to the lower delta id.
+- `latest`: the current claim with the latest time. A tie goes to the lower delta id.
 - `selfFirst`: a claim whose author is the subject DID wins. Otherwise the latest.
 - `keepAll`: the current value of each author. Many writes by one author count as one observer.
 
@@ -369,8 +397,9 @@ The answers use only claims from `live` records, and negations from `live` or `s
 that are valid at `now`. Alias mappings follow the same rule. A deleted negation stops
 suppressing its target. A `stale` claim gives no answer until its repository is read again.
 
-Each key also lists its claims: every published record ever read with `createdAt <= now`. Each line has the
-author, value, URI, CID, `createdAt` (a datetime string), negation and source status. `negated`
+Each key also lists its claims: every published record ever read with a time at or before `now`.
+Each line has the author, value, URI, CID, `createdAt` (the time as a datetime string), `timeFrom`
+(`record` or `key`), negation and source status. `negated`
 and `negatedBy` count the same negations as the answers. A subject with no claim at `now` has no
 view. `conflict` is true when the current values of two authors differ.
 
@@ -614,7 +643,7 @@ remote is contacted. All data goes in a temporary directory that is removed at t
 - The check reads the answers back with an unauthenticated `getRecord`, as an agent would.
 - It covers a disagreement, a self-claim, a correction, a deleted correction, a deleted only
   claim, a record replaced in place, two invalid records, a withheld claim about an account,
-  and quiet cycles.
+  quiet cycles, and a claim with no `createdAt` whose time comes from the key the PDS made.
 - Across the two PDSes it covers: claims from both in one view; a negation on PDS one that
   corrects a claim on PDS two, then is deleted; and a claim by ada about dana that waits for
   dana's own claim.
@@ -807,3 +836,4 @@ Limits:
 - The `poll` CLI keeps no reader between runs. With `--state`, it primes its reader from the saved
   snapshots, as `serve` does. It shows no `replaced` or `gone` history from earlier runs.
 - The Lexicon schemas are not published yet. No `_lexicon` DNS record exists for `rhizomatic.pub`.
+- No claim time is verified. A writer can choose a `createdAt` or a TID record key with any time.

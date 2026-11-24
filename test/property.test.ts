@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { AtReader, CLAIM_NSID, type FetchedRecord } from "../src/index.js";
 import { almanac, viewRecords, type SubjectView } from "../apps/almanac/almanac.js";
+import { tidAtMs } from "./tid.js";
 
 const DIDS = ["did:plc:propa", "did:plc:propb", "did:plc:propc", "did:plc:propd"];
 const NOW = 1_500;
@@ -17,6 +18,7 @@ interface Content {
   base: number;
   negates?: { slot: number; version: number };
   invalid: boolean;
+  dateless: boolean;
 }
 
 interface Step {
@@ -28,7 +30,7 @@ interface Step {
 
 interface World {
   dids: number;
-  slots: { did: number; versions: Content[] }[];
+  slots: { did: number; versions: Content[]; keyBase: number | null }[];
   steps: Step[];
 }
 
@@ -50,14 +52,16 @@ const content = (slots: number): fc.Arbitrary<Content> =>
         { nil: undefined },
       ),
       invalid: oneIn(10),
+      dateless: oneIn(3),
     })
-    .map(({ kind, subject, key, value, base, negates, invalid }) => ({
+    .map(({ kind, subject, key, value, base, negates, invalid, dateless }) => ({
       subject: kind === "alias" ? "topic:k" : subject,
       key: kind === "alias" ? "alias" : key,
       value: kind === "alias" ? (value === "x" ? "a" : "b") : value,
       base,
       ...(negates === undefined ? {} : { negates }),
       invalid,
+      dateless,
     }));
 
 const world: fc.Arbitrary<World> = fc
@@ -69,6 +73,7 @@ const world: fc.Arbitrary<World> = fc
         fc.record({
           did: fc.integer({ min: 0, max: dids - 1 }),
           versions: fc.array(content(slotCount), { minLength: 1, maxLength: 3 }),
+          keyBase: fc.option(fc.integer({ min: 0, max: 20 }), { nil: null, freq: 2 }),
         }),
         { minLength: slotCount, maxLength: slotCount },
       ),
@@ -88,8 +93,15 @@ const world: fc.Arbitrary<World> = fc
   );
 
 const didOfSlot = (w: World, slot: number): string => DIDS[w.slots[slot]?.did ?? 0] as string;
-const uriOf = (w: World, slot: number): string =>
-  `at://${didOfSlot(w, slot)}/${CLAIM_NSID}/r${slot}`;
+const keyTimeOf = (w: World, slot: number): number | undefined => {
+  const keyBase = w.slots[slot]?.keyBase;
+  return keyBase === null || keyBase === undefined ? undefined : keyBase * 100 + slot * 4 + 3;
+};
+const uriOf = (w: World, slot: number): string => {
+  const keyTime = keyTimeOf(w, slot);
+  const rkey = keyTime === undefined ? `r${slot}` : tidAtMs(keyTime, 999, slot);
+  return `at://${didOfSlot(w, slot)}/${CLAIM_NSID}/${rkey}`;
+};
 const cidOf = (slot: number, version: number): string =>
   `bafyprop${LETTERS[slot]}${LETTERS[version]}`;
 const timeOf = (c: Content, slot: number, version: number): number =>
@@ -115,8 +127,9 @@ function cycle(w: World, n: number): Cycle {
       subject: c.subject,
       key: c.key,
       value: step.mutate[slot] ? "z" : c.value,
-      createdAt: c.invalid ? "not a datetime" : new Date(timeOf(c, slot, version)).toISOString(),
     };
+    if (c.invalid) value.createdAt = "not a datetime";
+    else if (!c.dateless) value.createdAt = new Date(timeOf(c, slot, version)).toISOString();
     if (c.negates !== undefined) {
       value.negates = {
         uri: uriOf(w, c.negates.slot),
@@ -197,7 +210,8 @@ function track(w: World) {
         continue;
       }
       next.set(r.uri, { cid: r.cid, stale: false, away: false });
-      const at = Date.parse(String(v.createdAt));
+      const slot = w.slots.findIndex((_, i) => uriOf(w, i) === r.uri);
+      const at = "createdAt" in v ? Date.parse(String(v.createdAt)) : (keyTimeOf(w, slot) ?? NaN);
       const negates = v.negates as { uri: string; cid: string } | undefined;
       const self = negates?.uri === r.uri && negates.cid === r.cid;
       if (known === undefined && Number.isFinite(at) && !self) {
@@ -331,6 +345,26 @@ describe("reading is a function of the records, not of how they arrive", () => {
     expect(fc.sample(world, { numRuns: 500, seed: 7 }).filter(recreates).length).toBeGreaterThan(
       20,
     );
+  });
+
+  it("the generator produces claims dated by a TID key before and after now, and dateless claims refused at other keys", () => {
+    const seen = { past: 0, future: 0, refused: 0 };
+    for (const w of fc.sample(world, { numRuns: 500, seed: 11 })) {
+      const reader = sequence(w);
+      for (const id of reader.set.ids()) {
+        const r = reader.recordOf(id);
+        if (r?.delta.id !== id || r.timeFrom !== "key") continue;
+        if (r.at <= NOW) seen.past++;
+        else seen.future++;
+      }
+      w.steps.forEach((_, n) => {
+        for (const r of cycle(w, n).records) {
+          const v = r.value as Record<string, unknown>;
+          if (!("createdAt" in v) && /\/r\d+$/.test(r.uri)) seen.refused++;
+        }
+      });
+    }
+    expect(Math.min(seen.past, seen.future, seen.refused)).toBeGreaterThan(20);
   });
 
   it("property W: a version whose account was only away is never gone and answers again when it returns", () => {

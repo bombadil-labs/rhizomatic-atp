@@ -465,6 +465,8 @@ export interface ViewRecord {
       readonly value: string;
       readonly uri: string;
       readonly cid: string;
+      readonly createdAt: string;
+      readonly timeFrom: string;
       readonly negated: boolean;
       readonly source: string;
     }[];
@@ -527,6 +529,7 @@ export interface Rehearsal {
     readonly negations: readonly string[];
     readonly authors: readonly string[];
   };
+  readonly keyDated: { readonly before: number; readonly after: number };
   readonly serve?: ServeRehearsal;
 }
 
@@ -909,6 +912,20 @@ async function run(net: LocalNet, log: (line: string) => void): Promise<Rehearsa
   await step("cycle 21: cora activated again");
   await snapshot("model 21", cy.did);
 
+  const before = Date.now();
+  writes.meadowKey = await one.create(ada, {
+    subject: SUBJECTS.meadow,
+    key: "grass",
+    value: "short",
+  });
+  const keyDated = { before, after: Date.now() };
+  await step(
+    "cycle 22: a claim with no createdAt takes the time of its record key",
+    writes.meadowKey,
+    [SUBJECTS.meadow, "grass", "short"],
+  );
+  await snapshot("meadow 22", SUBJECTS.meadow);
+
   const viewAt = [almanac.did, VIEW_NSID, INDEX_RKEY] as const;
   fetched.crossAskedOfOne = await one.getRecord(...viewAt, undefined, ada.session);
   fetched.crossAskedOfOneAnonymous = await one.getRecord(...viewAt);
@@ -927,5 +944,6 @@ async function run(net: LocalNet, log: (line: string) => void): Promise<Rehearsa
     homes: await homes(net, { ada, bo, cy, dana, almanac }),
     published,
     deltas,
+    keyDated,
   };
 }
