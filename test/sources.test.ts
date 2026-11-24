@@ -14,7 +14,8 @@ import {
   type HttpLike,
   type SourcesState,
 } from "../src/index.js";
-import { almanac, viewRecords } from "../apps/almanac/almanac.js";
+import { almanac, buildViewRecords, viewRecords } from "../apps/almanac/almanac.js";
+import { parseArgs } from "../apps/almanac/args.js";
 import { runCycle, type CycleResult } from "../apps/almanac/cycle.js";
 import { loadState, rateLimit, saveState, serveLoop } from "../apps/almanac/loop.js";
 import { FakePds, ME, login, reply } from "./fake-pds.js";
@@ -277,6 +278,28 @@ describe("rule 3: completeness over all sources", () => {
     ]);
   });
 
+  it("after a 429 from the first source, the DIDs of the source that was not read are stale", async () => {
+    const n = net();
+    n.one.claim(A, "r1", "topic:x", "v");
+    n.two.claim(D, "r1", "topic:y", "w");
+    const first = await pollSources({
+      fetch: n.fetch,
+      sources: [ONE, TWO],
+      collection: CLAIM_NSID,
+    });
+    n.one.fault = (m) => (m.endsWith("listRepos") ? reply(429, {}) : undefined);
+    const r = await pollSources({
+      fetch: n.fetch,
+      sources: [ONE, TWO],
+      collection: CLAIM_NSID,
+      state: first.state,
+    });
+    expect(r.halted).toBe("rate_limited");
+    expect(r.stale).toEqual([A, D].sort());
+    expect(r.state.sources[TWO]).toEqual(first.state.sources[TWO]);
+    expect(r.state.pins).toEqual(first.state.pins);
+  });
+
   it("a 429 on a repository read of the second source halts the poll and publishes nothing", async () => {
     const n = net();
     n.one.claim(A, "r1", "topic:x", "v");
@@ -515,6 +538,23 @@ describe("rule 6: the reader needs no new concept", () => {
 });
 
 describe("rule 7: the index", () => {
+  it("a long list of DIDs claimed twice is cut to fit the index record and counted", () => {
+    const many = Array.from(
+      { length: 3000 },
+      (_, i) => `did:plc:twice${String(i).padStart(6, "0")}`,
+    );
+    const facts = {
+      staleRepos: [],
+      withheld: 0,
+      sources: [{ url: ONE, status: "complete" }],
+      claimedTwice: many,
+    };
+    const index = JSON.parse(buildViewRecords([], facts, 20_000).records.get("index") ?? "{}");
+    expect(index.claimedTwice.length).toBeGreaterThan(0);
+    expect(index.claimedTwice.length + index.claimedTwiceTruncated).toBe(3000);
+    expect(index.claimedTwice).toEqual(many.slice(0, index.claimedTwice.length));
+  });
+
   it("the index lists every source by URL with its status", async () => {
     const n = net();
     n.one.claim(A, "r1", "topic:x", "v");
@@ -529,6 +569,20 @@ describe("rule 7: the index", () => {
 });
 
 describe("the serve and poll commands", () => {
+  it("parseArgs collects a list flag in order and still refuses a list flag with no value", () => {
+    const spec = { values: ["--state"], switches: [], lists: ["--source"] };
+    expect(parseArgs(["--source", "a", "--state", "s", "--source", "b"], spec)).toEqual({
+      ok: true,
+      flags: { "--state": "s" },
+      lists: { "--source": ["a", "b"] },
+    });
+    expect(parseArgs(["--source"], spec)).toEqual({ ok: false, reason: "--source needs a value" });
+    expect(parseArgs(["--state", "a", "--state", "b"], spec)).toEqual({
+      ok: false,
+      reason: "--state is given twice",
+    });
+  });
+
   const root = new URL("..", import.meta.url).pathname;
   const runTs = (file: string, ...args: string[]) =>
     spawnSync(process.execPath, ["--import", "tsx", file, ...args], {

@@ -95,10 +95,10 @@ export async function pollSources(options: SourcesOptions): Promise<SourcesResul
   }
   const all = [...results.values()];
   const complete = results.size === urls.length && all.every((r) => r.complete);
+  const listed = new Map([...results].map(([url, r]) => [url, new Set(r.listed)]));
   const pins = new Map(Object.entries(bound ? given.pins : {}));
   for (const [did, url] of pins) {
-    const r = results.get(url);
-    if (r?.complete === true && !r.listed.includes(did)) pins.delete(did);
+    if (results.get(url)?.complete === true && listed.get(url)?.has(did) !== true) pins.delete(did);
   }
   for (const url of complete ? urls : []) {
     for (const did of results.get(url)?.listed ?? []) if (!pins.has(did)) pins.set(did, url);
