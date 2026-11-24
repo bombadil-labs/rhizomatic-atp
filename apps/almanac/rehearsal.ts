@@ -12,7 +12,7 @@ import {
   parseAtUri,
   type AtValue,
   type HttpLike,
-  type PollState,
+  type SourcesState,
   type Session,
   type SessionResult,
   type StrongRef,
@@ -284,6 +284,7 @@ export class LocalPds {
     const result = await runCycle({
       fetch: this.fetch,
       session: almanac.session,
+      sources: [this.url],
       now: Date.now(),
       ...(this.state === undefined ? {} : { state: this.state }),
     });
@@ -425,6 +426,7 @@ async function serve(pds: LocalPds, log: (line: string) => void): Promise<ServeR
     const stop = new AbortController();
     await serveLoop({
       fetch: rateLimit(watched, 5, () => t, sleep),
+      sources: [pds.url],
       login: (f) => pds.login(keeper.handle, f),
       intervalMs: 60_000,
       now: () => t,
@@ -440,7 +442,7 @@ async function serve(pds: LocalPds, log: (line: string) => void): Promise<ServeR
         out.push({ code, result });
         if (out.length >= cycles) stop.abort();
       },
-      ...(existsSync(statePath) ? { poll: loadState(statePath) as PollState } : {}),
+      ...(existsSync(statePath) ? { poll: loadState(statePath, [pds.url]) as SourcesState } : {}),
     });
     return out;
   };

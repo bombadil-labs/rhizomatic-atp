@@ -35,6 +35,7 @@ import {
   type Failure,
   type HttpLike,
   type PollState,
+  type SourcesState,
 } from "../src/index.js";
 import { runCycle, type CycleResult } from "../apps/almanac/cycle.js";
 import { MAX_SUBJECTS, buildViewRecords, type SubjectView } from "../apps/almanac/almanac.js";
@@ -61,6 +62,8 @@ import {
   SECRETS,
   login,
   reply,
+  inner,
+  wrap,
 } from "./fake-pds.js";
 
 const dirs: string[] = [];
@@ -147,6 +150,7 @@ describe("the cycle", () => {
     const session = await login(pds);
     pds.fault = (m) => (m.endsWith("listRecords") ? reply(429, {}) : undefined);
     const r = await runCycle({
+      sources: [PDS],
       fetch: pds.fetch,
       session,
       now: Date.parse("2026-06-01T00:00:00Z"),
@@ -160,9 +164,9 @@ describe("the cycle", () => {
     const pds = new FakePds();
     pds.claim("did:plc:aaa", "r1", "topic:x", "v");
     const now = Date.parse("2026-06-01T00:00:00Z");
-    const first = await runCycle({ fetch: pds.fetch, pdsUrl: PDS, now });
+    const first = await runCycle({ sources: [PDS], fetch: pds.fetch, now });
     expect(first.planned?.put.map((w) => w.rkey)).toEqual(["index", "s.topic:x"]);
-    const second = await runCycle({ fetch: pds.fetch, pdsUrl: PDS, now, state: first.state });
+    const second = await runCycle({ sources: [PDS], fetch: pds.fetch, now, state: first.state });
     expect(second.planned).toEqual({ put: [], delete: [] });
     expect(pds.sent.every((s) => s.body === undefined)).toBe(true);
   });
@@ -199,16 +203,16 @@ describe("the state file", () => {
   it("a save replaces the file by rename and leaves no temporary file", () => {
     const dir = tempDir();
     const path = join(dir, "state.json");
-    saveState(path, state);
-    expect(loadState(path)).toEqual(state);
+    saveState(path, wrap(state));
+    expect(loadState(path, [PDS])).toEqual(wrap(state));
     expect(readdirSync(dir)).toEqual(["state.json"]);
   });
 
   it("a file that is not a poll state is refused", () => {
     const path = join(tempDir(), "state.json");
     writeFileSync(path, JSON.stringify({ hello: 1 }));
-    expect(() => loadState(path)).toThrow("state_unreadable");
-    expect(loadState(join(tempDir(), "absent.json"))).toBeUndefined();
+    expect(() => loadState(path, [PDS])).toThrow("state_unreadable");
+    expect(loadState(join(tempDir(), "absent.json"), [PDS])).toBeUndefined();
   });
 });
 
@@ -216,7 +220,7 @@ interface Run {
   readonly cycles: { result: CycleResult | undefined; code: string | undefined }[];
   readonly waits: number[];
   readonly lines: string[];
-  readonly saved: PollState[];
+  readonly saved: SourcesState[];
   readonly logins: number;
   readonly result: string | undefined;
 }
@@ -246,8 +250,9 @@ async function loop(
     signal: stop.signal,
     log: (line) => run.lines.push(line),
     save: (s) => run.saved.push(s),
+    sources: [PDS],
     ...(extra.publish === false
-      ? { pdsUrl: PDS }
+      ? {}
       : {
           login: (f: HttpLike) => {
             run.logins++;
@@ -371,7 +376,7 @@ describe("the serve loop", () => {
     const first = await loop(pds, 3);
     expect(first.saved.length).toBe(2);
     pds.sent.length = 0;
-    const restarted = await loop(pds, 1, { poll: first.saved.at(-1) as PollState });
+    const restarted = await loop(pds, 1, { poll: first.saved.at(-1) as SourcesState });
     expect(pds.count("listRecords", CLAIM_NSID)).toBe(0);
     expect(pds.count("listRecords", VIEW_NSID)).toBe(1);
     expect(restarted.cycles[0]?.result?.publish?.writes).toEqual({ put: [], delete: [] });
@@ -390,7 +395,7 @@ describe("the serve loop", () => {
     expect(run.cycles.length).toBe(1);
     expect(run.cycles[0]?.result?.skipped).toBe("stopped");
     expect(run.cycles[0]?.code).toBeUndefined();
-    expect(Object.keys(run.saved[0]?.repos ?? {})).toEqual(["did:plc:aaa"]);
+    expect(Object.keys(inner(run.saved[0])?.repos ?? {})).toEqual(["did:plc:aaa"]);
     expect(pds.count("putRecord")).toBe(0);
     expect(run.waits).toEqual([]);
   });
@@ -608,12 +613,17 @@ describe("round 1: the cycle and the poller", () => {
   it("a cycle with no session never publishes, even with a state that holds a publisher", async () => {
     const pds = new FakePds();
     pds.claim(A, "r1", "topic:x", "v");
-    const first = await runCycle({ fetch: pds.fetch, session: await login(pds), now: NOW });
+    const first = await runCycle({
+      sources: [PDS],
+      fetch: pds.fetch,
+      session: await login(pds),
+      now: NOW,
+    });
     expect(first.publish?.put.length).toBe(2);
     const other = new FakePds();
     const second = await runCycle({
+      sources: ["https://other.example"],
       fetch: other.fetch,
-      pdsUrl: "https://other.example",
       now: NOW,
       state: first.state,
     });
@@ -629,7 +639,7 @@ describe("round 1: the cycle and the poller", () => {
       m.endsWith("listRepos")
         ? new Response(null, { status: 302, headers: { location: "https://elsewhere.example/" } })
         : undefined;
-    const r = await runCycle({ fetch: pds.fetch, session, now: NOW });
+    const r = await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW });
     expect(r.skipped).toBe("listing_incomplete");
     expect(pds.sent.filter((x) => x.method.endsWith("listRepos")).map((x) => x.redirect)).toEqual([
       "manual",
@@ -738,7 +748,7 @@ describe("round 1: the cycle and the poller", () => {
       createdAt: "2026-01-02T00:00:00Z",
     });
     const session = await login(pds);
-    const first = await runCycle({ fetch: pds.fetch, session, now: NOW });
+    const first = await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW });
     const latest = () =>
       (
         pds.repos.get(ME)?.get(`${VIEW_NSID}/s.topic:x`)?.value as {
@@ -750,10 +760,11 @@ describe("round 1: the cycle and the poller", () => {
     pds.fault = (m, u) =>
       m.endsWith("listRecords") && u.searchParams.get("repo") === B ? reply(500, {}) : undefined;
     const restarted = await runCycle({
+      sources: [PDS],
       fetch: pds.fetch,
       session: await login(pds),
       now: NOW,
-      state: { rejections: new Map(), poll: first.state.poll as PollState },
+      state: { rejections: new Map(), poll: first.state.poll as SourcesState },
     });
     expect(restarted.stale).toEqual([B]);
     expect(latest()).not.toBe("wrong");
@@ -779,8 +790,8 @@ describe("round 1: the state file", () => {
     ["a fractional count", { failures: { [A]: { rev: "r", failures: 1.5, wait: 0 } } }],
   ])("refuses a state file with %s", (_, part) => {
     const path = join(tempDir(), "state.json");
-    writeFileSync(path, JSON.stringify({ ...state, ...part }));
-    expect(() => loadState(path)).toThrow("state_unreadable");
+    writeFileSync(path, JSON.stringify(wrap({ ...state, ...part } as PollState, false)));
+    expect(() => loadState(path, [PDS])).toThrow("state_unreadable");
   });
 
   it("accepts a well-formed state with records and failures", () => {
@@ -790,8 +801,8 @@ describe("round 1: the state file", () => {
       repos: { [A]: { rev: "r", records: [record] } },
       failures: { [B]: { rev: "r2", failures: 1, wait: 0 } },
     };
-    writeFileSync(path, JSON.stringify(good));
-    expect(loadState(path)).toEqual(good);
+    writeFileSync(path, JSON.stringify(wrap(good)));
+    expect(loadState(path, [PDS])).toEqual(wrap(good));
   });
 
   it("a save that fails after its temporary file exists removes it, and a later save succeeds", () => {
@@ -799,18 +810,23 @@ describe("round 1: the state file", () => {
     const path = join(dir, "state.json");
     mkdirSync(path);
     writeFileSync(join(path, "x"), "x");
-    expect(() => saveState(path, state)).toThrow();
+    expect(() => saveState(path, wrap(state))).toThrow();
     expect(readdirSync(dir)).toEqual(["state.json"]);
     rmSync(path, { recursive: true });
-    saveState(path, state);
-    expect(loadState(path)).toEqual(state);
+    saveState(path, wrap(state));
+    expect(loadState(path, [PDS])).toEqual(wrap(state));
     expect(readdirSync(dir)).toEqual(["state.json"]);
   });
 
   it("npm run poll refuses a malformed state file with exit 2 before any request", () => {
     const path = join(tempDir(), "state.json");
-    writeFileSync(path, JSON.stringify({ ...state, repos: { [A]: { rev: "r" } } }));
-    const r = runTs("apps/almanac/run.ts", "http://127.0.0.1:1", "--state", path);
+    writeFileSync(
+      path,
+      JSON.stringify(
+        wrap({ ...state, repos: { [A]: { rev: "r" } } } as unknown as PollState, false),
+      ),
+    );
+    const r = runTs("apps/almanac/run.ts", "--source", "http://127.0.0.1:1", "--state", path);
     expect(r.status).toBe(2);
     expect(r.stderr).toContain("state_unreadable");
   });
@@ -875,7 +891,7 @@ describe("round 1: the loop", () => {
     const pds = new FakePds();
     pds.claim(A, "r1", "topic:x", "v");
     let fail = true;
-    const saved: PollState[] = [];
+    const saved: SourcesState[] = [];
     const run = await loop(pds, 2, {
       save: (s) => {
         if (fail) {
@@ -1061,7 +1077,7 @@ describe("round 1: argument parsing", () => {
   it.each([
     [
       ["--file", "a.json", "--dry-run"],
-      { ok: true, flags: { "--file": "a.json", "--dry-run": "" } },
+      { ok: true, flags: { "--file": "a.json", "--dry-run": "" }, lists: {} },
     ],
     [["--file"], { ok: false, reason: "--file needs a value" }],
     [["--file", "--dry-run"], { ok: false, reason: "--file needs a value" }],
@@ -1075,7 +1091,7 @@ describe("round 1: argument parsing", () => {
     const echo = runTs(
       "apps/almanac/serve.ts",
       "--no-publish",
-      "--pds",
+      "--source",
       "http://127.0.0.1:1",
       "SECRETVALUE",
     );
@@ -1089,7 +1105,7 @@ describe("round 1: argument parsing", () => {
       const r = runTs(
         "apps/almanac/serve.ts",
         "--no-publish",
-        "--pds",
+        "--source",
         "http://127.0.0.1:1",
         ...bad,
       );
@@ -1122,8 +1138,8 @@ describe("round 2", () => {
           : undefined;
     const r = await pollRepos({ fetch: pds.fetch, pdsUrl: PDS, collection: CLAIM_NSID });
     const path = join(tempDir(), "state.json");
-    saveState(path, r.state);
-    expect(loadState(path)).toEqual(r.state);
+    saveState(path, wrap(r.state));
+    expect(loadState(path, [PDS])).toEqual(wrap(r.state));
     expect(JSON.stringify(r.state)).not.toContain('"cid":""');
   });
 
@@ -1140,10 +1156,16 @@ describe("round 2", () => {
     const pds = new FakePds();
     pds.claim(A, "r1", "topic:x", "v");
     const session = await login(pds);
-    const first = await runCycle({ fetch: pds.fetch, session, now: NOW });
+    const first = await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW });
     expect(first.publish?.put.length).toBe(2);
     pds.fault = (m) => (m.endsWith("listRepos") ? reply(200, { repos }) : undefined);
-    const next = await runCycle({ fetch: pds.fetch, session, now: NOW, state: first.state });
+    const next = await runCycle({
+      sources: [PDS],
+      fetch: pds.fetch,
+      session,
+      now: NOW,
+      state: first.state,
+    });
     expect(next.skipped).toBe("listing_incomplete");
     expect(pds.count("deleteRecord")).toBe(0);
   });
@@ -1231,7 +1253,11 @@ describe("round 2", () => {
     const theirs = `${path}.${process.pid}.taken.tmp`;
     writeFileSync(theirs, "theirs");
     expect(() =>
-      saveState(path, { pdsUrl: PDS, collection: CLAIM_NSID, repos: {}, failures: {} }, "taken"),
+      saveState(
+        path,
+        wrap({ pdsUrl: PDS, collection: CLAIM_NSID, repos: {}, failures: {} }),
+        "taken",
+      ),
     ).toThrow();
     expect(readFileSync(theirs, "utf8")).toBe("theirs");
   });
@@ -1239,17 +1265,14 @@ describe("round 2", () => {
   it("a short write fails the save, keeps the old state, and leaves no temporary file", () => {
     const dir = tempDir();
     const path = join(dir, "state.json");
-    const old: PollState = { pdsUrl: PDS, collection: CLAIM_NSID, repos: {}, failures: {} };
+    const old = wrap({ pdsUrl: PDS, collection: CLAIM_NSID, repos: {}, failures: {} });
     saveState(path, old);
     expect(() =>
-      saveState(
-        path,
-        { ...old, failures: { [A]: { rev: "r", failures: 1, wait: 0 } } },
-        "short",
-        (fd, data) => writeSync(fd, (data as Buffer).subarray(0, 5)),
+      saveState(path, { ...old, pins: { [A]: PDS } }, "short", (fd, data) =>
+        writeSync(fd, (data as Buffer).subarray(0, 5)),
       ),
     ).toThrow();
-    expect(loadState(path)).toEqual(old);
+    expect(loadState(path, [PDS])).toEqual(old);
     expect(readdirSync(dir)).toEqual(["state.json"]);
   });
 
@@ -1338,23 +1361,24 @@ describe("round 3", () => {
     const pds = new FakePds();
     pds.claim(A, "r1", "topic:x", "v");
     const session = await login(pds);
-    let state = (await runCycle({ fetch: pds.fetch, session, now: NOW })).state;
+    let state = (await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW })).state;
     pds.claim(A, "r2", "topic:y", "w");
     const broken = (m: string, u: URL) =>
       m.endsWith("listRecords") && u.searchParams.get("repo") === A
         ? reply(200, { records: pds.records(A, CLAIM_NSID).map((r) => ({ ...r, cid: "" })) })
         : undefined;
     pds.fault = broken;
-    const bad = await runCycle({ fetch: pds.fetch, session, now: NOW, state });
+    const bad = await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW, state });
     expect(bad.stale).toEqual([A]);
     expect(pds.count("deleteRecord")).toBe(0);
-    expect(bad.state.poll?.repos[A]?.rev).toBe(state.poll?.repos[A]?.rev);
-    expect(bad.state.poll?.failures[A]?.failures).toBe(1);
+    expect(inner(bad.state.poll)?.repos[A]?.rev).toBe(inner(state.poll)?.repos[A]?.rev);
+    expect(inner(bad.state.poll)?.failures[A]?.failures).toBe(1);
     pds.fault = undefined;
     state = bad.state;
     for (let i = 0; i < 2; i++)
-      state = (await runCycle({ fetch: pds.fetch, session, now: NOW, state })).state;
-    expect(state.poll?.repos[A]?.rev).toBe(`rev${pds.revs.get(A)}`);
+      state = (await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW, state }))
+        .state;
+    expect(inner(state.poll)?.repos[A]?.rev).toBe(`rev${pds.revs.get(A)}`);
     expect(pds.repos.get(ME)?.has(`${VIEW_NSID}/s.topic:y`)).toBe(true);
   });
 
@@ -1374,13 +1398,19 @@ describe("round 3", () => {
         createdAt: "2026-01-02T00:00:00Z",
       });
       const session = await login(pds);
-      const first = await runCycle({ fetch: pds.fetch, session, now: NOW });
+      const first = await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW });
       pds.claim(B, "r2", "topic:y", "more");
       pds.fault = (m, u) =>
         m.endsWith("listRecords") && u.searchParams.get("repo") === B
           ? reply(200, { records: pds.records(B, CLAIM_NSID).map((r) => spoil(r)) })
           : undefined;
-      const next = await runCycle({ fetch: pds.fetch, session, now: NOW, state: first.state });
+      const next = await runCycle({
+        sources: [PDS],
+        fetch: pds.fetch,
+        session,
+        now: NOW,
+        state: first.state,
+      });
       expect(next.stale).toEqual([B]);
       const view = pds.repos.get(ME)?.get(`${VIEW_NSID}/s.topic:x`)?.value as {
         keys: { latest?: { value: string } }[];
@@ -1526,9 +1556,14 @@ describe("round 3", () => {
     const path = join(tempDir(), "state.json");
     writeFileSync(
       path,
-      JSON.stringify({ pdsUrl: PDS, collection: CLAIM_NSID, repos: {}, failures: {}, ...part }),
+      JSON.stringify(
+        wrap(
+          { pdsUrl: PDS, collection: CLAIM_NSID, repos: {}, failures: {}, ...part } as PollState,
+          false,
+        ),
+      ),
     );
-    expect(() => loadState(path)).toThrow("state_unreadable");
+    expect(() => loadState(path, [PDS])).toThrow("state_unreadable");
   });
 
   it("the failure count stops at its bound, so a saved state always loads", async () => {
@@ -1543,8 +1578,8 @@ describe("round 3", () => {
     pds.fault = (m) => (m.endsWith("listRecords") ? reply(500, {}) : undefined);
     const r = await pollRepos({ fetch: pds.fetch, pdsUrl: PDS, collection: CLAIM_NSID, state });
     const path = join(tempDir(), "state.json");
-    saveState(path, r.state);
-    expect(loadState(path)?.failures[A]?.failures).toBe(MAX_FAILURES);
+    saveState(path, wrap(r.state));
+    expect(inner(loadState(path, [PDS]))?.failures[A]?.failures).toBe(MAX_FAILURES);
   });
 
   it("a poll state that cannot be serialized is state_save_failed, not a crash", async () => {
@@ -1560,7 +1595,7 @@ describe("round 3", () => {
     let run: Run | undefined;
     try {
       JSON.stringify = ((v: unknown, ...rest: never[]) => {
-        if (typeof v === "object" && v !== null && "failures" in v) throw new RangeError("too big");
+        if (typeof v === "object" && v !== null && "pins" in v) throw new RangeError("too big");
         return original(v, ...rest);
       }) as typeof JSON.stringify;
       run = await loop(pds, 1, { publish: false });
@@ -1641,10 +1676,10 @@ describe("round 3", () => {
     pds.claim(A, "r2", "topic:other", "o");
     pds.fault = (m) => (m.endsWith("listRecords") ? reply(500, {}) : undefined);
     const r = await runCycle({
+      sources: [PDS],
       fetch: pds.fetch,
-      pdsUrl: PDS,
       now: NOW,
-      state: { rejections: new Map(), poll },
+      state: { rejections: new Map(), poll: wrap(poll) },
     });
     expect(r.stale).toEqual([A]);
     expect(r.planned?.put.map((w) => w.rkey)).not.toContain("s.topic:ghost");
@@ -1696,19 +1731,19 @@ describe("round 4", () => {
     pds.claim(A, "r1", "topic:x", "v");
     const h = hold(pds, "deleteRecord");
     const session = await quick(h.fetch);
-    let state = (await runCycle({ fetch: h.fetch, session, now: NOW })).state;
+    let state = (await runCycle({ sources: [PDS], fetch: h.fetch, session, now: NOW })).state;
     pds.repos.get(A)?.delete(`${CLAIM_NSID}/r1`);
     pds.revs.set(A, 900);
     h.arm();
-    state = (await runCycle({ fetch: h.fetch, session, now: NOW, state })).state;
+    state = (await runCycle({ sources: [PDS], fetch: h.fetch, session, now: NOW, state })).state;
     expect(h.held.length).toBe(1);
     pds.claim(A, "r2", "topic:x", "back");
-    state = (await runCycle({ fetch: h.fetch, session, now: NOW, state })).state;
+    state = (await runCycle({ sources: [PDS], fetch: h.fetch, session, now: NOW, state })).state;
     expect(viewOf(pds, "s.topic:x")?.keys[0]?.latest?.value).toBe("back");
     const [url, init] = h.held[0] as [string, RequestInit];
     expect((await pds.fetch(url, init)).status).toBe(400);
     expect(viewOf(pds, "s.topic:x")?.keys[0]?.latest?.value).toBe("back");
-    const quiet = await runCycle({ fetch: h.fetch, session, now: NOW, state });
+    const quiet = await runCycle({ sources: [PDS], fetch: h.fetch, session, now: NOW, state });
     expect(quiet.publish?.writes).toEqual({ put: [], delete: [] });
   });
 
@@ -1717,12 +1752,12 @@ describe("round 4", () => {
     pds.claim(A, "r1", "topic:x", "v1");
     const h = hold(pds, "putRecord");
     const session = await quick(h.fetch);
-    let state = (await runCycle({ fetch: h.fetch, session, now: NOW })).state;
+    let state = (await runCycle({ sources: [PDS], fetch: h.fetch, session, now: NOW })).state;
     pds.claim(A, "r1", "topic:x", "v2");
     h.arm();
-    state = (await runCycle({ fetch: h.fetch, session, now: NOW, state })).state;
+    state = (await runCycle({ sources: [PDS], fetch: h.fetch, session, now: NOW, state })).state;
     pds.claim(A, "r1", "topic:x", "v3");
-    await runCycle({ fetch: h.fetch, session, now: NOW, state });
+    await runCycle({ sources: [PDS], fetch: h.fetch, session, now: NOW, state });
     expect(viewOf(pds, "s.topic:x")?.keys[0]?.latest?.value).toBe("v3");
     const [url, init] = h.held[0] as [string, RequestInit];
     const late = await pds.fetch(url, init);
@@ -1734,9 +1769,15 @@ describe("round 4", () => {
     const pds = new FakePds();
     pds.claim(A, "r1", "topic:x", "v");
     const session = await login(pds);
-    const first = await runCycle({ fetch: pds.fetch, session, now: NOW });
+    const first = await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW });
     pds.repos.get(ME)?.delete(`${VIEW_NSID}/s.topic:x`);
-    const next = await runCycle({ fetch: pds.fetch, session, now: NOW, state: first.state });
+    const next = await runCycle({
+      sources: [PDS],
+      fetch: pds.fetch,
+      session,
+      now: NOW,
+      state: first.state,
+    });
     expect(next.publish?.put).toEqual(["s.topic:x"]);
     expect(viewOf(pds, "s.topic:x")?.keys[0]?.latest?.value).toBe("v");
   });
@@ -1746,7 +1787,7 @@ describe("round 4", () => {
     pds.claim(A, "r1", "topic:x", "v");
     pds.claim(B, "r1", "topic:y", "w");
     const session = await login(pds);
-    const first = await runCycle({ fetch: pds.fetch, session, now: NOW });
+    const first = await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW });
     const puts = () => pds.sent.filter((x) => x.method.endsWith("putRecord"));
     expect(puts().every((x) => x.body?.swapRecord === null)).toBe(true);
     const cid = pds.repos.get(ME)?.get(`${VIEW_NSID}/s.topic:x`)?.cid;
@@ -1755,7 +1796,7 @@ describe("round 4", () => {
     pds.repos.get(B)?.delete(`${CLAIM_NSID}/r1`);
     pds.revs.set(B, 999);
     pds.sent.length = 0;
-    await runCycle({ fetch: pds.fetch, session, now: NOW, state: first.state });
+    await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW, state: first.state });
     expect(puts().find((x) => x.body?.rkey === "s.topic:x")?.body?.swapRecord).toBe(cid);
     const del = pds.sent.find((x) => x.method.endsWith("deleteRecord"));
     expect(del?.body?.swapRecord).toBe(ycid);
@@ -1785,7 +1826,7 @@ describe("round 4", () => {
     const fetch: HttpLike = (url, init) =>
       url.endsWith("putRecord") ? Promise.resolve(stalled(429)) : pds.fetch(url, init);
     const session = await quick(fetch);
-    const r = await runCycle({ fetch, session, now: NOW });
+    const r = await runCycle({ sources: [PDS], fetch, session, now: NOW });
     expect(r.publish?.failed.map((f) => f.status)).toEqual([429]);
     expect(r.publish?.pending.length).toBe(1);
   });
@@ -1807,11 +1848,17 @@ describe("round 4", () => {
       createdAt: "2026-01-02T00:00:00Z",
     });
     const session = await login(pds);
-    const first = await runCycle({ fetch: pds.fetch, session, now: NOW });
+    const first = await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW });
     expect(viewOf(pds, "s.topic:x")?.keys[0]?.latest?.value).toBe("second");
     pds.repos.get(B)?.delete(`${CLAIM_NSID}/r1`);
     pds.claim(B, "k".repeat(512), "topic:z", "long key");
-    const next = await runCycle({ fetch: pds.fetch, session, now: NOW, state: first.state });
+    const next = await runCycle({
+      sources: [PDS],
+      fetch: pds.fetch,
+      session,
+      now: NOW,
+      state: first.state,
+    });
     expect(next.stale).toEqual([]);
     expect(viewOf(pds, "s.topic:x")?.keys[0]?.latest?.value).toBe("first");
   });
@@ -1837,22 +1884,19 @@ describe("round 4", () => {
     const deep = "[".repeat(200_000) + "]".repeat(200_000);
     writeFileSync(
       path,
-      `{"pdsUrl":"${PDS}","collection":"${CLAIM_NSID}","failures":{},"repos":{"${A}":{"rev":"r","records":[{"uri":"at://${A}/${CLAIM_NSID}/r1","cid":"bafyx","value":${deep}}]}}}`,
+      `{"collection":"${CLAIM_NSID}","pins":{},"sources":{"${PDS}":{"pdsUrl":"${PDS}","collection":"${CLAIM_NSID}","failures":{},"repos":{"${A}":{"rev":"r","records":[{"uri":"at://${A}/${CLAIM_NSID}/r1","cid":"bafyx","value":${deep}}]}}}}}`,
     );
-    expect(() => loadState(path)).toThrow("state_unreadable");
+    expect(() => loadState(path, [PDS])).toThrow("state_unreadable");
   });
 
   it("an initial poll state that cannot be serialized does not crash the loop", async () => {
     const pds = new FakePds();
     const poll = {
-      pdsUrl: PDS,
-      collection: CLAIM_NSID,
-      repos: {},
-      failures: {},
+      ...wrap({ pdsUrl: PDS, collection: CLAIM_NSID, repos: {}, failures: {} }),
       toJSON() {
         throw new Error("no");
       },
-    } as PollState;
+    } as SourcesState;
     const run = await loop(pds, 1, { publish: false, poll, save: () => {} });
     expect(run.cycles.length).toBe(1);
   });
@@ -1936,6 +1980,8 @@ describe("round 4: the CLIs against a loopback server", () => {
       );
       const r = await runAsync(
         "apps/almanac/serve.ts",
+        "--source",
+        url,
         "--env",
         env,
         "--state",
@@ -1958,11 +2004,13 @@ describe("round 4: the CLIs against a loopback server", () => {
     const { server, url } = await serveOver(pds);
     try {
       const statePath = join(tempDir(), "state.json");
-      expect((await runAsync("apps/almanac/run.ts", url, "--state", statePath)).status).toBe(0);
+      expect(
+        (await runAsync("apps/almanac/run.ts", "--source", url, "--state", statePath)).status,
+      ).toBe(0);
       pds.claim(B, "r2", "topic:y", "more");
       pds.fault = (m, u) =>
         m.endsWith("listRecords") && u.searchParams.get("repo") === B ? reply(500, {}) : undefined;
-      const r = await runAsync("apps/almanac/run.ts", url, "--state", statePath);
+      const r = await runAsync("apps/almanac/run.ts", "--source", url, "--state", statePath);
       const line = r.stdout.split("\n").find((l) => l.startsWith("s.topic:x\t")) ?? "";
       expect(line).not.toBe("");
       expect(JSON.parse(line.split("\t")[1] as string).keys[0].latest?.value).not.toBe("wrong");
@@ -2011,9 +2059,14 @@ describe("round 4: Neon", () => {
     const path = join(tempDir(), "state.json");
     writeFileSync(
       path,
-      JSON.stringify({ pdsUrl: PDS, collection: CLAIM_NSID, repos: {}, failures: {}, ...part }),
+      JSON.stringify(
+        wrap(
+          { pdsUrl: PDS, collection: CLAIM_NSID, repos: {}, failures: {}, ...part } as PollState,
+          false,
+        ),
+      ),
     );
-    expect(() => loadState(path)).toThrow("state_unreadable");
+    expect(() => loadState(path, [PDS])).toThrow("state_unreadable");
   });
 });
 
@@ -2086,7 +2139,7 @@ describe("round 5", () => {
       url.endsWith("putRecord")
         ? Promise.resolve(reply(503, { error: "Unavailable" }))
         : pds.fetch(url, init);
-    const r = await runCycle({ fetch, session: await login(pds), now: NOW });
+    const r = await runCycle({ sources: [PDS], fetch, session: await login(pds), now: NOW });
     expect([r.publish?.failed.length, r.publish?.pending.length]).toEqual([1, 1]);
   });
 
@@ -2098,7 +2151,7 @@ describe("round 5", () => {
       createdAt: "2026-01-02T00:00:00Z",
     });
     const session = await login(pds);
-    let state = (await runCycle({ fetch: pds.fetch, session, now: NOW })).state;
+    let state = (await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW })).state;
     pds.claim(B, "r2", "topic:y", "unrelated");
     pds.fault = (m, u) =>
       m.endsWith("listRecords") && u.searchParams.get("repo") === B
@@ -2108,14 +2161,15 @@ describe("round 5", () => {
               .map((r) => (r.uri.endsWith("/r1") ? { ...r, cid: "not-a-cid" } : r)),
           })
         : undefined;
-    const bad = await runCycle({ fetch: pds.fetch, session, now: NOW, state });
+    const bad = await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW, state });
     expect(bad.stale).toEqual([B]);
     expect(latest(pds, "s.topic:x")).not.toBe("wrong");
     pds.fault = undefined;
     state = bad.state;
     for (let i = 0; i < 2; i++)
-      state = (await runCycle({ fetch: pds.fetch, session, now: NOW, state })).state;
-    expect(state.poll?.repos[B]?.rev).toBe(`rev${pds.revs.get(B)}`);
+      state = (await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW, state }))
+        .state;
+    expect(inner(state.poll)?.repos[B]?.rev).toBe(`rev${pds.revs.get(B)}`);
     expect(pds.repos.get(ME)?.has(`${VIEW_NSID}/s.topic:y`)).toBe(true);
     expect(latest(pds, "s.topic:x")).toBe("right");
   });
@@ -2129,7 +2183,7 @@ describe("round 5", () => {
       if (url.includes("listRecords") && url.includes(VIEW_NSID)) stop.abort();
       return pds.fetch(url, init);
     };
-    await runCycle({ fetch, session, now: NOW, signal: stop.signal });
+    await runCycle({ sources: [PDS], fetch, session, now: NOW, signal: stop.signal });
     expect(pds.count("putRecord") + pds.count("deleteRecord")).toBe(0);
   });
 
@@ -2143,7 +2197,7 @@ describe("round 5", () => {
       if (url.endsWith("putRecord")) stop.abort();
       return r;
     };
-    await runCycle({ fetch, session, now: NOW, signal: stop.signal });
+    await runCycle({ sources: [PDS], fetch, session, now: NOW, signal: stop.signal });
     expect(pds.count("putRecord")).toBe(1);
   });
 });
@@ -2173,7 +2227,7 @@ describe("round 5: npm run poll", () => {
       const r = await new Promise<{ status: number | null; stderr: string }>((ok) => {
         const child = spawn(
           process.execPath,
-          ["--import", "tsx", "apps/almanac/run.ts", url, "--state", statePath],
+          ["--import", "tsx", "apps/almanac/run.ts", "--source", url, "--state", statePath],
           { cwd: root },
         );
         let stderr = "";
@@ -2248,12 +2302,17 @@ describe("round 5: Neon", () => {
             { status: 200 },
           )
         : undefined;
-    const r = await runCycle({ fetch: pds.fetch, session: await login(pds), now: NOW });
+    const r = await runCycle({
+      sources: [PDS],
+      fetch: pds.fetch,
+      session: await login(pds),
+      now: NOW,
+    });
     expect(r.stale).toEqual([B]);
-    expect(r.state.poll?.failures[B]?.failures).toBe(1);
+    expect(inner(r.state.poll)?.failures[B]?.failures).toBe(1);
     const path = join(tempDir(), "state.json");
-    saveState(path, r.state.poll as PollState);
-    expect(loadState(path)?.repos[A]).toBeDefined();
+    saveState(path, r.state.poll as SourcesState);
+    expect(inner(loadState(path, [PDS]))?.repos[A]).toBeDefined();
     expect(pds.repos.get(ME)?.has(`${VIEW_NSID}/s.topic:x`)).toBe(true);
   });
 
@@ -2272,7 +2331,7 @@ describe("round 5: Neon", () => {
       deadlineMs: 20,
     });
     if (!session.ok) throw new Error(session.message);
-    const r = await runCycle({ fetch, session: session.session, now: NOW });
+    const r = await runCycle({ sources: [PDS], fetch, session: session.session, now: NOW });
     expect(r.publish?.refused?.code).toBe("list_failed");
   });
 
@@ -2291,7 +2350,13 @@ describe("round 5: Neon", () => {
         }),
       );
     };
-    await runCycle({ fetch, session: await login(pds), now: NOW, signal: stop.signal });
+    await runCycle({
+      sources: [PDS],
+      fetch,
+      session: await login(pds),
+      now: NOW,
+      signal: stop.signal,
+    });
     expect(cut).toBe(true);
     expect(pds.count("putRecord")).toBe(0);
   });
@@ -2360,7 +2425,7 @@ describe("round 6", () => {
     pds.claim(A, "r1", "topic:z", "opt in");
     pds.claim(B, "r1", A, "about A");
     const session = await login(pds);
-    const first = await runCycle({ fetch: pds.fetch, session, now: NOW });
+    const first = await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW });
     const rkey = `s.${A}`;
     const before = pds.repos.get(ME)?.get(`${VIEW_NSID}/${rkey}`)?.value as {
       keys: { latest?: { value: string } }[];
@@ -2369,7 +2434,13 @@ describe("round 6", () => {
     pds.claim(A, "r2", "topic:q", "more");
     pds.fault = (m, u) =>
       m.endsWith("listRecords") && u.searchParams.get("repo") === A ? reply(500, {}) : undefined;
-    const next = await runCycle({ fetch: pds.fetch, session, now: NOW, state: first.state });
+    const next = await runCycle({
+      sources: [PDS],
+      fetch: pds.fetch,
+      session,
+      now: NOW,
+      state: first.state,
+    });
     expect(next.stale).toEqual([A]);
     expect(next.publish?.writes.delete).toEqual([]);
     const after = pds.repos.get(ME)?.get(`${VIEW_NSID}/${rkey}`)?.value as {
@@ -2385,9 +2456,9 @@ describe("round 6", () => {
       `ATP_IDENTIFIER=${ME}\nATP_APP_PASSWORD=${PASSWORD}\nATP_PDS_URL=http://127.0.0.1:1\n`,
       { mode: 0o600 },
     );
-    const r = runTs("apps/almanac/serve.ts", "--env", env);
+    const r = runTs("apps/almanac/serve.ts", "--source", "http://127.0.0.1:1", "--env", env);
     expect(r.status).toBe(2);
-    expect(r.stderr).toContain("--state");
+    expect(r.stderr).toContain("--state is required when publishing");
   });
 
   it("a negation relisted with a CID longer than the CID bound fails the read; the negation holds", async () => {
@@ -2398,7 +2469,7 @@ describe("round 6", () => {
       createdAt: "2026-01-02T00:00:00Z",
     });
     const session = await login(pds);
-    const first = await runCycle({ fetch: pds.fetch, session, now: NOW });
+    const first = await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW });
     pds.claim(B, "r2", "topic:y", "unrelated");
     pds.fault = (m, u) =>
       m.endsWith("listRecords") && u.searchParams.get("repo") === B
@@ -2408,7 +2479,13 @@ describe("round 6", () => {
               .map((r) => (r.uri.endsWith("/r1") ? { ...r, cid: `b${"a".repeat(128)}` } : r)),
           })
         : undefined;
-    const next = await runCycle({ fetch: pds.fetch, session, now: NOW, state: first.state });
+    const next = await runCycle({
+      sources: [PDS],
+      fetch: pds.fetch,
+      session,
+      now: NOW,
+      state: first.state,
+    });
     expect(next.stale).toEqual([B]);
     const view = pds.repos.get(ME)?.get(`${VIEW_NSID}/s.topic:x`)?.value as {
       keys: { latest?: { value: string } }[];
@@ -2429,7 +2506,7 @@ describe("round 6", () => {
         return reply(status, { error: "InvalidSwap" });
       return pds.fetch(url, init);
     };
-    const r = await runCycle({ fetch, session: await login(pds), now: NOW });
+    const r = await runCycle({ sources: [PDS], fetch, session: await login(pds), now: NOW });
     expect(r.publish?.pending).toEqual(["s.topic:x"]);
   });
 
@@ -2445,7 +2522,7 @@ describe("round 6", () => {
     };
     const logged = await createSession({ fetch, pdsUrl: PDS, identifier: ME, password: "Swap" });
     if (!logged.ok) throw new Error(logged.message);
-    const r = await runCycle({ fetch, session: logged.session, now: NOW });
+    const r = await runCycle({ sources: [PDS], fetch, session: logged.session, now: NOW });
     expect(r.publish?.failed[0]?.name).toBeUndefined();
     expect(r.publish?.put).toEqual(["s.topic:x"]);
   });
@@ -2473,8 +2550,8 @@ describe("round 6: Neon", () => {
       const r = await pollRepos({ fetch: pds.fetch, pdsUrl: PDS, collection: CLAIM_NSID });
       expect(r.stale).toEqual(stale);
       const path = join(tempDir(), "state.json");
-      saveState(path, r.state);
-      expect(loadState(path)?.pdsUrl).toBe(PDS);
+      saveState(path, wrap(r.state));
+      expect(inner(loadState(path, [PDS]))?.pdsUrl).toBe(PDS);
     },
   );
 
@@ -2482,11 +2559,11 @@ describe("round 6: Neon", () => {
     const pds = new FakePds();
     pds.claim(A, "r1", "topic:x", "v");
     const session = await login(pds);
-    const first = await runCycle({ fetch: pds.fetch, session, now: NOW });
+    const first = await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW });
     pds.repos.get(A)?.delete(`${CLAIM_NSID}/r1`);
     pds.claim(A, "r2", "topic:y", "w");
     pds.sent.length = 0;
-    await runCycle({ fetch: pds.fetch, session, now: NOW, state: first.state });
+    await runCycle({ sources: [PDS], fetch: pds.fetch, session, now: NOW, state: first.state });
     const writes = pds.sent
       .filter((x) => /(put|delete)Record$/.test(x.method))
       .map((x) => x.method.slice(17));

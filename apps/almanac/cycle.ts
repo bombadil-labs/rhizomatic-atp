@@ -4,23 +4,25 @@ import {
   Publisher,
   VIEW_NSID,
   describeFailure,
+  boundTo,
   isDid,
-  normalizePdsUrl,
-  pollRepos,
+  pinnedRecords,
+  pollSources,
   writesNeeded,
   type Dangling,
   type HttpLike,
-  type PollState,
   type ReconcileResult,
   type Rejection,
   type Session,
+  type SourceReport,
+  type SourcesState,
   type Writes,
 } from "../../src/index.js";
 import { almanac, buildViewRecords, withheldCount } from "./almanac.js";
 
 export interface CycleState {
   readonly reader: AtReader;
-  readonly poll?: PollState;
+  readonly poll?: SourcesState;
   readonly rejections: ReadonlyMap<string, number>;
   readonly planned?: ReadonlyMap<string, string>;
 }
@@ -28,7 +30,7 @@ export interface CycleState {
 export interface CycleOptions {
   readonly fetch: HttpLike;
   readonly session?: Session;
-  readonly pdsUrl?: string;
+  readonly sources: readonly string[];
   readonly now: number;
   readonly signal?: AbortSignal;
   readonly aliasTrust?: readonly string[];
@@ -47,18 +49,17 @@ export interface CycleResult {
   readonly rejected: readonly Rejection[];
   readonly dangling: readonly Dangling[];
   readonly stale: readonly string[];
+  readonly sources: readonly SourceReport[];
+  readonly claimedTwice: readonly string[];
   readonly truncated: readonly { readonly rkey: string; readonly count: number }[];
   readonly errors: readonly string[];
   readonly ms: { readonly poll: number; readonly compute: number; readonly publish: number };
 }
 
-export function primed(poll: PollState | undefined, pdsUrl: string): AtReader {
+export function primed(poll: SourcesState | undefined, sources: readonly string[]): AtReader {
   const reader = new AtReader();
-  if (poll?.pdsUrl === normalizePdsUrl(pdsUrl) && poll.collection === CLAIM_NSID) {
-    reader.observe(
-      Object.values(poll.repos).flatMap((r) => r.records),
-      { complete: false },
-    );
+  if (poll !== undefined && boundTo(poll, sources, CLAIM_NSID)) {
+    reader.observe(pinnedRecords(poll), { complete: false });
   }
   return reader;
 }
@@ -76,23 +77,22 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
     }
     return options.fetch(url, init);
   };
-  const { session } = options;
-  const pdsUrl = session?.origin ?? options.pdsUrl;
-  if (pdsUrl === undefined) throw new Error("refused: a cycle needs a session or a PDS URL");
-  const reader = options.state?.reader ?? primed(options.state?.poll, pdsUrl);
+  const { session, sources } = options;
+  const reader = options.state?.reader ?? primed(options.state?.poll, sources);
   const publisher = session === undefined ? undefined : new Publisher(session, VIEW_NSID);
   const rejections = new Map(options.state?.rejections ?? []);
   const errors: string[] = [];
   const t0 = performance.now();
-  const polled = await pollRepos({
+  const polled = await pollSources({
     fetch,
-    pdsUrl,
+    sources,
     collection: CLAIM_NSID,
     ...(options.state?.poll === undefined ? {} : { state: options.state.poll }),
     ...(options.signal === undefined ? {} : { signal: options.signal }),
   });
   for (const e of polled.errors) {
-    errors.push(`poll_${e.stage}_failed${e.did !== undefined && isDid(e.did) ? ` ${e.did}` : ""}`);
+    const did = e.did !== undefined && isDid(e.did) ? ` ${e.did}` : "";
+    errors.push(`poll_${e.stage}_failed${e.source === undefined ? "" : ` ${e.source}`}${did}`);
   }
   const t1 = performance.now();
   const observe = reader.observe(polled.records, {
@@ -111,7 +111,12 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
       now: options.now,
       ...(options.aliasTrust === undefined ? {} : { aliasTrust: options.aliasTrust }),
     }),
-    { staleRepos: polled.stale.filter(isDid), withheld: withheldCount(reader, options.now) },
+    {
+      staleRepos: polled.stale.filter(isDid),
+      withheld: withheldCount(reader, options.now),
+      sources: polled.sources,
+      claimedTwice: polled.claimedTwice,
+    },
   );
   for (const rkey of views.tooLarge) errors.push(`view_too_large ${rkey}`);
   for (const rkey of views.skipped) errors.push(`view_skipped ${rkey}`);
@@ -166,6 +171,8 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
     rejected,
     dangling: observe.dangling,
     stale: polled.stale,
+    sources: polled.sources,
+    claimedTwice: polled.claimedTwice,
     truncated: views.truncated,
     errors,
     ms: { poll: t1 - t0, compute: t2 - t1, publish: t3 - t2 },

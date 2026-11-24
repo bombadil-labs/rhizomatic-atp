@@ -1,4 +1,11 @@
-import { CLAIM_NSID, createSession, type HttpLike, type Session } from "../src/index.js";
+import {
+  CLAIM_NSID,
+  createSession,
+  type HttpLike,
+  type PollState,
+  type Session,
+  type SourcesState,
+} from "../src/index.js";
 
 export const PDS = "https://pds.example";
 export const ME = "did:plc:almanacself";
@@ -22,6 +29,7 @@ export class FakePds {
   readonly repos = new Map<string, Map<string, Held>>();
   readonly revs = new Map<string, number>();
   did = ME;
+  cidPrefix = "bafyfake";
   escape = false;
   pageCap = Infinity;
   readonly sent: {
@@ -38,7 +46,7 @@ export class FakePds {
     const repo = this.repos.get(did) ?? new Map<string, Held>();
     this.repos.set(did, repo);
     const held = {
-      cid: `bafyfake${String(++this.n).replace(/\d/g, (d) => "abcdefghij"[Number(d)] as string)}`,
+      cid: `${this.cidPrefix}${String(++this.n).replace(/\d/g, (d) => "abcdefghij"[Number(d)] as string)}`,
       value,
     };
     repo.set(`${collection}/${rkey}`, held);
@@ -161,3 +169,14 @@ export async function login(pds: FakePds, pdsUrl = PDS): Promise<Session> {
   if (!s.ok) throw new Error(s.message);
   return s.session;
 }
+
+export function wrap(poll: PollState, pinned = true): SourcesState {
+  const dids = pinned ? [...Object.keys(poll.repos), ...Object.keys(poll.failures)] : [];
+  return {
+    collection: poll.collection,
+    sources: { [poll.pdsUrl]: poll },
+    pins: Object.fromEntries([...new Set(dids)].sort().map((did) => [did, poll.pdsUrl])),
+  };
+}
+
+export const inner = (s: SourcesState | undefined): PollState | undefined => s?.sources[PDS];

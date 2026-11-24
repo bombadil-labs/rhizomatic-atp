@@ -108,7 +108,12 @@ describe("no record content can make a cycle fail", () => {
       ["did:plc:boundsbystander", [small]],
     ]);
     const { fetch, puts, deletes } = pds(repos, [OLD_VIEW]);
-    const r = await runCycle({ fetch, session: await login(fetch), now: Date.UTC(2027, 0, 1) });
+    const r = await runCycle({
+      sources: [PDS],
+      fetch,
+      session: await login(fetch),
+      now: Date.UTC(2027, 0, 1),
+    });
     expect(r.errors).toEqual([]);
     expect(deletes).toEqual([rkeyFor("topic:old")]);
     const big = puts.get(rkeyFor("topic:big")) ?? "";
@@ -137,7 +142,12 @@ describe("no record content can make a cycle fail", () => {
       claim("did:plc:boundsbystander", 1, "topic:small", "fine"),
     ]);
     const { fetch, puts, deletes } = pds(repos, [OLD_VIEW]);
-    const r = await runCycle({ fetch, session: await login(fetch), now: Date.UTC(2027, 0, 1) });
+    const r = await runCycle({
+      sources: [PDS],
+      fetch,
+      session: await login(fetch),
+      now: Date.UTC(2027, 0, 1),
+    });
     expect(r.errors).toEqual([`view_too_large ${rkeyFor("topic:crowd")}`]);
     expect(JSON.parse(puts.get(rkeyFor("topic:crowd")) ?? "{}")).toEqual({
       $type: VIEW_NSID,
@@ -157,7 +167,12 @@ describe("no record content can make a cycle fail", () => {
     );
     const repos = new Map([[author, subjects.map((s, n) => claim(author, n, s, "v"))]]);
     const { fetch, puts, deletes } = pds(repos, [OLD_VIEW]);
-    const r = await runCycle({ fetch, session: await login(fetch), now: Date.UTC(2027, 0, 1) });
+    const r = await runCycle({
+      sources: [PDS],
+      fetch,
+      session: await login(fetch),
+      now: Date.UTC(2027, 0, 1),
+    });
     expect(r.errors).toEqual([]);
     const index = puts.get("index") ?? "";
     expect(bytes(index)).toBeLessThanOrEqual(MAX_RECORD_BYTES);

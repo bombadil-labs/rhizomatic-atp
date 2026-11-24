@@ -611,6 +611,7 @@ describe("a hostile PDS that plays secrets back in errors, headers and response 
       try {
         const now = Date.parse("2026-06-01T00:00:00Z");
         const r = await runCycle({
+          sources: [PDS],
           fetch,
           session: s,
           now,

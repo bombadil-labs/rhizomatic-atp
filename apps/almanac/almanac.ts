@@ -333,6 +333,8 @@ export const INDEX_RKEY = "index";
 export interface IndexFacts {
   readonly staleRepos: readonly string[];
   readonly withheld: number;
+  readonly sources: readonly { readonly url: string; readonly status: string }[];
+  readonly claimedTwice: readonly string[];
 }
 
 export interface ViewReport {
@@ -400,7 +402,8 @@ function indexRecord(
   capped: number,
 ): string {
   const stale = facts === undefined ? [] : [...facts.staleRepos].sort(cmp);
-  const build = (n: number, s: number): Json => ({
+  const twice = facts === undefined ? [] : [...facts.claimedTwice].sort(cmp);
+  const build = (n: number, s: number, c: number): Json => ({
     $type: VIEW_NSID,
     kind: "index",
     subjects: index.slice(0, n),
@@ -408,16 +411,22 @@ function indexRecord(
     ...(facts === undefined
       ? {}
       : {
+          sources: facts.sources.map(({ url, status }) => ({ url, status })),
           staleRepos: stale.slice(0, s),
           ...(s < stale.length ? { staleReposTruncated: stale.length - s } : {}),
+          claimedTwice: twice.slice(0, c),
+          ...(c < twice.length ? { claimedTwiceTruncated: twice.length - c } : {}),
           withheld: facts.withheld,
         }),
   });
-  const fits = (n: number, s: number) => tryEncode(build(n, s), maxBytes) !== undefined;
-  if (fits(index.length, stale.length)) return encodeRecord(build(index.length, stale.length));
-  const s = fits(0, stale.length) ? stale.length : largest(stale.length, (k) => fits(0, k));
-  const n = largest(index.length, (k) => fits(k, s));
-  return encodeRecord(build(n, s));
+  const fits = (n: number, s: number, c: number) =>
+    tryEncode(build(n, s, c), maxBytes) !== undefined;
+  const all = [index.length, stale.length, twice.length] as const;
+  if (fits(...all)) return encodeRecord(build(...all));
+  const s = fits(0, stale.length, 0) ? stale.length : largest(stale.length, (k) => fits(0, k, 0));
+  const c = fits(0, s, twice.length) ? twice.length : largest(twice.length, (k) => fits(0, s, k));
+  const n = largest(index.length, (k) => fits(k, s, c));
+  return encodeRecord(build(n, s, c));
 }
 
 export const MAX_SUBJECTS = PUBLISH_BOUNDS.records - 1;

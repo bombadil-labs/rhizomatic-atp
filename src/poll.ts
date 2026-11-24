@@ -4,6 +4,7 @@ export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
 export interface PollError {
   readonly stage: "state" | "listRepos" | "listRecords";
+  readonly source?: string;
   readonly did?: string;
   readonly message: string;
 }
@@ -28,9 +29,9 @@ export interface PollState {
 
 export const MAX_BACKOFF_CYCLES = 32;
 
-const isMap = (v: unknown): v is Record<string, unknown> =>
+export const isMap = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
-const isText = (v: unknown): v is string => typeof v === "string" && v !== "";
+export const isText = (v: unknown): v is string => typeof v === "string" && v !== "";
 const isCount = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
 
 export const MAX_FAILURES = 1_000_000;
@@ -108,6 +109,7 @@ export interface PollResult {
   readonly records: readonly FetchedRecord[];
   readonly errors: readonly PollError[];
   readonly complete: boolean;
+  readonly listed: readonly string[];
   readonly fresh: readonly string[];
   readonly stale: readonly string[];
   readonly halted?: "rate_limited" | "stopped";
@@ -431,6 +433,7 @@ export async function pollRepos(options: PollOptions): Promise<PollResult> {
     records: [...fresh].sort().flatMap((did) => repos.get(did)?.records ?? []),
     errors,
     complete: enumerated,
+    listed: [...entries.keys()].sort(),
     fresh: [...fresh].sort(),
     stale: [...stale].sort(),
     ...(halted === undefined ? {} : { halted }),
