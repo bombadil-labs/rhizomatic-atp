@@ -2,7 +2,9 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { TestNetworkNoAppView } from "@atproto/dev-env";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { TestNetworkNoAppView, TestPds, mockNetworkUtilities } from "@atproto/dev-env";
 import {
   CLAIM_NSID,
   VIEW_NSID,
@@ -54,24 +56,45 @@ interface Raw {
   readonly body: Record<string, unknown>;
 }
 
-export class LocalPds {
+export class LocalNet {
   private state: CycleState | undefined;
   private faults: Fault[] = [];
-  private readonly passwords = new Map<string, string>();
+  readonly one: LocalPds;
+  readonly two: LocalPds;
   private constructor(
     private readonly net: TestNetworkNoAppView,
+    private readonly second: TestPds,
+    private readonly appview: Server,
     private readonly dir: string,
-    readonly url: string,
-  ) {}
+    readonly forwarded: string[],
+  ) {
+    this.one = new LocalPds(net.pds.url, this.fetch);
+    this.two = new LocalPds(second.url, this.fetch);
+  }
 
-  static async start(): Promise<LocalPds> {
+  static async start(): Promise<LocalNet> {
     const dir = mkdtempSync(join(tmpdir(), "rhizomatic-atp-rehearsal-"));
+    const forwarded: string[] = [];
+    const appview = createServer((req, res) => {
+      const u = new URL(req.url ?? "/", "http://appview.invalid");
+      const auth = req.headers.authorization === undefined ? "absent" : "present";
+      const keys = [...u.searchParams.keys()].join(",");
+      forwarded.push(`${req.method} ${u.pathname} ${keys}; authorization ${auth}`);
+      res.destroy();
+    });
     const before = process.env.TMPDIR;
     process.env.TMPDIR = dir;
+    let net: TestNetworkNoAppView | undefined;
     try {
-      const net = await TestNetworkNoAppView.create({});
-      return new LocalPds(net, dir, net.pds.url);
+      await new Promise<void>((ok) => appview.listen(0, "127.0.0.1", ok));
+      const bskyAppViewUrl = `http://127.0.0.1:${(appview.address() as AddressInfo).port}`;
+      net = await TestNetworkNoAppView.create({ pds: { bskyAppViewUrl } });
+      const second = await TestPds.create({ didPlcUrl: net.plc.url, bskyAppViewUrl });
+      mockNetworkUtilities(second);
+      return new LocalNet(net, second, appview, dir, forwarded);
     } catch (e) {
+      await net?.close();
+      appview.close();
       rmSync(dir, { recursive: true, force: true });
       throw e;
     } finally {
@@ -82,10 +105,16 @@ export class LocalPds {
 
   async stop(): Promise<void> {
     try {
+      await this.second.close();
       await this.net.close();
     } finally {
+      this.appview.close();
       rmSync(this.dir, { recursive: true, force: true });
     }
+  }
+
+  get sources(): string[] {
+    return [this.one.url, this.two.url];
   }
 
   readonly fetch: HttpLike = (url, init) => {
@@ -104,9 +133,46 @@ export class LocalPds {
     });
   }
 
+  file(name: string): string {
+    return join(this.dir, name);
+  }
+
+  label(url: string): "one" | "two" {
+    return new URL(url).origin === new URL(this.one.url).origin ? "one" : "two";
+  }
+
+  async cycle(almanac: Agent): Promise<{ cycle: CycleResult; origins: Origins }> {
+    const origins: Record<string, Record<string, number>> = {};
+    const counted: HttpLike = (url, init) => {
+      const method = new URL(url).pathname.replace(/^.*\./, "");
+      const counts = (origins[this.label(url)] ??= {});
+      counts[method] = (counts[method] ?? 0) + 1;
+      return this.fetch(url, init);
+    };
+    const cycle = await runCycle({
+      fetch: counted,
+      session: almanac.session,
+      sources: this.sources,
+      now: Date.now(),
+      ...(this.state === undefined ? {} : { state: this.state }),
+    });
+    this.state = cycle.state;
+    return { cycle, origins };
+  }
+}
+
+export type Origins = { readonly [label: string]: { readonly [method: string]: number } };
+
+export class LocalPds {
+  private readonly passwords = new Map<string, string>();
+  constructor(
+    readonly url: string,
+    private readonly fetch: HttpLike,
+  ) {}
+
   private async raw(nsid: string, params: object, auth?: Session): Promise<Raw> {
-    const post = auth !== undefined || nsid.startsWith("com.atproto.server.");
-    const url = new URL(`/xrpc/${nsid}`, auth?.origin ?? this.url);
+    const post = !/\.(get|list)[A-Z]\w*$/.test(nsid);
+    const url = new URL(`/xrpc/${nsid}`, this.url);
     if (!post) url.search = new URLSearchParams(params as Record<string, string>).toString();
     const headers: Record<string, string> = {};
     if (post) headers["content-type"] = "application/json";
@@ -155,10 +221,6 @@ export class LocalPds {
   login(handle: string, fetch: HttpLike = this.fetch): Promise<SessionResult> {
     const password = this.passwords.get(handle) ?? "";
     return createSession({ fetch, pdsUrl: this.url, identifier: handle, password });
-  }
-
-  file(name: string): string {
-    return join(this.dir, name);
   }
 
   async create(agent: Agent, record: Record<string, unknown>): Promise<Written> {
@@ -224,13 +286,18 @@ export class LocalPds {
     return typeof entry?.rev === "string" && TID.test(entry.rev) ? entry.rev : undefined;
   }
 
-  async getRecord(repo: string, collection: string, rkey: string, cid?: string): Promise<Fetched> {
-    const r = await this.raw("com.atproto.repo.getRecord", {
-      repo,
-      collection,
-      rkey,
-      ...(cid === undefined ? {} : { cid }),
-    });
+  async getRecord(
+    repo: string,
+    collection: string,
+    rkey: string,
+    cid?: string,
+    auth?: Session,
+  ): Promise<Fetched> {
+    const r = await this.raw(
+      "com.atproto.repo.getRecord",
+      { repo, collection, rkey, ...(cid === undefined ? {} : { cid }) },
+      auth,
+    );
     return this.fetched(r);
   }
 
@@ -279,18 +346,6 @@ export class LocalPds {
     const r = await this.getRecord(almanac.did, VIEW_NSID, INDEX_RKEY);
     return r.json === undefined ? undefined : (JSON.parse(r.json) as IndexRecord);
   }
-
-  async cycle(almanac: Agent): Promise<CycleResult> {
-    const result = await runCycle({
-      fetch: this.fetch,
-      session: almanac.session,
-      sources: [this.url],
-      now: Date.now(),
-      ...(this.state === undefined ? {} : { state: this.state }),
-    });
-    this.state = result.state;
-    return result;
-  }
 }
 
 export interface ViewAnswer {
@@ -319,6 +374,8 @@ export interface ViewRecord {
 
 export interface IndexRecord {
   readonly subjects: readonly { readonly subject: string; readonly rkey: string }[];
+  readonly sources: readonly { readonly url: string; readonly status: string }[];
+  readonly claimedTwice: readonly string[];
   readonly staleRepos: readonly string[];
   readonly withheld: number;
 }
@@ -336,6 +393,7 @@ export const SUBJECTS = {
   pond: "topic:pond",
   meadow: "topic:meadow",
   ghost: "topic:ghost",
+  ford: "topic:ford",
 } as const;
 
 export const FOREIGN_NSID = "pub.example.note";
@@ -343,6 +401,7 @@ export const FOREIGN_NSID = "pub.example.note";
 export interface Step {
   readonly name: string;
   readonly cycle: CycleResult;
+  readonly origins: Origins;
   readonly visibleMs?: number;
   readonly index?: IndexRecord;
 }
@@ -354,6 +413,9 @@ export interface Rehearsal {
   readonly steps: { readonly [name: string]: Step };
   readonly views: { readonly [name: string]: ViewRecord | undefined };
   readonly fetched: { readonly [name: string]: Fetched };
+  readonly forwarded: readonly string[];
+  readonly sources: readonly string[];
+  readonly homes: { readonly [name: string]: "one" | "two" | "both" | "none" };
   readonly published: { readonly [name: string]: string };
   readonly deltas: {
     readonly afterFirst: number;
@@ -370,6 +432,7 @@ export interface ServeCycle {
 
 export interface ServeRehearsal {
   readonly keeper: string;
+  readonly keeperHome: string;
   readonly seeds: readonly {
     readonly subject: string;
     readonly key: string;
@@ -389,7 +452,8 @@ const SEEDS = [
   { subject: "topic:rehearsal-harbor", key: "berths", value: "12 (fictional)" },
 ];
 
-async function serve(pds: LocalPds, log: (line: string) => void): Promise<ServeRehearsal> {
+async function serve(net: LocalNet, log: (line: string) => void): Promise<ServeRehearsal> {
+  const pds = net.two;
   const keeper = await pds.account("keeper");
   const seeded: SeedResult[] = [];
   const seedWrites: number[] = [];
@@ -397,7 +461,7 @@ async function serve(pds: LocalPds, log: (line: string) => void): Promise<ServeR
     let writes = 0;
     const counting: HttpLike = (url, init) => {
       if (/(put|create)Record$/.test(new URL(url).pathname)) writes++;
-      return pds.fetch(url, init);
+      return net.fetch(url, init);
     };
     seeded.push(await writeSeeds(counting, keeper.session, SEEDS, Date.now() + offset));
     seedWrites.push(writes);
@@ -413,20 +477,20 @@ async function serve(pds: LocalPds, log: (line: string) => void): Promise<ServeR
     if (path.endsWith("putRecord") && auths.length < 2) {
       auths.push(String((init?.headers as Record<string, string>).authorization));
     }
-    const res = await pds.fetch(url, init);
+    const res = await net.fetch(url, init);
     if (path.endsWith("refreshSession") && res.ok) {
       renewed = String(((await res.clone().json()) as { accessJwt?: unknown }).accessJwt);
     }
     return res;
   };
-  const statePath = pds.file("serve-state.json");
+  const statePath = net.file("serve-state.json");
   const lines: string[] = [];
   const loop = async (cycles: number) => {
     const out: ServeCycle[] = [];
     const stop = new AbortController();
     await serveLoop({
       fetch: rateLimit(watched, 5, () => t, sleep),
-      sources: [pds.url],
+      sources: net.sources,
       login: (f) => pds.login(keeper.handle, f),
       intervalMs: 60_000,
       now: () => t,
@@ -442,12 +506,12 @@ async function serve(pds: LocalPds, log: (line: string) => void): Promise<ServeR
         out.push({ code, result });
         if (out.length >= cycles) stop.abort();
       },
-      ...(existsSync(statePath) ? { poll: loadState(statePath, [pds.url]) as SourcesState } : {}),
+      ...(existsSync(statePath) ? { poll: loadState(statePath, net.sources) as SourcesState } : {}),
     });
     return out;
   };
   let expiredOnce = false;
-  const first = await pds.withFault(
+  const first = await net.withFault(
     (u) => {
       if (expiredOnce || !u.pathname.endsWith("putRecord")) return undefined;
       expiredOnce = true;
@@ -464,6 +528,7 @@ async function serve(pds: LocalPds, log: (line: string) => void): Promise<ServeR
   for (const { subject } of SEEDS) views[subject] = await pds.view(keeper, subject);
   return {
     keeper: keeper.did,
+    keeperHome: (await homes(net, { keeper })).keeper as string,
     seeds: SEEDS,
     seeded,
     seedWrites,
@@ -476,13 +541,22 @@ async function serve(pds: LocalPds, log: (line: string) => void): Promise<ServeR
 }
 
 export async function rehearse(log: (line: string) => void = () => {}): Promise<Rehearsal> {
-  const pds = await LocalPds.start();
+  const net = await LocalNet.start();
   try {
-    const main = await run(pds, log);
-    return { ...main, serve: await serve(pds, log) };
+    const main = await run(net, log);
+    return { ...main, serve: await serve(net, log) };
   } finally {
-    await pds.stop();
+    await net.stop();
   }
+}
+
+async function homes(net: LocalNet, agents: { readonly [name: string]: Agent }) {
+  const out: Record<string, "one" | "two" | "both" | "none"> = {};
+  for (const [name, a] of Object.entries(agents)) {
+    const on = [await net.one.listedRev(a.did), await net.two.listedRev(a.did)];
+    out[name] = on.every(Boolean) ? "both" : on[0] ? "one" : on[1] ? "two" : "none";
+  }
+  return out;
 }
 
 const fail = (status: number, error: string) =>
@@ -491,12 +565,13 @@ const fail = (status: number, error: string) =>
     headers: { "content-type": "application/json" },
   });
 
-async function run(pds: LocalPds, log: (line: string) => void): Promise<Rehearsal> {
-  const ada = await pds.account("ada");
-  const bo = await pds.account("bram");
-  const cy = await pds.account("cora");
-  const dana = await pds.account("dana");
-  const almanac = await pds.account("almanac");
+async function run(net: LocalNet, log: (line: string) => void): Promise<Rehearsal> {
+  const { one, two } = net;
+  const ada = await one.account("ada");
+  const bo = await one.account("bram");
+  const cy = await one.account("cora");
+  const dana = await two.account("dana");
+  const almanac = await two.account("almanac");
   const base = Date.now() - 3_600_000;
   const at = (minutes: number) => new Date(base + minutes * 60_000).toISOString();
   const writes: Record<string, Written> = {};
@@ -511,26 +586,27 @@ async function run(pds: LocalPds, log: (line: string) => void): Promise<Rehearsa
     createdAt: at(minute),
   });
   const step = async (name: string, after?: Written, check?: [string, string, string]) => {
-    const cycle = await pds.cycle(almanac);
+    const { cycle, origins } = await net.cycle(almanac);
     let visibleMs: number | undefined;
     if (after !== undefined && check !== undefined) {
       const [subject, key, value] = check;
-      const answer = keyOf(await pds.view(almanac, subject), key).latest?.value;
+      const answer = keyOf(await two.view(almanac, subject), key).latest?.value;
       if (answer !== value)
         throw new Error(`${name}: ${subject} ${key} is ${answer}, not ${value}`);
       visibleMs = performance.now() - after.at;
     }
-    const index = await pds.index(almanac);
+    const index = await two.index(almanac);
     steps[name] = {
       name,
       cycle,
+      origins,
       ...(visibleMs === undefined ? {} : { visibleMs }),
       ...(index === undefined ? {} : { index }),
     };
     const p = cycle.publish;
     log(
       `${name}: puts ${p?.writes.put.length ?? 0}, deletes ${p?.writes.delete.length ?? 0}, ` +
-        `requests ${JSON.stringify(cycle.requests)}, poll ${cycle.ms.poll.toFixed(0)} ms, ` +
+        `requests ${JSON.stringify(origins)}, poll ${cycle.ms.poll.toFixed(0)} ms, ` +
         `compute ${cycle.ms.compute.toFixed(0)} ms, publish ${cycle.ms.publish.toFixed(0)} ms` +
         (visibleMs === undefined ? "" : `, write to visible ${visibleMs.toFixed(0)} ms`),
     );
@@ -539,44 +615,44 @@ async function run(pds: LocalPds, log: (line: string) => void): Promise<Rehearsa
       log(`  rejected ${JSON.stringify(r.uri)}: ${JSON.stringify(r.reason)}`);
   };
   const snapshot = async (name: string, subject: string) => {
-    views[name] = await pds.view(almanac, subject);
-    const r = await pds.getRecord(almanac.did, VIEW_NSID, rkeyFor(subject));
+    views[name] = await two.view(almanac, subject);
+    const r = await two.getRecord(almanac.did, VIEW_NSID, rkeyFor(subject));
     if (r.json !== undefined) published[name] = r.json;
   };
 
-  writes.ghost = await pds.put(almanac, VIEW_NSID, rkeyFor(SUBJECTS.ghost), {
+  writes.ghost = await two.put(almanac, VIEW_NSID, rkeyFor(SUBJECTS.ghost), {
     kind: "subject",
     subject: SUBJECTS.ghost,
     aliasing: false,
     keys: [],
   });
-  writes.foreign = await pds.put(almanac, FOREIGN_NSID, rkeyFor(SUBJECTS.ghost), {
+  writes.foreign = await two.put(almanac, FOREIGN_NSID, rkeyFor(SUBJECTS.ghost), {
     text: "not the almanac's view",
   });
-  writes.river = await pds.create(ada, claim(SUBJECTS.river, "depth", "3 m", 0));
-  const listedRev = await pds.listedRev(ada.did);
+  writes.river = await one.create(ada, claim(SUBJECTS.river, "depth", "3 m", 0));
+  const listedRev = await one.listedRev(ada.did);
   const revOnWrite = {
     ...(writes.river.commitRev === undefined ? {} : { commitRev: writes.river.commitRev }),
     ...(listedRev === undefined ? {} : { listedRev }),
   };
-  writes.bridgeAda = await pds.create(ada, claim(SUBJECTS.bridge, "color", "red", 1));
-  writes.bridgeBo = await pds.create(bo, claim(SUBJECTS.bridge, "color", "blue", 2));
-  writes.modelSelf = await pds.create(cy, claim(cy.did, "model", "opus", 3));
-  writes.modelOther = await pds.create(bo, claim(cy.did, "model", "sonnet", 4));
-  writes.lake = await pds.create(ada, claim(SUBJECTS.lake, "area", "10 km2", 5));
-  writes.correction = await pds.create(cy, {
+  writes.bridgeAda = await one.create(ada, claim(SUBJECTS.bridge, "color", "red", 1));
+  writes.bridgeBo = await one.create(bo, claim(SUBJECTS.bridge, "color", "blue", 2));
+  writes.modelSelf = await one.create(cy, claim(cy.did, "model", "opus", 3));
+  writes.modelOther = await one.create(bo, claim(cy.did, "model", "sonnet", 4));
+  writes.lake = await one.create(ada, claim(SUBJECTS.lake, "area", "10 km2", 5));
+  writes.correction = await one.create(cy, {
     ...claim(SUBJECTS.lake, "area", "12 km2", 6),
     negates: { uri: writes.lake.uri, cid: writes.lake.cid },
   });
-  writes.pond = await pds.create(cy, claim(SUBJECTS.pond, "depth", "1 m", 6));
-  writes.aboutDana = await pds.create(ada, claim(dana.did, "model", "withheld-value", 6));
+  writes.pond = await one.create(cy, claim(SUBJECTS.pond, "depth", "1 m", 6));
+  writes.aboutDana = await one.create(ada, claim(dana.did, "model", "withheld-value", 6));
 
-  await pds.withFault(
+  await net.withFault(
     (u) =>
       u.pathname.endsWith("com.atproto.sync.listRepos") ? fail(500, "Unavailable") : undefined,
     () => step("cycle 0: cold start, listing fails"),
   );
-  fetched.ghostAfter0 = await pds.getRecord(almanac.did, VIEW_NSID, rkeyFor(SUBJECTS.ghost));
+  fetched.ghostAfter0 = await two.getRecord(almanac.did, VIEW_NSID, rkeyFor(SUBJECTS.ghost));
 
   await step("cycle 1: first read", writes.correction, [SUBJECTS.lake, "area", "12 km2"]);
   const firstSet = [...(steps["cycle 1: first read"] as Step).cycle.state.reader.set];
@@ -597,27 +673,27 @@ async function run(pds: LocalPds, log: (line: string) => void): Promise<Rehearsa
   ] as const) {
     await snapshot(name, subject);
   }
-  fetched.ghostAfter1 = await pds.getRecord(almanac.did, VIEW_NSID, rkeyFor(SUBJECTS.ghost));
-  fetched.foreignAfter1 = await pds.getRecord(almanac.did, FOREIGN_NSID, rkeyFor(SUBJECTS.ghost));
+  fetched.ghostAfter1 = await two.getRecord(almanac.did, VIEW_NSID, rkeyFor(SUBJECTS.ghost));
+  fetched.foreignAfter1 = await two.getRecord(almanac.did, FOREIGN_NSID, rkeyFor(SUBJECTS.ghost));
 
   await step("cycle 2: quiet");
   await step("cycle 2b: quiet");
 
-  await pds.remove(cy, writes.correction.rkey);
-  await pds.remove(cy, writes.pond.rkey);
+  await one.remove(cy, writes.correction.rkey);
+  await one.remove(cy, writes.pond.rkey);
   const deleted = { ...writes.correction, at: performance.now() };
   await step("cycle 3: correction and pond deleted", deleted, [SUBJECTS.lake, "area", "10 km2"]);
   await snapshot("lake 3", SUBJECTS.lake);
   await snapshot("river 3", SUBJECTS.river);
   await snapshot("pond 3", SUBJECTS.pond);
-  fetched.deletedByCid = await pds.getRecord(
+  fetched.deletedByCid = await one.getRecord(
     cy.did,
     CLAIM_NSID,
     writes.correction.rkey,
     writes.correction.cid,
   );
 
-  writes.riverNew = await pds.put(
+  writes.riverNew = await one.put(
     ada,
     CLAIM_NSID,
     writes.river.rkey,
@@ -625,20 +701,20 @@ async function run(pds: LocalPds, log: (line: string) => void): Promise<Rehearsa
   );
   await step("cycle 4: claim replaced in place", writes.riverNew, [SUBJECTS.river, "depth", "4 m"]);
   await snapshot("river 4", SUBJECTS.river);
-  fetched.oldByCid = await pds.getRecord(ada.did, CLAIM_NSID, writes.river.rkey, writes.river.cid);
-  fetched.newByCid = await pds.getRecord(
+  fetched.oldByCid = await one.getRecord(ada.did, CLAIM_NSID, writes.river.rkey, writes.river.cid);
+  fetched.newByCid = await one.getRecord(
     ada.did,
     CLAIM_NSID,
     writes.river.rkey,
     writes.riverNew.cid,
   );
-  fetched.oldBlock = await pds.getBlocks(ada.did, writes.river.cid);
+  fetched.oldBlock = await one.getBlocks(ada.did, writes.river.cid);
 
-  writes.extraField = await pds.create(bo, {
+  writes.extraField = await one.create(bo, {
     ...claim(SUBJECTS.river, "depth", "9 m", 8),
     mood: "sure",
   });
-  writes.badDate = await pds.create(cy, {
+  writes.badDate = await one.create(cy, {
     ...claim(SUBJECTS.bridge, "color", "green", 9),
     createdAt: "last tuesday",
   });
@@ -646,12 +722,12 @@ async function run(pds: LocalPds, log: (line: string) => void): Promise<Rehearsa
   await snapshot("river 5", SUBJECTS.river);
   await snapshot("bridge 5", SUBJECTS.bridge);
 
-  writes.meadow = await pds.create(bo, claim(SUBJECTS.meadow, "grass", "tall", 10));
+  writes.meadow = await one.create(bo, claim(SUBJECTS.meadow, "grass", "tall", 10));
   const boRead = (u: URL) =>
     u.pathname.endsWith("com.atproto.repo.listRecords") && u.searchParams.get("repo") === bo.did
       ? fail(500, "Unavailable")
       : undefined;
-  await pds.withFault(boRead, () => step("cycle 6: one repository read fails"));
+  await net.withFault(boRead, () => step("cycle 6: one repository read fails"));
   await snapshot("bridge 6", SUBJECTS.bridge);
   await snapshot("river 6", SUBJECTS.river);
   await snapshot("meadow 6", SUBJECTS.meadow);
@@ -663,17 +739,63 @@ async function run(pds: LocalPds, log: (line: string) => void): Promise<Rehearsa
   ]);
   await snapshot("bridge 8", SUBJECTS.bridge);
 
-  writes.danaOwn = await pds.create(dana, claim("topic:hello", "greeting", "hi", 11));
+  writes.danaOwn = await two.create(dana, claim("topic:hello", "greeting", "hi", 11));
   await step("cycle 9: the subject writes a claim", writes.danaOwn, [
     dana.did,
     "model",
     "withheld-value",
   ]);
-  await pds.remove(dana, writes.danaOwn.rkey);
+  await two.remove(dana, writes.danaOwn.rkey);
   await step("cycle 10: the subject deletes its claim");
   await snapshot("dana 10", dana.did);
   await step("cycle 11: quiet after a publish");
   await step("cycle 12: quiet");
+
+  writes.fordAda = await one.create(ada, claim(SUBJECTS.ford, "depth", "shallow", 12));
+  writes.fordDana = await two.create(dana, claim(SUBJECTS.ford, "depth", "deep", 13));
+  await step("cycle 13: claims on both PDSes", writes.fordDana, [SUBJECTS.ford, "depth", "deep"]);
+  await snapshot("ford 13", SUBJECTS.ford);
+  writes.fordNegation = await one.create(ada, {
+    ...claim(SUBJECTS.ford, "depth", "shallow", 11),
+    negates: { uri: writes.fordDana.uri, cid: writes.fordDana.cid },
+  });
+  await step("cycle 14: a negation on PDS one corrects a claim on PDS two", writes.fordNegation, [
+    SUBJECTS.ford,
+    "depth",
+    "shallow",
+  ]);
+  await snapshot("ford 14", SUBJECTS.ford);
+  await one.remove(ada, writes.fordNegation.rkey);
+  await step(
+    "cycle 15: the negation is deleted",
+    { ...writes.fordNegation, at: performance.now() },
+    [SUBJECTS.ford, "depth", "deep"],
+  );
+  await snapshot("ford 15", SUBJECTS.ford);
+  await snapshot("dana 15", dana.did);
+
+  await two.remove(dana, writes.fordDana.rkey);
+  const oneListing = (u: URL) =>
+    net.label(u.href) === "one" && u.pathname.endsWith("com.atproto.sync.listRepos")
+      ? fail(500, "Unavailable")
+      : undefined;
+  await net.withFault(oneListing, () => step("cycle 16: PDS one stops answering its listing"));
+  await snapshot("ford 16", SUBJECTS.ford);
+  await snapshot("dana 16", dana.did);
+  await step("cycle 17: PDS one answers again", { ...writes.fordDana, at: performance.now() }, [
+    SUBJECTS.ford,
+    "depth",
+    "shallow",
+  ]);
+  await snapshot("ford 17", SUBJECTS.ford);
+  await snapshot("dana 17", dana.did);
+  await step("cycle 18: quiet after a publish");
+  await step("cycle 19: quiet");
+
+  const viewAt = [almanac.did, VIEW_NSID, INDEX_RKEY] as const;
+  fetched.crossAskedOfOne = await one.getRecord(...viewAt, undefined, ada.session);
+  fetched.crossAskedOfOneAnonymous = await one.getRecord(...viewAt);
+  fetched.crossAskedOfTwo = await two.getRecord(...viewAt);
 
   return {
     dids: { ada: ada.did, bo: bo.did, cy: cy.did, dana: dana.did, almanac: almanac.did },
@@ -682,6 +804,9 @@ async function run(pds: LocalPds, log: (line: string) => void): Promise<Rehearsa
     steps,
     views,
     fetched,
+    forwarded: [...net.forwarded],
+    sources: net.sources,
+    homes: await homes(net, { ada, bo, cy, dana, almanac }),
     published,
     deltas,
   };

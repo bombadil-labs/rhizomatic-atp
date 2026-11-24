@@ -56,7 +56,8 @@ export const isSourcesState = (v: unknown): v is SourcesState =>
     ([url, s]) => isPollState(s) && s.pdsUrl === url && s.collection === v.collection,
   ) &&
   Object.entries(v.pins).every(
-    ([did, url]) => isDid(did) && typeof url === "string" && Object.hasOwn(v.sources as object, url),
+    ([did, url]) =>
+      isDid(did) && typeof url === "string" && Object.hasOwn(v.sources as object, url),
   );
 
 export function boundTo(state: SourcesState, sources: readonly string[], collection: string) {
@@ -66,9 +67,7 @@ export function boundTo(state: SourcesState, sources: readonly string[], collect
 }
 
 export const pinnedRecords = (state: SourcesState): FetchedRecord[] =>
-  Object.entries(state.pins).flatMap(
-    ([did, url]) => state.sources[url]?.repos[did]?.records ?? [],
-  );
+  Object.entries(state.pins).flatMap(([did, url]) => state.sources[url]?.repos[did]?.records ?? []);
 
 function statusOf(r: PollResult | undefined): string {
   if (r === undefined) return "not_polled";
@@ -129,8 +128,7 @@ export async function pollSources(options: SourcesOptions): Promise<SourcesResul
     ),
     pins: Object.fromEntries([...pins].sort(([a], [b]) => (a < b ? -1 : 1))),
   };
-  const halted =
-    options.signal?.aborted === true ? "stopped" : all.find((r) => r.halted)?.halted;
+  const halted = options.signal?.aborted === true ? "stopped" : all.find((r) => r.halted)?.halted;
   return {
     records: fresh.sort().flatMap((did) => {
       const url = pins.get(did) as string;
