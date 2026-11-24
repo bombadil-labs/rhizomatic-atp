@@ -38,9 +38,9 @@ export function parseSeeds(
       return { ok: false, reason: `seed ${i}: an object with subject, key, value and source only` };
     }
     const record = { $type: CLAIM_NSID, ...(item as Record<string, string>) };
-    const checked = validateClaim({ ...record, createdAt: msToDatetime(0) });
+    const checked = validateClaim({ ...record, createdAt: msToDatetime(0) }, "seed.");
     if (!checked.ok) return { ok: false, reason: `seed ${i}: ${checked.reason}` };
-    const rkey = seedRkey(checked.value.subject, checked.value.key);
+    const rkey = seedRkey(checked.value.record.subject, checked.value.record.key);
     if (rkeys.has(rkey))
       return { ok: false, reason: `seed ${i}: a second seed for one subject and key` };
     rkeys.add(rkey);
@@ -107,7 +107,7 @@ export async function writeSeeds(
         out.occupied.push(rkey);
         continue;
       }
-      if (validateClaim(old.value).ok && encodeWithout(old.value) === encodeRecord(record)) {
+      if (validateClaim(old.value, rkey).ok && encodeWithout(old.value) === encodeRecord(record)) {
         out.unchanged.push(rkey);
         continue;
       }

@@ -27,6 +27,7 @@ import {
   type AtReader,
   type AtValue,
   type SourceStatus,
+  type TimeFrom,
 } from "../../src/index.js";
 
 export const ALIAS_KEY = "alias";
@@ -49,6 +50,7 @@ export interface ClaimLine {
   readonly uri: string;
   readonly cid: string;
   readonly createdAt: string;
+  readonly timeFrom: TimeFrom;
   readonly negated: boolean;
   readonly negatedBy: readonly string[];
   readonly source: SourceStatus;
@@ -216,6 +218,7 @@ function keyView(read: Read, key: string, spellings: readonly string[]): KeyView
         uri: claim.uri,
         cid: claim.cid,
         createdAt: msToDatetime(claim.at),
+        timeFrom: claim.timeFrom,
         negated: entry.negated,
         negatedBy: [...new Set(by)].sort(cmp),
         source: reader.statusOf(claim),

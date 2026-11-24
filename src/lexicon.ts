@@ -24,7 +24,15 @@ export interface ClaimRecord {
   readonly value: string;
   readonly negates?: StrongRef;
   readonly source?: string;
-  readonly createdAt: string;
+  readonly createdAt?: string;
+}
+
+export type TimeFrom = "record" | "key";
+
+export interface DatedClaim {
+  readonly record: ClaimRecord;
+  readonly at: number;
+  readonly timeFrom: TimeFrom;
 }
 
 export interface FetchedRecord {
@@ -111,6 +119,16 @@ export function datetimeMs(s: string): number | undefined {
 
 export const msToDatetime = (ms: number): string => new Date(ms).toISOString();
 
+const S32 = "234567abcdefghijklmnopqrstuvwxyz";
+const TID = /^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/;
+
+export function tidMs(rkey: string): number | undefined {
+  if (!TID.test(rkey)) return undefined;
+  let us = 0n;
+  for (const c of rkey.slice(0, 11)) us = us * 32n + BigInt(S32.indexOf(c));
+  return Number(us / 1000n);
+}
+
 const utf8Length = (s: string): number => new TextEncoder().encode(s).length;
 const fail = (reason: string): { ok: false; reason: string } => ({ ok: false, reason });
 
@@ -164,7 +182,7 @@ function checkRef(v: unknown): Checked<StrongRef> {
   return { ok: true, value: { uri: v.uri, cid: cid.value } };
 }
 
-export function validateClaim(value: unknown): Checked<ClaimRecord> {
+export function validateClaim(value: unknown, rkey: string): Checked<DatedClaim> {
   if (!isPlainObject(value)) return fail("record must be an object");
   for (const k of Object.keys(value)) if (!RECORD_FIELDS.has(k)) return fail(`unknown field ${k}`);
   if (value.$type !== CLAIM_NSID) return fail(`$type must be ${CLAIM_NSID}`);
@@ -179,10 +197,26 @@ export function validateClaim(value: unknown): Checked<ClaimRecord> {
   const val = boundedString(value.value, "value", LIMITS.value);
   if (typeof val !== "string") return fail(val.reason);
   const createdAt = value.createdAt;
-  if (typeof createdAt !== "string" || datetimeMs(createdAt) === undefined) {
-    return fail("createdAt must be an AT Protocol datetime string, such as 2026-11-22T10:00:00Z");
+  const dated = "createdAt" in value;
+  const at = !dated
+    ? tidMs(rkey)
+    : typeof createdAt === "string"
+      ? datetimeMs(createdAt)
+      : undefined;
+  if (at === undefined) {
+    return fail(
+      dated
+        ? "createdAt must be an AT Protocol datetime string, such as 2026-11-22T10:00:00Z"
+        : "no createdAt, and the record key is not a TID",
+    );
   }
-  let claim: ClaimRecord = { $type: CLAIM_NSID, subject, key, value: val, createdAt };
+  let claim: ClaimRecord = {
+    $type: CLAIM_NSID,
+    subject,
+    key,
+    value: val,
+    ...(dated ? { createdAt: createdAt as string } : {}),
+  };
   if ("source" in value) {
     const source = boundedString(value.source, "source", LIMITS.source);
     if (typeof source !== "string") return fail(source.reason);
@@ -194,5 +228,5 @@ export function validateClaim(value: unknown): Checked<ClaimRecord> {
     if (!ref.ok) return ref;
     claim = { ...claim, negates: ref.value };
   }
-  return { ok: true, value: claim };
+  return { ok: true, value: { record: claim, at, timeFrom: dated ? "record" : "key" } };
 }

@@ -2,13 +2,13 @@ import { makeDelta, type Delta, type Pointer } from "@bombadil/rhizomatic";
 import {
   CLAIM_NSID,
   checkCid,
-  datetimeMs,
   parseAtUri,
   validateClaim,
   type Checked,
   type ClaimRecord,
   type FetchedRecord,
   type StrongRef,
+  type TimeFrom,
 } from "./lexicon.js";
 
 export const ROLES = {
@@ -30,6 +30,7 @@ export interface MappedClaim {
   readonly author: string;
   readonly record: ClaimRecord;
   readonly at: number;
+  readonly timeFrom: TimeFrom;
   readonly delta: Delta;
 }
 
@@ -51,12 +52,12 @@ export function mapRecord(input: FetchedRecord): Checked<MappedClaim> {
   }
   const cid = checkCid(input.cid);
   if (!cid.ok) return cid;
-  const record = validateClaim(input.value);
-  if (!record.ok) return record;
-  if (record.value.negates?.uri === input.uri && record.value.negates.cid === cid.value) {
+  const dated = validateClaim(input.value, uri.value.rkey);
+  if (!dated.ok) return dated;
+  const { record: r, at, timeFrom } = dated.value;
+  if (r.negates?.uri === input.uri && r.negates.cid === cid.value) {
     return { ok: false, reason: "a claim cannot negate its own record" };
   }
-  const r = record.value;
   const pointers: Pointer[] = [
     { role: ROLES.subject, target: { kind: "entity", entity: { id: r.subject, context: r.key } } },
     primitive(ROLES.value, r.value),
@@ -67,9 +68,11 @@ export function mapRecord(input: FetchedRecord): Checked<MappedClaim> {
     ...provenance(input.uri, cid.value, RECORD_CONTEXTS.claim),
   ];
   const author = uri.value.did;
-  const at = datetimeMs(r.createdAt) as number;
   const delta = makeDelta({ author, timestamp: at, validFrom: at, pointers });
-  return { ok: true, value: { uri: input.uri, cid: cid.value, author, record: r, at, delta } };
+  return {
+    ok: true,
+    value: { uri: input.uri, cid: cid.value, author, record: r, at, timeFrom, delta },
+  };
 }
 
 export function negationDelta(claim: MappedClaim, targetId: string): Delta {

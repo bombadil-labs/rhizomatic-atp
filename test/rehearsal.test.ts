@@ -356,6 +356,20 @@ describe("the rehearsal against two local PDSes that share one PLC", () => {
     }
   });
 
+  it("a claim written with no createdAt and no record key gets a TID from the PDS and answers with the time of that key", () => {
+    const w = r.writes.meadowKey;
+    expect(w?.rkey).toMatch(/^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/);
+    const grass = keyOf(r.views["meadow 22"], "grass");
+    expect(grass.latest).toEqual({ value: "short", uri: w?.uri });
+    const line = grass.claims.find((c) => c.uri === w?.uri);
+    expect(line?.timeFrom).toBe("key");
+    const at = Date.parse(line?.createdAt ?? "");
+    expect(at).toBeGreaterThanOrEqual(r.keyDated.before - 5_000);
+    expect(at).toBeLessThanOrEqual(r.keyDated.after + 5_000);
+    expect(grass.claims.find((c) => c.value === "tall")?.timeFrom).toBe("record");
+    expect(step("cycle 22").cycle.rejected).toEqual([]);
+  });
+
   describe("the serve loop and the seed writer", () => {
     let v: ServeRehearsal;
     const claimReads = (c: ServeRehearsal["first"][number]) =>

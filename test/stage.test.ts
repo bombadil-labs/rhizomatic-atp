@@ -163,6 +163,18 @@ describe("the stage", () => {
         token,
       );
     const claim = { subject: "topic:stage-river", key: "length", value: "42 km" };
+    const before = Date.now();
+    const created = await xrpc(
+      m1.AT_MCP_SERVICE as string,
+      "com.atproto.repo.createRecord",
+      { repo: did, collection: CLAIM_NSID, record: { $type: CLAIM_NSID, ...claim, key: "width" } },
+      token,
+    );
+    const after = Date.now();
+    expect(created.status).toBe(200);
+    const tidKey = String(created.body.uri).split("/").pop() as string;
+    expect(tidKey).toMatch(/^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/);
+    expect((await put(CLAIM_NSID, "nodate", claim)).status).toBe(200);
     expect(
       (await put(CLAIM_NSID, "good", { ...claim, createdAt: "2026-11-23T10:00:00Z" })).status,
     ).toBe(200);
@@ -183,8 +195,15 @@ describe("the stage", () => {
         collection: VIEW_NSID,
         rkey: rkeyFor(claim.subject),
       });
-    let view: { value?: { keys?: { latest?: { value?: string; uri?: string } }[] } } = {};
-    for (let i = 0; i < 100 && view.value === undefined; i++) {
+    let view: {
+      value?: {
+        keys?: {
+          latest?: { value?: string; uri?: string };
+          claims?: { createdAt?: string; timeFrom?: string }[];
+        }[];
+      };
+    } = {};
+    for (let i = 0; i < 100 && view.value?.keys?.length !== 2; i++) {
       await new Promise((ok) => setTimeout(ok, 100));
       const res = await fetch(viewUrl);
       if (res.status === 200) view = (await res.json()) as typeof view;
@@ -194,6 +213,15 @@ describe("the stage", () => {
       value: "42 km",
       uri: `at://${did}/${CLAIM_NSID}/good`,
     });
+    expect(view.value?.keys?.[1]?.latest).toEqual({
+      value: "42 km",
+      uri: `at://${did}/${CLAIM_NSID}/${tidKey}`,
+    });
+    const line = view.value?.keys?.[1]?.claims?.[0];
+    expect(line?.timeFrom).toBe("key");
+    const shownAt = Date.parse(line?.createdAt ?? "");
+    expect(shownAt).toBeGreaterThanOrEqual(before - 5_000);
+    expect(shownAt).toBeLessThanOrEqual(after + 5_000);
 
     const report = await stageReport(dir);
     const r1 = report.members.find((m) => m.handle === "m01.test");
@@ -207,12 +235,14 @@ describe("the stage", () => {
       "pub.rhizomatician.note",
     ]);
     expect(r1?.claims).toEqual([
+      { rkey: tidKey, valid: true, inView: "yes" },
       {
         rkey: "bad",
         valid: false,
         error: "createdAt must be an AT Protocol datetime string, such as 2026-11-22T10:00:00Z",
       },
       { rkey: "good", valid: true, inView: "yes" },
+      { rkey: "nodate", valid: false, error: "no createdAt, and the record key is not a TID" },
     ]);
     expect(r1?.wrongCollection).toEqual([
       { collection: "app.example.post", rkey: "shaped" },
@@ -222,8 +252,8 @@ describe("the stage", () => {
     expect(report.bot.errors).toEqual([]);
     expect(r1?.summary).toEqual({
       scan: "complete",
-      valid: 1,
-      invalid: 1,
+      valid: 2,
+      invalid: 2,
       wrongCollection: 2,
       otherNamespace: 1,
       inView: "yes",
@@ -263,13 +293,21 @@ describe("the stage", () => {
             claims: 1,
             conflict: false,
           },
+          {
+            key: "width",
+            latest: "42 km",
+            selfFirst: "42 km",
+            keepAll: ["42 km"],
+            claims: 1,
+            conflict: false,
+          },
         ],
       },
     ]);
     const text = formatReport(report);
     expect(text).toContain("claim attempt in the wrong collection: pub.rhizomatic.claims lost");
     expect(text).toContain(
-      "m01.test summary: scan=complete valid=1 invalid=1 wrong_collection=2 other_namespace_records=1 in_view=yes",
+      "m01.test summary: scan=complete valid=2 invalid=2 wrong_collection=2 other_namespace_records=1 in_view=yes",
     );
 
     expect(await stage.stop()).toBeUndefined();
