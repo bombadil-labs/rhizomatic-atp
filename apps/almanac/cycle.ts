@@ -34,6 +34,7 @@ export interface CycleOptions {
   readonly now: number;
   readonly signal?: AbortSignal;
   readonly aliasTrust?: readonly string[];
+  readonly maxRecordBytes?: number;
   readonly state?: Omit<CycleState, "reader"> & { readonly reader?: AtReader };
 }
 
@@ -115,6 +116,7 @@ export async function runCycle(options: CycleOptions): Promise<CycleResult> {
       sources: polled.sources.map((x) => x.url),
       claimedTwice: polled.claimedTwice,
     },
+    options.maxRecordBytes,
   );
   for (const rkey of views.tooLarge) errors.push(`view_too_large ${rkey}`);
   for (const rkey of views.unfit) errors.push(`view_unfit ${rkey}`);

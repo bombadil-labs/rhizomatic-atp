@@ -182,6 +182,9 @@ function checkRef(v: unknown): Checked<StrongRef> {
   return { ok: true, value: { uri: v.uri, cid: cid.value } };
 }
 
+const EARLIEST = Date.parse("0000-01-01T00:00:00.000Z");
+const LATEST = Date.parse("9999-12-31T23:59:59.999Z");
+
 export function validateClaim(value: unknown, rkey: string): Checked<DatedClaim> {
   if (!isPlainObject(value)) return fail("record must be an object");
   for (const k of Object.keys(value)) if (!RECORD_FIELDS.has(k)) return fail(`unknown field ${k}`);
@@ -209,6 +212,9 @@ export function validateClaim(value: unknown, rkey: string): Checked<DatedClaim>
         ? "createdAt must be an AT Protocol datetime string, such as 2026-11-22T10:00:00Z"
         : "no createdAt, and the record key is not a TID",
     );
+  }
+  if (at < EARLIEST || at > LATEST) {
+    return fail("the claim's time falls outside the years 0000 to 9999 in UTC");
   }
   let claim: ClaimRecord = {
     $type: CLAIM_NSID,

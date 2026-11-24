@@ -211,6 +211,22 @@ describe("no record content can make a cycle fail", () => {
     expect(view.omitted).toEqual([{ author: flooder, answers: 34 - view.keys.length }]);
   });
 
+  it("a cycle with a bound too small for a subject's minimal record reports view_unfit and writes nothing over the bound", async () => {
+    const author = "did:plc:boundsunfit";
+    const repos = new Map([[author, [claim(author, 1, "topic:x", "v")]]]);
+    const { fetch, puts } = pds(repos, []);
+    const r = await runCycle({
+      sources: [PDS],
+      fetch,
+      session: await login(fetch),
+      now: Date.UTC(2027, 0, 1),
+      maxRecordBytes: 91,
+    });
+    expect(r.errors).toContain(`view_unfit ${rkeyFor("topic:x")}`);
+    expect(puts.has(rkeyFor("topic:x"))).toBe(false);
+    for (const json of puts.values()) expect(bytes(json)).toBeLessThanOrEqual(91);
+  });
+
   it("many subjects by one author truncate the index to that author's newest subjects, listed in sorted order, with subjectsTruncated; every subject record still publishes", async () => {
     const author = "did:plc:boundsmany";
     const subjects = Array.from(

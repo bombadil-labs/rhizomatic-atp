@@ -90,6 +90,7 @@ const policyOf = (order: unknown) =>
 const PICK_LATEST = policyOf(byTimestamp);
 
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+const ms = (datetime: string): number => Date.parse(datetime);
 
 function validAt(set: DeltaSet, now: number): DeltaSet {
   const result = evalTerm(parseTerm("input"), set, now);
@@ -229,7 +230,9 @@ function keyView(read: Read, key: string, spellings: readonly string[]): KeyView
       };
     }),
   );
-  claims.sort((a, b) => cmp(a.createdAt, b.createdAt) || cmp(a.uri, b.uri) || cmp(a.cid, b.cid));
+  claims.sort(
+    (a, b) => ms(a.createdAt) - ms(b.createdAt) || cmp(a.uri, b.uri) || cmp(a.cid, b.cid),
+  );
   const latest = marked(answer(byTimestamp, entries, subject));
   const selfFirst = marked(
     answer({ chain: [{ byAuthorRank: [subject] }, byTimestamp] }, entries, subject),
@@ -564,7 +567,7 @@ export function subjectFrame(subject: string, aliasing: boolean): number {
 interface Item {
   readonly key: KeyView;
   readonly answer: KeyView["keepAll"][number];
-  readonly at: string;
+  readonly at: number;
 }
 
 function answerRecord(
@@ -575,10 +578,10 @@ function answerRecord(
   const items = new Map<string, Item[]>();
   const costs = new Map<Item, number>();
   for (const key of view.keys) {
-    const times = new Map<string, string>();
-    for (const c of key.claims) if (c.source === "live") times.set(c.uri, c.createdAt);
+    const times = new Map<string, number>();
+    for (const c of key.claims) if (c.source === "live") times.set(c.uri, ms(c.createdAt));
     for (const answer of key.keepAll) {
-      const item = { key, answer, at: times.get(answer.uri) ?? "" };
+      const item = { key, answer, at: times.get(answer.uri) ?? -Infinity };
       costs.set(item, answerCost(key, answer));
       const mine = items.get(answer.author);
       if (mine === undefined) items.set(answer.author, [item]);
@@ -586,7 +589,7 @@ function answerRecord(
     }
   }
   const newest = (a: Item, b: Item) =>
-    cmp(b.at, a.at) || cmp(a.key.key, b.key.key) || cmp(a.answer.author, b.answer.author);
+    b.at - a.at || cmp(a.key.key, b.key.key) || cmp(a.answer.author, b.answer.author);
   for (const list of items.values()) list.sort(newest);
   const budget = Math.min(maxBytes, MAX_RECORD_BYTES) - subjectFrame(view.subject, view.aliasing);
   const record = (kept: ReadonlySet<Item>) => {
@@ -644,7 +647,7 @@ function subjectRecord(
   const base = { $type: VIEW_NSID, kind: "subject", ...view };
   const lines = keys.flatMap((k) => k.claims);
   const newest = [...lines].sort(
-    (a, b) => cmp(b.createdAt, a.createdAt) || cmp(b.uri, a.uri) || cmp(b.cid, a.cid),
+    (a, b) => ms(b.createdAt) - ms(a.createdAt) || cmp(b.uri, a.uri) || cmp(b.cid, a.cid),
   );
   const build = (n: number): Json => {
     const keep = new Set(newest.slice(0, n));
@@ -718,20 +721,21 @@ function indexRecord(
 export const MAX_SUBJECTS = PUBLISH_BOUNDS.records - 1;
 
 function subjectsByAuthor(views: readonly SubjectView[]): Map<string, string[]> {
-  const newest = new Map<string, Map<string, string>>();
+  const newest = new Map<string, Map<string, number>>();
   for (const view of views) {
     const lines = view.keys.flatMap((k) => k.claims);
     const authors = lines.length === 0 ? [{ author: "", createdAt: "" }] : lines;
     for (const line of authors) {
-      const mine = newest.get(line.author) ?? new Map<string, string>();
+      const mine = newest.get(line.author) ?? new Map<string, number>();
       newest.set(line.author, mine);
-      if ((mine.get(view.subject) ?? "") <= line.createdAt) mine.set(view.subject, line.createdAt);
+      const at = ms(line.createdAt) || 0;
+      if ((mine.get(view.subject) ?? -Infinity) <= at) mine.set(view.subject, at);
     }
   }
   return new Map(
     [...newest].map(([author, at]) => [
       author,
-      [...at].sort(([s, x], [t, y]) => cmp(y, x) || cmp(s, t)).map(([s]) => s),
+      [...at].sort(([s, x], [t, y]) => y - x || cmp(s, t)).map(([s]) => s),
     ]),
   );
 }

@@ -8,6 +8,7 @@ import {
   VIEW_NSID,
   deltaSource,
   encodeRecord,
+  mapRecord,
   type FetchedRecord,
 } from "../src/index.js";
 import {
@@ -26,6 +27,8 @@ import { claim } from "../apps/almanac/fixture.js";
 const ADA = "did:plc:fairada";
 const BRAM = "did:plc:fairbram";
 const NOW = 10_000_000;
+const LETTERS = "abcdefghijklmnopqrstuvwxy";
+const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const B32 = "abcdefghijklmnopqrstuvwxyz234567";
 const b32 = (n: number): string => {
   let s = "";
@@ -394,6 +397,9 @@ const keptAt = (records: Map<string, string>, subject: string, key: string, uri:
     ?.keys?.find((k) => k.key === key)
     ?.keepAll.some((e) => e.uri === uri) === true;
 
+const fixed = (did: string, rkey: string, key: string, value: string, at: number, cid = rkey) =>
+  claim(did, rkey, `bafyrei${cid}`, { subject: "topic:t", key, value, createdAt: at });
+
 describe("an answer's cost and the frame do not depend on other accounts' writes", () => {
   it("the exported cost and frame equal the definitions in the README", () => {
     const r = says(A, "topic:t", "a", X(100), 1);
@@ -438,56 +444,145 @@ describe("an answer's cost and the frame do not depend on other accounts' writes
     }
   }, 60_000);
 
-  it("finding 2: an answer within its share stays published when another account adds one more key", () => {
-    const z = says(B, "topic:t", "z", X(100), 1);
-    const nine = Array.from({ length: 9 }, (_, i) =>
-      says(A, "topic:t", "abcdefghi"[i] as string, X(100), 2 + i),
-    );
-    const states = [
-      viewsOf([z, ...nine]),
-      viewsOf([z, ...nine, says(A, "topic:t", "j", X(100), 11)]),
-    ];
+  it("finding 2: when the allocator must cut, an answer within its share stays published after another account adds one more key, and the other account keeps exactly what the constant frame allows", () => {
+    const z = fixed("did:plc:z", "kz", "z", X(100), 1);
+    const many = (n: number) =>
+      Array.from({ length: n }, (_, i) =>
+        fixed("did:plc:a", `k${LETTERS[i]}`, LETTERS[i] as string, X(100), 2 + i),
+      );
     const least = frameOf("topic:t") + 2 * worstCost("z", answerOf(z));
-    for (let bound = least; bound <= least + 40; bound++) {
-      for (const views of states) {
-        expect(
-          keptAt(buildViewRecords(views, undefined, bound).records, "topic:t", "z", z.uri),
-        ).toBe(true);
+    for (const views of [viewsOf([z, ...many(24)]), viewsOf([z, ...many(25)])]) {
+      for (let bound = least; bound <= least + 40; bound++) {
+        const report = buildViewRecords(views, undefined, bound);
+        expect(report.answersOmitted.length).toBe(1);
+        expect(keptAt(report.records, "topic:t", "z", z.uri)).toBe(true);
+        const keys = views[0]?.keys ?? [];
+        const items = new Map(
+          ["did:plc:a", "did:plc:z"].map((author) => [
+            author,
+            keys
+              .filter((k) => k.keepAll.some((e) => e.author === author))
+              .sort((x, y) => cmp(y.claims[0]?.createdAt ?? "", x.claims[0]?.createdAt ?? ""))
+              .map((k) => ({ cost: worstCost(k.key, k.keepAll[0] as never) })),
+          ]),
+        );
+        const expectedKept = allocateBytes(items, (c) => c.cost, bound - frameOf("topic:t")).size;
+        const record = parsed<SubjectRecord>(report.records, rkeyFor("topic:t"));
+        expect(record?.keys?.reduce((n, k) => n + k.keepAll.length, 0)).toBe(expectedKept);
       }
     }
   });
 
-  it("finding 3: an answer whose cost equals its share exactly is kept", () => {
-    const a = says(A, "topic:t", "a", X(100), 1);
-    const views = viewsOf([
-      a,
-      says(B, "topic:t", "b", X(92), 2),
-      says(B, "topic:t", "c", X(92), 3),
-    ]);
-    const bound = frameOf("topic:t") + 2 * worstCost("a", answerOf(a));
-    expect(keptAt(buildViewRecords(views, undefined, bound).records, "topic:t", "a", a.uri)).toBe(
-      true,
+  it("finding 3: when the allocator must cut, an answer whose cost equals its share exactly is kept", () => {
+    const z = fixed("did:plc:z", "kz", "z", X(100), 1);
+    const heavy = Array.from({ length: 25 }, (_, i) =>
+      fixed("did:plc:a", `k${LETTERS[i]}`, LETTERS[i] as string, X(100), 2 + i),
     );
+    const bound = frameOf("topic:t") + 2 * worstCost("z", answerOf(z));
+    const report = buildViewRecords(viewsOf([z, ...heavy]), undefined, bound);
+    expect(report.answersOmitted.length).toBe(1);
+    expect(keptAt(report.records, "topic:t", "z", z.uri)).toBe(true);
   });
 
-  it("finding 3: when no answer fits its worst-case cost, a record with one whole answer that fits is published, not tooLarge", () => {
-    const older = says(A, "topic:t", "a", X(100), 1);
-    const newer = says(A, "topic:t", "b", X(100), 2);
-    const report = buildViewRecords(viewsOf([older, newer]), undefined, 782);
+  it("finding 3: when no answer fits its worst-case cost, the answer whose current version is newest is published alone, not the one with the newest replaced version", () => {
+    const oldA = fixed(A, "ra", "a", X(100), 3, "aold");
+    const curA = fixed(A, "ra", "a", X(100), 1, "anew");
+    const b = fixed(A, "rb", "b", X(100), 2);
+    const reader = new AtReader();
+    reader.observe([oldA, b], { complete: true });
+    reader.observe([curA, b], { complete: true });
+    const report = buildViewRecords(almanac(reader, { now: NOW }), undefined, 782);
     const json = report.records.get(rkeyFor("topic:t")) ?? "";
     expect(bytes(json)).toBeLessThanOrEqual(782);
     const record = JSON.parse(json) as SubjectRecord;
     expect(record.tooLarge).toBeUndefined();
     expect(record.keys?.map((k) => k.key)).toEqual(["b"]);
-    expect(record.historyTruncated).toBe(2);
+    expect(record.historyTruncated).toBe(3);
     expect(record.omitted).toEqual([{ author: A, answers: 1 }]);
     expect(report.tooLarge).toEqual([]);
     expect(report.answersOmitted).toEqual([{ rkey: rkeyFor("topic:t"), count: 1 }]);
   });
 });
 
+describe("claim times are numbers, and stay within years 0000 to 9999", () => {
+  it("a claim whose time falls after year 9999 in UTC is refused; one in the last second of 9999 is admitted (finding 3 of round 2)", () => {
+    const last = fixed(A, "ra", "a", X(100), 0);
+    const late = fixed(A, "rb", "b", X(100), 0);
+    const at = (r: FetchedRecord, createdAt: string) => ({
+      ...r,
+      value: { ...(r.value as object), createdAt },
+    });
+    const kept = mapRecord(at(last, "9999-12-31T23:59:59Z"));
+    const refused = mapRecord(at(late, "9999-12-31T23:00:00-01:00"));
+    expect(kept.ok).toBe(true);
+    expect(refused).toEqual({
+      ok: false,
+      reason: "the claim's time falls outside the years 0000 to 9999 in UTC",
+    });
+    expect(mapRecord(at(late, "0000-01-01T00:30:00+01:00")).ok).toBe(false);
+    const reader = new AtReader();
+    reader.observe([at(last, "9999-12-31T23:59:59Z"), at(late, "9999-12-31T23:00:00-01:00")], {
+      complete: true,
+    });
+    const view = almanac(reader, { now: 253402300800000 })[0];
+    expect(view?.keys.map((k) => [k.key, k.latest?.uri])).toEqual([["a", last.uri]]);
+    const record = parsed<SubjectRecord>(
+      buildViewRecords(almanac(reader, { now: 253402300800000 }), undefined, 782).records,
+      rkeyFor("topic:t"),
+    );
+    expect(record?.keys?.map((k) => k.key)).toEqual(["a"]);
+  });
+
+  it("history, the single-answer fallback and the subject order compare times as numbers, also for a time whose ISO form has six digits of year", () => {
+    const line = (key: string, createdAt: string) => ({
+      author: A,
+      spelling: key,
+      value: X(100),
+      uri: `at://${A}/${CLAIM_NSID}/r${key}`,
+      cid: `bafyrei${key}`,
+      createdAt,
+      timeFrom: "record" as const,
+      retracted: false,
+      retractedBy: [],
+      disputedBy: [],
+      source: "live" as const,
+      delta: `d${key}`,
+    });
+    const keyOf = (key: string, createdAt: string) => {
+      const l = line(key, createdAt);
+      const answer = { value: l.value, uri: l.uri };
+      return {
+        key,
+        spellings: [key],
+        latest: answer,
+        selfFirst: answer,
+        keepAll: [{ author: A, ...answer }],
+        conflict: false,
+        claims: [l],
+      };
+    };
+    const view = (subject: string, at: string): SubjectView => ({
+      subject,
+      aliasing: false,
+      keys: [keyOf("a", "9999-12-31T23:59:59.000Z"), keyOf("b", at)],
+    });
+    const late = "+010000-01-01T00:00:00.000Z";
+    const one = buildViewRecords([view("topic:t", late)], undefined, 782);
+    expect(parsed<SubjectRecord>(one.records, rkeyFor("topic:t"))?.keys?.map((k) => k.key)).toEqual(
+      ["b"],
+    );
+    const two = buildViewRecords(
+      [view("topic:t", "9999-01-01T00:00:00.000Z"), view("topic:u", late)],
+      undefined,
+      MAX_RECORD_BYTES,
+      1,
+    );
+    expect(two.records.has(rkeyFor("topic:u"))).toBe(true);
+  });
+});
+
 describe("no record exceeds the caller's bound", () => {
-  it("finding 4: when even the minimal subject record exceeds the bound, there is no record and the rkey is reported unfit [gap: a cycle cannot reach this at the 100,000-byte bound, so its error line is untested]", () => {
+  it("finding 4: when even the minimal subject record exceeds the bound, there is no record and the rkey is reported unfit", () => {
     const report = buildViewRecords(viewsOf([says(A, "topic:t", "a", "x", 1)]), undefined, 91);
     expect(report.records.has(rkeyFor("topic:t"))).toBe(false);
     expect(report.unfit).toContain(rkeyFor("topic:t"));

@@ -61,6 +61,10 @@ the key can give the time. `mapRecord` calls it with the key from the AT URI. Th
 - The writer can choose the key. A key chosen by the writer is trusted for the time exactly as
   much as a `createdAt` chosen by the writer. Neither is verified.
 - A time after `now` is treated the same way from either source.
+- A time outside the years 0000 to 9999 in UTC is refused, after the offset is applied. The
+  reason is `the claim's time falls outside the years 0000 to 9999 in UTC`.
+- So `9999-12-31T23:00:00-01:00` is refused. Its UTC form would need a six-digit year, which is
+  not an AT Protocol datetime.
 - An edit at the same key with no `createdAt` keeps the key's original time. So it does not become
   the latest. To give an edit a new time, write a new record with no key, or set `createdAt`.
 
@@ -562,10 +566,13 @@ Answers in one subject record:
 - An author that needs less leaves the rest to the others, round by round.
 - An author that needs more keeps its answers in its own order while they fit its share. The
   order is the time of the current version of each answer's claim, newest first, then by key.
+  Times are compared as numbers, not as strings.
 - The bytes still free then go to whole answers. The author with the fewest kept bytes goes
   first.
-- Every real key is at most the sum of the worst-case costs of its kept answers. So the record
-  always fits.
+- Every real key is at most the sum of the worst-case costs of its kept answers. So a record
+  with cut answers always fits. Such a record holds no claim lines.
+- The reservation does not bound a record that keeps claim lines. That record is checked by its
+  real encoding.
 - When no answer fits its worst-case cost, the almanac tries each answer alone, newest first,
   with its real metadata. It publishes the first such record that fits.
 - Only when no single answer fits is the record the minimal `tooLarge` record. The cycle
@@ -635,6 +642,9 @@ No record is larger than the bound given to `buildViewRecords`:
   even an index with no subjects and no named authors does not fit, there is no index. The
   cycle reports `view_unfit index`.
 - At the 100,000-byte bound neither case can occur.
+- With a bound too small for a minimal record, the allocation is not exact. Such a subject still
+  takes a subject slot. The index can be unfit although an index with one more field cut would
+  fit.
 
 ### The cycle
 
