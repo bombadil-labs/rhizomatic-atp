@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { Server as NetServer, type AddressInfo } from "node:net";
 import { TestNetworkNoAppView, TestPds, mockNetworkUtilities } from "@atproto/dev-env";
 import {
   CLAIM_NSID,
@@ -50,6 +50,29 @@ const TID = /^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/;
 
 type Fault = (url: URL) => Response | undefined;
 
+export interface Ports {
+  readonly plc: number;
+  readonly one: number;
+  readonly two: number;
+  readonly appview: number;
+}
+
+const port = (n: number | undefined) => (n === undefined ? {} : { port: n });
+
+async function onLoopback<T>(run: () => Promise<T>): Promise<T> {
+  const listen = NetServer.prototype.listen;
+  const plain = listen as (this: NetServer, ...args: unknown[]) => NetServer;
+  NetServer.prototype.listen = function (this: NetServer, ...args: unknown[]) {
+    const bare = typeof args[0] === "number" && typeof args[1] !== "string";
+    return plain.apply(this, bare ? [args[0], "127.0.0.1", ...args.slice(1)] : args);
+  } as typeof listen;
+  try {
+    return await run();
+  } finally {
+    NetServer.prototype.listen = listen;
+  }
+}
+
 interface Raw {
   readonly status: number;
   readonly error?: string;
@@ -72,7 +95,7 @@ export class LocalNet {
     this.two = new LocalPds(second.url, this.fetch);
   }
 
-  static async start(): Promise<LocalNet> {
+  static async start(ports?: Ports): Promise<LocalNet> {
     const dir = mkdtempSync(join(tmpdir(), "rhizomatic-atp-rehearsal-"));
     const forwarded: string[] = [];
     const appview = createServer((req, res) => {
@@ -86,12 +109,21 @@ export class LocalNet {
     process.env.TMPDIR = dir;
     let net: TestNetworkNoAppView | undefined;
     try {
-      await new Promise<void>((ok) => appview.listen(0, "127.0.0.1", ok));
+      await new Promise<void>((ok, no) => {
+        appview.once("error", no);
+        appview.listen(ports?.appview ?? 0, "127.0.0.1", ok);
+      });
       const bskyAppViewUrl = `http://127.0.0.1:${(appview.address() as AddressInfo).port}`;
-      net = await TestNetworkNoAppView.create({ pds: { bskyAppViewUrl } });
-      const second = await TestPds.create({ didPlcUrl: net.plc.url, bskyAppViewUrl });
-      mockNetworkUtilities(second);
-      return new LocalNet(net, second, appview, dir, forwarded);
+      const [one, two] = await onLoopback(async () => {
+        net = await TestNetworkNoAppView.create({
+          plc: port(ports?.plc),
+          pds: { bskyAppViewUrl, ...port(ports?.one) },
+        });
+        const didPlcUrl = net.plc.url;
+        return [net, await TestPds.create({ didPlcUrl, bskyAppViewUrl, ...port(ports?.two) })];
+      });
+      mockNetworkUtilities(two);
+      return new LocalNet(one, two, appview, dir, forwarded);
     } catch (e) {
       await net?.close();
       appview.close();

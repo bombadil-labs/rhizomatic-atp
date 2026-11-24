@@ -684,6 +684,62 @@ What the rehearsal does not prove:
 - No signature or CID is checked.
 - The PDS rate limits are off in `@atproto/dev-env`. A real PDS has them.
 
+## Staging a local network
+
+`npm run stage -- --dir <new path>` starts a local network that stays up. Stop it with SIGINT or
+SIGTERM to the node process.
+
+- It starts one PLC and two PDSes from `@atproto/dev-env`, and the AppView stand-in.
+- Every server listens on `127.0.0.1` only. Nothing remote is contacted.
+- The ports are fixed. `--port-base <n>` gives the PLC `n`, PDS one `n+1`, PDS two `n+2` and
+  the stand-in `n+3`. The default is 2580.
+- A port that is taken stops the start with `stage_port_taken <port>`.
+- `--members <k>` makes k member accounts on PDS one: `m01.test`, `m02.test`, and so on. The
+  default is 4. A handle needs at least three characters before `.test`.
+- The bot `almanac.test` lives on PDS one. `--bot-pds two` puts it on PDS two.
+- With the bot on PDS one, the almanac reads PDS one. With the bot on PDS two, it reads both.
+- On PDS one, a member's own PDS serves the views. On PDS two, a member's PDS asks the
+  stand-in, which fails.
+- `--seeds <file>` writes the bot's seed claims first, as `npm run seed` does.
+- The serve loop then runs in the same process, every `--interval` seconds. The default is 10.
+- It prints `stage ready dir=... pds_one=... pds_two=... bot=<did>`, then one line per cycle.
+- On stop it closes the servers and exits 0. The PDS data is deleted. The staging dir stays.
+- `--clean` also deletes the staging dir.
+
+The staging dir:
+
+- `--dir` must not exist yet. A path inside a git working tree is refused.
+- The stage creates it with mode 0700.
+- `stage.json` holds the URLs, the two NSIDs, and the handle, DID and PDS URL of each account.
+  It holds no password.
+- `accounts/<handle>.env` holds the app password of one account, with mode 0600.
+- Each env file has `AT_MCP_HANDLE`, `AT_MCP_APP_PASSWORD`, `AT_MCP_SERVICE` and
+  `AT_MCP_NETWORK=bluesky` for an agent tool.
+- It also has `ATP_IDENTIFIER`, `ATP_APP_PASSWORD` and `ATP_PDS_URL` for `serve` and `seed`.
+  The credential reader skips the four `AT_MCP_` keys.
+- `state.json` is the poll state of the loop.
+
+`npm run stage:report -- --dir <path> [--json]` reports what each account wrote.
+
+- It reads `stage.json` and the live PDSes. Every read is unauthenticated.
+- It reads only loopback URLs. It never follows a URL from a record.
+- For each member it lists every collection and each claim record: valid, or the validator's
+  reason.
+- It names a record in another collection as a claim attempt in the wrong collection. This
+  holds for any `pub.rhizomatic` collection, and for any record with `subject` and `key`.
+- For the bot it lists the index and each view: the answers, the claim count and `conflict`.
+- A summary per member counts valid claims, invalid claims and wrong-collection records. It says
+  whether a valid claim is in a view.
+- It reads at most 64 collections and 1,000 records per collection. It cuts each string to 200
+  characters.
+
+Limits:
+
+- The PDS rate limits are off, as in the rehearsal.
+- The accounts and handles are made up. The passwords are throwaway app passwords.
+- A restart makes new accounts with new DIDs. Use a new `--dir` each time.
+- Requests that a PDS sends to its AppView fail. So `app.bsky` reads fail.
+
 ## Run
 
 - `npm install`
@@ -696,6 +752,9 @@ What the rehearsal does not prove:
 - `npm run serve -- --source <url> [--source <url> ...] (--env <file> --state <file> | --no-publish [--state <file>]) [--interval <s>] [--max-rps <n>]`:
   run the serve loop.
 - `npm run seed -- --file <seeds.json> (--env <file> | --dry-run)`: write seed claims.
+- `npm run stage -- --dir <new path> [--port-base <n>] [--members <k>] [--bot-pds one|two] [--seeds <file>] [--interval <s>] [--clean]`:
+  start the staged local network.
+- `npm run stage:report -- --dir <path> [--json]`: report what each staged account wrote.
 
 ## What is not built
 

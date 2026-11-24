@@ -455,6 +455,23 @@ describe("the credential file", () => {
     });
   });
 
+  it("skips the four AT_MCP_ keys of the agent tool, and still refuses one given twice", () => {
+    const mcp =
+      "AT_MCP_HANDLE=a.test\nAT_MCP_APP_PASSWORD=x\nAT_MCP_SERVICE=http://localhost:1\nAT_MCP_NETWORK=bluesky\n";
+    expect(readCredentials(file(`${mcp}${good}`))).toEqual({
+      ok: true,
+      value: { identifier: "almanac.example", password: PASSWORD, pdsUrl: PDS },
+    });
+    expect(readCredentials(file(`${mcp}${good}AT_MCP_NETWORK=x\n`))).toEqual({
+      ok: false,
+      code: "env_duplicate_key 8",
+    });
+    expect(readCredentials(file(`${good}AT_MCP_OTHER=x\n`))).toEqual({
+      ok: false,
+      code: "env_bad_line 4",
+    });
+  });
+
   it("refuses a file readable by group or other, except on Windows", () => {
     for (const mode of [0o640, 0o604, 0o620]) {
       expect(readCredentials(file(good, mode))).toEqual({

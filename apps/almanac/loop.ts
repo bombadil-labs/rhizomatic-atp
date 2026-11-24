@@ -20,6 +20,7 @@ import {
   type SourcesState,
 } from "../../src/index.js";
 import { runCycle, type CycleResult, type CycleState } from "./cycle.js";
+import { credentialLogin } from "./env.js";
 
 export const MAX_BACKOFF_MS = 600_000;
 const SHOWN_RKEYS = 20;
@@ -270,4 +271,34 @@ export async function serveLoop(o: LoopOptions): Promise<string | undefined> {
     if (!o.signal.aborted) await o.sleep(wait, o.signal);
   }
   return saveFailed ? "state_save_failed" : undefined;
+}
+
+export interface ServeFiles {
+  readonly sources: readonly string[];
+  readonly intervalMs: number;
+  readonly maxRps: number;
+  readonly signal: AbortSignal;
+  readonly log: (line: string) => void;
+  readonly envPath?: string;
+  readonly statePath?: string;
+  readonly poll?: SourcesState;
+}
+
+export function serveFiles(o: ServeFiles): Promise<string | undefined> {
+  const clock = () => performance.now();
+  return serveLoop({
+    fetch: rateLimit(globalThis.fetch, o.maxRps, clock, sleepFor, o.signal),
+    sources: o.sources,
+    intervalMs: o.intervalMs,
+    now: () => Date.now(),
+    clock,
+    sleep: sleepFor,
+    signal: o.signal,
+    log: o.log,
+    save: (s) => {
+      if (o.statePath !== undefined) saveState(o.statePath, s);
+    },
+    ...(o.poll === undefined ? {} : { poll: o.poll }),
+    ...(o.envPath === undefined ? {} : { login: credentialLogin(o.envPath) }),
+  });
 }
