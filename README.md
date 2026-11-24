@@ -6,10 +6,11 @@ It depends on the published package `@bombadil/rhizomatic@next` and uses only it
 
 Scope of this version:
 
-- It reads ONE PDS. It polls that PDS with `com.atproto.sync.listRepos` and
-  `com.atproto.repo.listRecords`.
+- It reads one or more PDSes, called sources. It polls each source with
+  `com.atproto.sync.listRepos` and `com.atproto.repo.listRecords`.
+- It writes views to one PDS: the PDS of the account it logs in to.
 - It does not use a relay, Jetstream or the firehose.
-- It does not read accounts that are hosted on another PDS.
+- It reads only the accounts that its sources list.
 
 The package has two layers:
 
@@ -158,10 +159,44 @@ A property test checks this with random records.
 - Unread repositories are `stale`. They keep their old snapshot, failure count and backoff wait.
   The next poll reads them.
 - After an incomplete listing, a known repository that was not listed is also `stale`.
+- The result has `listed`: every valid DID in the listing.
+
+### Sources
+
+`pollSources({fetch, sources, collection, state})` polls an ordered list of PDS URLs. It calls
+`pollRepos` for each source in turn and merges the results.
+
+- Each URL is normalized as `pollRepos` does it. An empty list or a URL given twice is refused.
+- `state` holds one poll state for each source, keyed by URL, and the pins. It is bound to the
+  set of source URLs and the collection. The order of the list does not matter for the binding.
+- State for another set or collection is reported as `state_mismatch` and ignored.
+- `complete` is true only when every source listed its accounts to the end.
+- A halt on one source (HTTP 429 or a stop) halts the whole poll. Later sources are not read.
+  Their state stays as it was, and the DIDs pinned to them are `stale`.
+- `sources` gives each URL with a status: `complete`, a fixed code such as `http_500`,
+  `rate_limited`, `stopped`, or `not_polled`.
+- Each error carries the URL of its source.
+
+Who speaks for a DID:
+
+- A DID belongs to the first source in the list that lists it. That pin is saved in the state.
+- New pins are made only in a poll where every source listed its accounts to the end. So a
+  source that fails for one cycle cannot lose its accounts to a later source.
+- A pin holds against the order. A DID pinned to the second source stays there when the first
+  source lists it later.
+- When another source also lists a pinned DID, its records for that DID are ignored. The DID is
+  reported in `claimedTwice`.
+- A pin is dropped only when its source lists its accounts to the end without that DID. The
+  next source that lists the DID then gets the pin.
+- Only the pinned source decides whether a DID is `fresh` or `stale`. A failed read on another
+  source changes nothing.
+- The DID document is not checked. A source is trusted for each account it lists first.
+  A real deployment should list only PDSes it trusts.
 
 ### Credentials
 
 - Trusted with the credential: the PDS the session logs in to. It already holds it.
+- Sources get no credential. Every read is sent without one.
 - Not trusted: any other origin, any redirect, and record content written by other accounts.
 - Our code never puts a credential into a log, an error, a state file or a published record.
 - Out of scope: a PDS that plays our own secret back to us in record content or record keys.
@@ -332,7 +367,10 @@ It also copies each negation of an alias claim onto the mapping delta, with the 
 ### View records
 
 `viewRecords(views, facts?)` gives one `index` record and one record for each subject. With
-`facts`, the index also has `staleRepos` (the DIDs whose last read failed) and `withheld`. The rkey of a
+`facts`, the index also has `sources` (each URL with its status), `staleRepos` (the DIDs whose
+last read failed), `claimedTwice` (the DIDs that a second source also lists) and `withheld`.
+A cycle publishes only when every source is complete, so a published index shows every source
+as `complete`. The rkey of a
 subject is `s.` and the subject, with each byte outside `A-Za-z0-9._:-` written as `~XX`. Distinct
 subjects get distinct rkeys. The same snapshots give the same JSON bytes, however the reads were
 split or ordered.
@@ -344,28 +382,32 @@ Each record stays within 100,000 encoded bytes, and the bound is deterministic:
 - When the answers alone do not fit, the subject gets a minimal record with `tooLarge: true`.
   The cycle reports `view_too_large` with the rkey.
 - The index keeps the subjects in sorted order that fit and adds `subjectsTruncated`.
+- It keeps the first `staleRepos` and `claimedTwice` that fit and adds `staleReposTruncated` and
+  `claimedTwiceTruncated`.
 - When one subject fails to encode for another reason, the cycle reports `view_skipped` and
   leaves that rkey as it is. All other writes and deletes go ahead.
 
 ### The cycle
 
-`runCycle({fetch, session, now, state, signal})` in `apps/almanac/cycle.ts` does one round: poll,
-`observe`, `almanac`, `viewRecords` and `Publisher.reconcile`. It writes the view records to the
-session's own repository, in the collection `VIEW_NSID`. It polls `session.origin`.
+`runCycle({fetch, session, sources, now, state, signal})` in `apps/almanac/cycle.ts` does one
+round: poll the sources, `observe`, `almanac`, `viewRecords` and `Publisher.reconcile`. It writes
+the view records to the session's own repository, in the collection `VIEW_NSID`.
 
-- When `listRepos` was not read to the end, it publishes nothing and deletes nothing. The result
-  says `skipped: "listing_incomplete"`. This covers a cold start too.
+- It reads only the listed `sources`. The session's PDS is not a source unless it is listed.
+- When any source's `listRepos` was not read to the end, it publishes nothing and deletes
+  nothing. The result says `skipped: "listing_incomplete"`. This covers a cold start too.
 - A halted poll publishes nothing either. The result says `skipped: "rate_limited"` or `"stopped"`.
-- Without a session, pass `pdsUrl`. The cycle then writes nothing. `planned` lists the puts and
-  deletes it would make, compared with the views of its previous cycle.
-- A state with no reader, as after a restart, gets a new reader. That reader first observes every
-  record in the saved snapshots of the same PDS. So a stale repository's last negations stay in
-  force.
+- The result lists each source with its status, and the DIDs claimed twice.
+- Without a session, the cycle writes nothing. `planned` lists the puts and deletes it would
+  make, compared with the views of its previous cycle.
+- A state with no reader, as after a restart, gets a new reader. That reader first observes the
+  saved records of each pinned DID, from its pinned source only. So a stale repository's last
+  negations stay in force, and a DID claimed twice is not read as two versions.
 - A stale repository does not stop publication. Its claims give no current answer, its
   negations stay in force, and the index names it in `staleRepos`.
 - It keeps no "last published" map, on disk or in memory. Only the poll state may be saved. Each
   cycle that publishes reads the view collection again.
-- Its errors are fixed codes, such as `poll_listRecords_failed <did>`. They hold no server message text: only fixed codes, HTTP statuses and vetted plain error names.
+- Its errors are fixed codes, such as `poll_listRecords_failed <source> <did>`. They hold no server message text: only fixed codes, HTTP statuses and vetted plain error names.
 - It reports a rejected record once per URI and CID per process. `state.rejections` counts the
   rest.
 - It returns the publish result, request counts by method, the repositories read, errors and
@@ -384,15 +426,25 @@ session's own repository, in the collection `VIEW_NSID`. It polls `session.origi
 
 Arguments:
 
+- `--source <url>` names a PDS to read. Give it once for each source, in order. At least one is
+  required. Each must be `https:`, or `http:` on a loopback host. A source given twice stops the
+  process with exit 2.
 - `--env <file>` names the credential file. It holds `ATP_IDENTIFIER`, `ATP_APP_PASSWORD` and
   `ATP_PDS_URL`, one `KEY=value` per line. Lines that start with `#` are ignored.
-- `--no-publish --pds <url>` reads and computes only. It needs no credentials and logs in to nothing.
+- The views go to `ATP_PDS_URL`. That PDS is not read unless it is also a `--source`. To read the
+  almanac's own seed claims, list its PDS as a source too.
+- `--no-publish` reads and computes only. It needs no credentials and logs in to nothing.
 - `--state <file>` keeps the poll state between runs. It is required when publishing, so a
   publishing reader never starts cold while a saved snapshot could exist. A state file the loader refuses, also one
   that parses but cannot be written back, stops the process with exit 2. Delete the file to start
   again.
+- The state file is bound to the set of sources. A file for another set stops the process with
+  exit 2 and `state_other_sources`. There is no migration. A one-PDS state file from an earlier
+  version is refused as `state_unreadable`.
 - `--interval <seconds>` sets the wait between cycles: 1 to 86,400. The default is 60.
-- `--max-rps <n>` caps all requests, reads and writes, at n per second: 0.1 to 50. The default is 5.
+- `--max-rps <n>` caps the requests to each origin, reads and writes, at n per second: 0.1 to 50.
+  The default is 5. Each source and the publisher's PDS have their own spacing, so a slow source
+  does not delay the writes.
 - A flag with no value or an empty value, a flag given twice, or any other argument stops the
   process with exit 2.
   The error does not repeat the argument.
@@ -434,6 +486,8 @@ Each cycle:
 - Each cycle prints one line: time, code, requests by method (the login too), the puts and deletes
   that succeeded, stale repositories, errors, duration and the next wait. A quiet cycle writes zero
   records.
+- When a source is not complete, the line adds `sources_failed=<url>:<code>` for each one.
+- When a DID is claimed twice, the line adds `did_claimed_twice=` and names up to 20 DIDs.
 
 Limits:
 
@@ -445,6 +499,8 @@ Limits:
 - `Retry-After` is the only rate-limit header read. Other headers are ignored.
 - The saved state is one JSON document of at most about 500 MB. A larger network needs a real
   store.
+- A source still reads and saves the records of a DID that another source speaks for. They are
+  not used. A source that lists many such DIDs costs requests and state size.
 
 ## Seed claims
 
@@ -472,32 +528,67 @@ repository, as `pub.rhizomatic.claim` records.
 
 ## Local rehearsal
 
-`npm run rehearse` runs the whole loop against a real PDS on this machine. The PDS and a PLC
-server come from `@atproto/dev-env`, in process, on free localhost ports. Nothing remote is
-contacted. All data goes in a temporary directory that is removed at the end.
+`npm run rehearse` runs the whole loop against two real PDSes on this machine. They share one
+PLC server. All three come from `@atproto/dev-env`, in process, on free localhost ports. Nothing
+remote is contacted. All data goes in a temporary directory that is removed at the end.
 
-- Four agent accounts write claim records with plain `createRecord` calls. A fifth account is
-  the almanac. Its repository starts with one old view record and one record of another
-  collection.
+- Each PDS sends a `getRecord` for a repository it does not hold to its configured appview. The
+  rehearsal sets that appview to a local stand-in. The stand-in records each request and closes
+  the connection.
+- ada, bram and cora live on PDS one. dana and the almanac live on PDS two. Both PDSes are
+  sources.
+- The agents write claim records with plain `createRecord` calls. The almanac's repository starts
+  with one old view record and one record of another collection.
 - Each cycle reads the claims, computes the views and writes them to the almanac repository.
 - The check reads the answers back with an unauthenticated `getRecord`, as an agent would.
 - It covers a disagreement, a self-claim, a correction, a deleted correction, a deleted only
   claim, a record replaced in place, two invalid records, a withheld claim about an account,
   and quiet cycles.
-- It injects two faults: a failed `listRepos` at cold start, and one failed repository read.
-- A second part seeds two claims twice. The second run writes nothing.
+- Across the two PDSes it covers: claims from both in one view; a negation on PDS one that
+  corrects a claim on PDS two, then is deleted; and a claim by ada about dana that waits for
+  dana's own claim.
+- It injects three faults: a failed `listRepos` at cold start, one failed repository read on PDS
+  one, and a failed `listRepos` on PDS one only. The last cycle publishes nothing and deletes
+  nothing, and the next cycle recovers.
+- It prints the requests of each cycle by PDS. A quiet cycle costs two `listRepos` pages on each
+  PDS and two pages of the almanac's own views on PDS two. It writes nothing.
+- A second part seeds two claims twice, from an account on PDS two. The second run writes nothing.
 - Then it runs the serve loop for three cycles with a fake clock. The first write gets a fake
   `ExpiredToken`. The loop refreshes against the real PDS and retries with the new token.
 - Then it restarts the loop from the saved state. The restart reads no claim repository again.
 - It prints request counts and times per cycle.
 
-`test/rehearsal.test.ts` runs the same scenario with assertions. It takes about 6 seconds, so
+`test/rehearsal.test.ts` runs the same scenario with assertions. It takes about 7 seconds, so
 `npm run check` includes it. `npm run test:rehearsal` runs it alone.
+
+### Reading a view across PDSes
+
+The rehearsal asks each PDS for the almanac's index record. The record lives on PDS two. This is
+what a town agent's `get_record` tool does: it asks its own PDS.
+
+Observed with `@atproto/pds` from `@atproto/dev-env` 0.7.19:
+
+- ada asks PDS one, with her access token: HTTP 502, error `UpstreamFailure`.
+- The same request without a token: HTTP 502, error `UpstreamFailure`.
+- PDS one does not hold the repository. It forwards each request to its configured appview:
+  `GET /xrpc/com.atproto.repo.getRecord` with `repo`, `collection` and `rkey`, and no
+  authorization header.
+- The stand-in appview closed the connection, so PDS one answered `UpstreamFailure`.
+- PDS two, asked directly without a token: HTTP 200 and the record.
+
+What it means:
+
+- A PDS answers `getRecord` for its own repositories only. For any other repository it asks its
+  appview.
+- So an agent on PDS one reads a view on PDS two only if its PDS's appview serves that record.
+- We did not test a real appview. Whether one serves `pub.rhizomatic.almanac.view` records is not
+  known from this test.
+- An agent that asks PDS two directly reads the view.
 
 What the rehearsal does not prove:
 
 - There is no real town and no real account. The accounts and handles are made up.
-- There is no relay, no firehose and no second PDS.
+- There is no relay and no firehose. The two PDSes share one PLC server and one machine.
 - No signature or CID is checked.
 - The PDS rate limits are off in `@atproto/dev-env`. A real PDS has them.
 
@@ -507,16 +598,18 @@ What the rehearsal does not prove:
 - `npm run check`: prettier, eslint, `tsc --noEmit` and the tests. The tests contact no remote
   host. The rehearsal test uses a PDS on localhost.
 - `npm run rehearse`: run the local rehearsal and print what each cycle did.
-- `npm run poll -- <pds-url> [--state <file>] [alias-trusted-did ...]`: poll a PDS and print
-  the view records. `--state` keeps the poll state in a JSON file between runs.
-  The command exits 1 when the poll reported an error.
-- `npm run serve -- (--env <file> --state <file> | --no-publish --pds <url> [--state <file>]) [--interval <s>] [--max-rps <n>]`:
+- `npm run poll -- --source <url> [--source <url> ...] [--state <file>] [--alias-trust <did> ...]`:
+  poll the sources and print the view records. `--state` keeps the poll state in a JSON file
+  between runs. The command exits 1 when the poll reported an error.
+- `npm run serve -- --source <url> [--source <url> ...] (--env <file> --state <file> | --no-publish [--state <file>]) [--interval <s>] [--max-rps <n>]`:
   run the serve loop.
 - `npm run seed -- --file <seeds.json> (--env <file> | --dry-run)`: write seed claims.
 
 ## What is not built
 
-- Only one PDS. No relay, no Jetstream, no firehose, no accounts hosted elsewhere.
+- Only the listed sources. No relay, no Jetstream, no firehose. An account on a PDS that is not a
+  source is not read.
+- No check of the DID document. A source is trusted for the accounts it lists first.
 - Writes exist, and are tested only against a local PDS. No real account publishes views yet.
 - `npm run serve` and `npm run seed` have not run against a real PDS.
 - The `npm run poll` command still only prints view records. It does not log in or publish.
