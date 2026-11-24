@@ -885,7 +885,7 @@ describe("review round 2: deleted versions and opt-in", () => {
     expect(all(reader, NOW + 2_000)).toContain("secret-model");
   });
 
-  it("a retracted or disputed sole claim still opts its author in", () => {
+  it("a disputed sole claim still opts its author in; a retraction is itself a claim by that author, so retracting keeps the author opted in", () => {
     const own = claim(quiet, "3lown", cidFor(28), {
       subject: "topic:anything",
       key: "hello",
@@ -908,6 +908,10 @@ describe("review round 2: deleted versions and opt-in", () => {
       const reader = read([...FIRST_SNAPSHOT, about, own, strike]);
       expect(all(reader), negator).toContain("secret-model");
       expect(withheldCount(reader, NOW)).toBe(0);
+      const own_ = keyOf(reader, "topic:anything", "hello").claims.find((c) => c.uri === own.uri);
+      expect([own_?.retracted, own_?.disputedBy.length], negator).toEqual(
+        negator === quiet ? [true, 0] : [false, 1],
+      );
     }
   });
 });
@@ -966,6 +970,13 @@ describe("a negation retracts only its author's own claim; any other negation is
     expect(record.keys[0].keepAll).toEqual(k.keepAll);
     expect(record.keys[0].conflict).toBe(true);
     expect(JSON.stringify(record)).not.toContain('"negated');
+    const same = fetch(FERN, "3lfetchsame", 3, "yes", 2_000, ref(yes));
+    const agreed = urls(read([yes, same]));
+    expect(agreed.keepAll).toEqual([
+      { author: FERN, value: "yes", uri: same.uri },
+      { author: WREN, value: "yes", uri: yes.uri, disputed: true },
+    ]);
+    expect(agreed.conflict).toBe(true);
   });
 
   it("an author's negation of its own claim retracts it from every answer and history says so", () => {
@@ -1025,6 +1036,121 @@ describe("a negation retracts only its author's own claim; any other negation is
       retracted: false,
       disputedBy: [{ uri: dispute.uri, author: FERN }],
     });
+  });
+
+  it("a retraction holds when the retracted claim's own chain through another account grows past 32 refs", () => {
+    const bob = Array.from({ length: 32 }, (_, n) =>
+      claim(
+        GROVE,
+        `3lbc${n}`,
+        `bafybobchain${"abcdefghijklmnopqrstuvwxyz234567"[n]}`,
+        { subject: "topic:notes", key: "k", value: `b${n}`, createdAt: n },
+        n === 0
+          ? {}
+          : {
+              negates: {
+                uri: `at://${GROVE}/${CLAIM_NSID}/3lbc${n - 1}`,
+                cid: `bafybobchain${"abcdefghijklmnopqrstuvwxyz234567"[n - 1]}`,
+              },
+            },
+      ),
+    );
+    const top = bob[31] as FetchedRecord;
+    const a = claim(
+      WREN,
+      "3lstate",
+      cidFor(20),
+      {
+        subject: "tool:x",
+        key: "state",
+        value: "open",
+        createdAt: 32,
+      },
+      ref(top),
+    );
+    const r = note(WREN, "3lwithdrawn", 21, 33, a);
+    const replaced = {
+      ...top,
+      cid: "bafybobreplaced",
+      value: { ...(top.value as object), value: "other" },
+    };
+    const reader = read([...bob, a, r]);
+    for (const snapshot of [
+      [...bob.slice(0, 31), replaced, a, r],
+      [...bob, a, r],
+    ]) {
+      reader.observe(snapshot, { complete: true });
+      const k = keyOf(reader, "tool:x", "state", { now: 40 });
+      expect([k.latest, k.keepAll]).toEqual([undefined, []]);
+      expect(line(k, a)).toMatchObject({ retracted: true, retractedBy: [r.uri] });
+    }
+  });
+
+  it("the almanac answers over a chain of 1,000 retractions without error", () => {
+    const B32 = "abcdefghijklmnopqrstuvwxyz234567";
+    const cid = (n: number) => `bafylong${B32[Math.floor(n / 32) % 32]}${B32[n % 32]}`;
+    const chain = Array.from({ length: 1_001 }, (_, n) =>
+      claim(
+        FERN,
+        `3llong${n}`,
+        cid(n),
+        { subject: "topic:long", key: "k", value: `v${n}`, createdAt: n },
+        n === 0
+          ? {}
+          : { negates: { uri: `at://${FERN}/${CLAIM_NSID}/3llong${n - 1}`, cid: cid(n - 1) } },
+      ),
+    );
+    const k = keyOf(read(chain), "topic:long", "k");
+    expect(k.keepAll).toEqual([{ author: FERN, value: "v1000", uri: chain[1_000]?.uri }]);
+    expect(k.claims.find((c) => c.value === "v999")?.retracted).toBe(true);
+  }, 30_000);
+
+  it("a record withheld by opt-in keeps its retraction in force, and its dispute marks nothing", () => {
+    const hello = claim(GROVE, "3lhello", cidFor(22), {
+      subject: "topic:hello",
+      key: "k",
+      value: "hi",
+      createdAt: 1,
+    });
+    const a = fetch(WREN, "3lopen", 23, "open", 2);
+    const r = claim(
+      WREN,
+      "3lwd",
+      cidFor(24),
+      {
+        subject: GROVE,
+        key: "note",
+        value: "withdrawn",
+        createdAt: 3,
+      },
+      ref(a),
+    );
+    const other = fetch(HERON, "3lother", 25, "open", 4);
+    const d = claim(
+      FERN,
+      "3lnot",
+      cidFor(26),
+      {
+        subject: GROVE,
+        key: "note",
+        value: "wrong",
+        createdAt: 5,
+      },
+      ref(other),
+    );
+    const reader = read([hello, a, r, other, d]);
+    expect(line(urls(reader), a)?.retracted).toBe(true);
+    expect(line(urls(reader), other)?.disputedBy).toEqual([{ uri: d.uri, author: FERN }]);
+    reader.observe([a, r, other, d], { complete: true });
+    expect(withheldCount(reader, NOW)).toBe(2);
+    const k = urls(reader);
+    expect(k.keepAll).toEqual([{ author: HERON, value: "open", uri: other.uri }]);
+    expect(k.conflict).toBe(false);
+    expect(line(k, a)).toMatchObject({ retracted: true, retractedBy: [r.uri] });
+    expect(line(k, other)?.disputedBy).toEqual([]);
+    const json = [...viewRecords(almanac(reader, { now: NOW })).values()].join("\n");
+    expect(json).not.toContain(d.uri);
+    expect(json).not.toContain("withdrawn");
   });
 
   it("a dispute dated after now marks nothing until its time comes", () => {

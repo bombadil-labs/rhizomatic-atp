@@ -278,7 +278,16 @@ export function almanac(reader: AtReader, options: AlmanacOptions): SubjectView[
   const trust = trusted.length === 0 ? undefined : { json, pred: parsePred(json) };
   const isClaim = (d: Delta) => subjectOf(d) !== undefined;
   const { visible } = publishable(reader, options.now);
-  const historySet = reader.set.filtered((d) => (isClaim(d) || reader.counts(d.id)) && visible(d));
+  const retracting = (d: Delta) =>
+    d.claims.pointers.some(
+      (p) =>
+        p.role === ROLES.negates &&
+        p.target.kind === "delta" &&
+        reader.set.get(p.target.deltaRef.delta)?.claims.author === d.claims.author,
+    );
+  const historySet = reader.set.filtered((d) =>
+    isClaim(d) ? visible(d) : reader.counts(d.id) && (visible(d) || retracting(d)),
+  );
   const source = deltaSource(historySet);
   const retractions = negationWitnesses(
     source,

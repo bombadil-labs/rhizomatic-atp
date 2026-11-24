@@ -1,7 +1,12 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { AtReader, CLAIM_NSID, type FetchedRecord } from "../src/index.js";
-import { almanac, viewRecords, type SubjectView } from "../apps/almanac/almanac.js";
+import {
+  almanac,
+  viewRecords,
+  type AlmanacOptions,
+  type SubjectView,
+} from "../apps/almanac/almanac.js";
 import { tidAtMs } from "./tid.js";
 
 const DIDS = ["did:plc:propa", "did:plc:propb", "did:plc:propc", "did:plc:propd"];
@@ -260,17 +265,25 @@ function model(w: World): Answer[] {
     r.negates === undefined
       ? undefined
       : all.find((t) => t.uri === r.negates?.uri && t.cid === r.negates.cid);
-  const blocked = (r: ModelRecord): boolean => {
+  const onCycle = (r: ModelRecord): boolean => {
     const path: ModelRecord[] = [];
     for (let at: ModelRecord | undefined = r; at !== undefined && negating(at);) {
-      if (path.includes(at) || path.length > 32) return true;
+      if (path.includes(at)) return at === r;
       path.push(at);
       at = targetOf(at);
     }
     return false;
   };
-  const negator = (m: ModelRecord) =>
-    published(m) && negating(m) && m.at <= NOW && targetOf(m) !== undefined && !blocked(m);
+  const negator = (m: ModelRecord) => {
+    const target = targetOf(m);
+    return (
+      target !== undefined &&
+      (published(m) || m.did === target.did) &&
+      negating(m) &&
+      m.at <= NOW &&
+      !onCycle(m)
+    );
+  };
   const memo = new Map<ModelRecord, boolean>();
   const alive = (m: ModelRecord): boolean => {
     const known = memo.get(m);
@@ -421,13 +434,38 @@ describe("reading is a function of the records, not of how they arrive", () => {
     );
   });
 
-  it("property R: no writes by another account remove an account's claim from keep-all or change whether its value is present [gap: a negation cycle through the other account's records, possible only with forged CIDs, can bring back a retracted claim]", () => {
+  it("property R: when the other account is not trusted for aliases, its writes change no value, spelling or retraction of an account's own claims, nor the key when no alias merges keys [gap: a negation cycle through the account's own records, possible only with forged CIDs, stops a retraction on it]", () => {
     const [mine, theirs] = [DIDS[0] as string, DIDS[1] as string];
-    const ownAnswers = (w: World, options: typeof PLAIN) =>
+    const own = (w: World, options: AlmanacOptions) =>
       almanac(sequence(w), options)
-        .flatMap((v) => v.keys.flatMap((k) => k.keepAll.map((a) => [v.subject, a] as const)))
-        .filter(([, a]) => a.author === mine)
-        .map(([subject, a]) => JSON.stringify([subject, a.value, a.uri]))
+        .flatMap((v) =>
+          v.keys.flatMap((k) => {
+            const key = options.aliasTrust?.length === 0 ? k.key : "";
+            const spelling = (uri: string) => k.claims.find((c) => c.uri === uri)?.spelling;
+            return [
+              ...k.keepAll
+                .filter((a) => a.author === mine)
+                .map((a) =>
+                  JSON.stringify(["answer", v.subject, key, spelling(a.uri), a.value, a.uri]),
+                ),
+              ...k.claims
+                .filter((c) => c.author === mine)
+                .map((c) =>
+                  JSON.stringify([
+                    "line",
+                    v.subject,
+                    key,
+                    c.spelling,
+                    c.uri,
+                    c.cid,
+                    c.retracted,
+                    c.retractedBy,
+                    c.source,
+                  ]),
+                ),
+            ];
+          }),
+        )
         .sort();
     const without = (w: World): World => ({
       ...w,
@@ -436,20 +474,21 @@ describe("reading is a function of the records, not of how they arrive", () => {
         versions: step.versions.map((v, slot) => (didOfSlot(w, slot) === theirs ? null : v)),
       })),
     });
-    const cycleFree = (w: World) => {
+    const ownCycleFree = (w: World) => {
       const reader = new AtReader();
       const reports = w.steps.map((_, n) => {
         const { records: rs, stale, away } = cycle(w, n);
         return reader.observe(rs, { complete: true, stale, away });
       });
-      return reports.at(-1)?.dangling.every((d) => d.reason !== "cycle") ?? true;
+      const dangling = reports.at(-1)?.dangling ?? [];
+      return dangling.every((d) => d.reason !== "cycle" || didOf(d) !== mine);
     };
     fc.assert(
-      fc.property(world, (w) => {
-        fc.pre(w.slots.some((s) => DIDS[s.did] === theirs) && cycleFree(w));
-        for (const options of [PLAIN, ALIAS]) {
-          expect(ownAnswers(w, options)).toEqual(ownAnswers(without(w), options));
-        }
+      fc.property(world, fc.subarray(DIDS), (w, aliasTrust) => {
+        fc.pre(!aliasTrust.includes(theirs));
+        fc.pre(w.slots.some((s) => DIDS[s.did] === theirs) && ownCycleFree(w));
+        const options = { now: NOW, aliasTrust };
+        expect(own(w, options)).toEqual(own(without(w), options));
       }),
       { ...RUNS, maxSkipsPerRun: 1000 },
     );

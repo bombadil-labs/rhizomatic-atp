@@ -91,9 +91,12 @@ negating record.
 - For any other target, it negates only the target's claim.
 - The reader needs that exact URI and CID. Otherwise the ref is `dangling`, reason `unseen`.
 - The reader never guesses a target.
-- A chain of refs through `live` or `stale` records that loops is `cycle`. A chain of up to 32
-  refs works. One of 33 or more is `too deep`.
-  Such a chain makes no negation.
+- A record whose chain of refs through `live` or `stale` records returns to it is `cycle`. It
+  makes no negation. A record whose chain only enters a cycle still negates its own target.
+- A chain of any length still makes each direct negation. A long chain is not an error.
+- A negation also negates its target's own negations, down to 32 levels (`MAX_NEGATION_CHAIN`).
+  Past 32 levels, a record does not cancel the effect of a record further down the chain.
+- So each record makes at most 33 deltas, and the work is linear in the length of a chain.
 - A record may negate an earlier CID at its own URI. It may not negate its own URI and CID.
 - To edit a correction in place, keep `negates` on the ORIGINAL claim. A replacement that
   negates only its own previous version withdraws the correction, and the first claim answers
@@ -418,11 +421,33 @@ The almanac never picks a winner. A negation has one of two effects. Its author 
 - A negation can name another negation. A retraction of a dispute ends the dispute.
 - A retraction of a retraction brings the first claim back.
 - A dispute of a dispute changes nothing about the first claim. Both stay marked.
-- A chain that loops, or one longer than 32 refs, makes no negation. So it retracts and disputes
-  nothing.
+- A record on a negation cycle makes no negation. So it retracts and disputes nothing.
+- A long chain behind a claim does not stop a retraction of that claim. The retraction depends
+  only on the retracting record, its target, and the target author's own records.
 - A record that names its own URI and CID is refused.
 - The rhizomatic negation reader decides which retractions take effect. Its suppression rule
   counts a negation only when the negation's author is the target's author.
+
+What another account cannot do, and the limits of that promise:
+
+- An account that is not in `aliasTrust` cannot remove another account's claim from `keepAll`.
+- It cannot change whether that claim's value is present, or whether that claim is retracted.
+- An account in `aliasTrust` can merge two keys. Then each author has one value for the merged
+  key, the newest. So an older value of another author leaves `keepAll` for that key.
+- No account is in `aliasTrust` by default. Only `npm run poll --alias-trust` sets it. `serve`
+  and `stage` set no alias trust.
+- With aliases on, a merged key is named by its first current spelling. So another account's claim
+  can change that name. The values and each claim's own spelling do not change.
+- The size bounds are not fair yet. This limit existed before retraction and dispute.
+- One account can write so many large claims on a subject that its record is `tooLarge`, with no
+  answers.
+- One account can write so many subjects that other subjects fall outside the 9,999 that are
+  published.
+- A later change will make the bounds fair, by cutting an account's own volume first.
+- A record whose chain returns to it makes no negation. An honest PDS cannot make such a chain,
+  because each ref names the CID of an earlier record. The bridge does not check CIDs. So a PDS
+  that lies can put another account's records on a cycle with a retraction. That retraction then
+  stops.
 
 Each key also lists its claims: every published record ever read with a time at or before `now`.
 Each line has the author, value, URI, CID, `createdAt` (the time as a datetime string), `timeFrom`
@@ -454,8 +479,13 @@ each part.
   claim record of its own, dated at or before `now`. A stale opt-in holds, because a repository
   that cannot be read has not withdrawn it. A negation of that record does not revoke the
   opt-in: no other account can opt someone in or out.
-- Such a claim is withheld from the answers and the claims list. Its negations do not count. The
-  index counts withheld claims in `withheld`, as a number only.
+- Such a claim is withheld from the answers and the claims list. The index counts withheld
+  claims in `withheld`, as a number only.
+- A withheld record that retracts its author's own claim still retracts it. The retracted claim's
+  line still names the withheld record in `retractedBy`.
+- A withheld record that disputes another author's claim does nothing. It leaves no mark.
+- Every record is a claim. So a retraction record opts its author in, as any claim does. An author
+  with a retracted claim and its retraction is opted in.
 - When the account writes a claim, the withheld claims appear. When it deletes all its claims,
   they are withheld again.
 - Self-claims and `topic:`, `tool:` and `pds:` subjects are not affected.
@@ -871,7 +901,7 @@ Limits:
   a CID the reader has seen, and a restarted reader may admit that body.
 - Without signatures, a PDS that lies in both the listing and the URI can attribute a claim to another DID.
 - A negation cycle needs a CID that does not match its record. The bridge does not check CIDs.
-  So a PDS that lies can make such a cycle. The cycle stops a retraction that it passes through.
+  So a PDS that lies can make such a cycle. A retraction on the cycle stops.
 - When `npm run poll` cannot save its state file, it prints `state_save_failed` and exits 1.
 - The `poll` CLI keeps no reader between runs. With `--state`, it primes its reader from the saved
   snapshots, as `serve` does. It shows no `replaced` or `gone` history from earlier runs.

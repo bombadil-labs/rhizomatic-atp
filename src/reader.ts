@@ -17,7 +17,7 @@ export interface Dangling {
   readonly uri: string;
   readonly cid: string;
   readonly ref: StrongRef;
-  readonly reason: "unseen" | "cycle" | "too deep";
+  readonly reason: "unseen" | "cycle";
 }
 
 export interface ObserveReport {
@@ -133,42 +133,58 @@ export class AtReader {
       c.record.negates === undefined
         ? undefined
         : this.admitted.get(refKey(c.record.negates))?.claim;
-    const blocked = new Map<string, Dangling["reason"]>();
+    const onCycle = new Set<string>();
+    const done = new Set<string>();
     for (const { claim } of this.admitted.values()) {
-      const path = new Set<string>();
-      for (let at = negating(claim) ? claim : undefined; at !== undefined;) {
-        if (path.has(refKey(at))) blocked.set(refKey(claim), "cycle");
-        else if (path.size > MAX_NEGATION_CHAIN) blocked.set(refKey(claim), "too deep");
-        if (blocked.has(refKey(claim))) break;
-        path.add(refKey(at));
+      const path = new Map<string, number>();
+      let at: MappedClaim | undefined = negating(claim) ? claim : undefined;
+      while (at !== undefined && !done.has(refKey(at)) && !path.has(refKey(at))) {
+        path.set(refKey(at), path.size);
         const next = targetOf(at);
         at = next !== undefined && negating(next) ? next : undefined;
       }
+      const start = at === undefined ? undefined : path.get(refKey(at));
+      for (const [key, index] of path) {
+        if (start !== undefined && index >= start) onCycle.add(key);
+        done.add(key);
+      }
     }
     const dangling: Dangling[] = [];
-    const memo = new Map<string, readonly Delta[]>();
-    const deltasOf = (claim: MappedClaim): readonly Delta[] => {
-      const done = memo.get(refKey(claim));
-      if (done !== undefined) return done;
-      const out: Delta[] = [claim.delta];
-      const ref = claim.record.negates;
-      const target = targetOf(claim);
-      if (ref !== undefined && negating(claim)) {
-        const reason = blocked.get(refKey(claim)) ?? (target === undefined ? "unseen" : undefined);
-        if (reason !== undefined) dangling.push({ uri: claim.uri, cid: claim.cid, ref, reason });
-        else if (target !== undefined) {
-          for (const d of negating(target) ? deltasOf(target) : [target.delta]) {
-            out.push(negationDelta(claim, d.id));
+    const memo = new Map<string, readonly (readonly [Delta, number])[]>();
+    const deltasOf = (top: MappedClaim): readonly (readonly [Delta, number])[] => {
+      const pending: MappedClaim[] = [];
+      for (let at: MappedClaim | undefined = top; at !== undefined && !memo.has(refKey(at));) {
+        pending.push(at);
+        const target = targetOf(at);
+        const onward: boolean = negating(at) && !onCycle.has(refKey(at));
+        at = target !== undefined && onward && negating(target) ? target : undefined;
+      }
+      for (const claim of pending.reverse()) {
+        const out: (readonly [Delta, number])[] = [[claim.delta, 0]];
+        const ref = claim.record.negates;
+        const target = targetOf(claim);
+        if (ref !== undefined && negating(claim)) {
+          const reason = onCycle.has(refKey(claim))
+            ? "cycle"
+            : target === undefined
+              ? "unseen"
+              : undefined;
+          if (reason !== undefined) dangling.push({ uri: claim.uri, cid: claim.cid, ref, reason });
+          else if (target !== undefined) {
+            const below = negating(target) ? deltasOf(target) : [[target.delta, 0] as const];
+            for (const [d, level] of below) {
+              if (level < MAX_NEGATION_CHAIN) out.push([negationDelta(claim, d.id), level + 1]);
+            }
           }
         }
+        memo.set(refKey(claim), out);
       }
-      memo.set(refKey(claim), out);
-      return out;
+      return memo.get(refKey(top)) ?? [];
     };
     const set = new DeltaSet();
     const recordOf = new Map<string, MappedClaim>();
     for (const { claim } of this.admitted.values()) {
-      for (const d of deltasOf(claim)) {
+      for (const [d] of deltasOf(claim)) {
         set.add(d);
         recordOf.set(d.id, claim);
       }

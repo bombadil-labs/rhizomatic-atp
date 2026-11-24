@@ -487,39 +487,94 @@ describe("the reader keeps what it has read", () => {
     ]);
   });
 
-  it("a chain of exactly MAX_NEGATION_CHAIN refs negates, and one more ref is too deep", () => {
-    const chain = (refs: number) =>
-      Array.from({ length: refs + 1 }, (_, i) =>
-        rec(
-          ALICE,
-          `ch${i}`,
-          `bafych${"abcdefghijklmnopqrstuvwxyz234567"[i % 32]}${i >= 32 ? "x" : ""}`,
-          {
-            ...base,
-            value: `v${i}`,
-            ...(i < refs
-              ? {
-                  negates: {
-                    uri: `at://${ALICE}/${CLAIM_NSID}/ch${i + 1}`,
-                    cid: `bafych${"abcdefghijklmnopqrstuvwxyz234567"[(i + 1) % 32]}${i + 1 >= 32 ? "x" : ""}`,
-                  },
-                }
-              : {}),
-          },
-        ),
-      );
-    const exact = new AtReader();
-    const ok = exact.observe(chain(MAX_NEGATION_CHAIN), { complete: true });
-    expect(ok.dangling).toEqual([]);
-    const head = chain(MAX_NEGATION_CHAIN)[0] as FetchedRecord;
-    expect(exact.set.size).toBeGreaterThan(MAX_NEGATION_CHAIN + 1);
-    expect(liveIds(exact)).toContain(idOf(head));
-    const over = new AtReader();
-    const records33 = chain(MAX_NEGATION_CHAIN + 1);
-    const report = over.observe(records33, { complete: true });
-    expect(report.dangling.map((d) => [d.uri, d.reason])).toEqual([
-      [(records33[0] as FetchedRecord).uri, "too deep"],
-    ]);
+  describe("a direct negation does not depend on its target's own chain", () => {
+    const B32 = "abcdefghijklmnopqrstuvwxyz234567";
+    const cidOf = (tag: string, n: number) => {
+      let out = "";
+      for (let k = n; out === "" || k > 0; k = Math.floor(k / 32)) out = B32[k % 32] + out;
+      return `bafy${tag}${out}`;
+    };
+    const link = (did: string, tag: string, n: number, refs: boolean, value = `v${n}`) =>
+      rec(did, `${tag}${n}`, cidOf(tag, n), {
+        ...base,
+        value,
+        ...(refs
+          ? { negates: { uri: `at://${did}/${CLAIM_NSID}/${tag}${n - 1}`, cid: cidOf(tag, n - 1) } }
+          : {}),
+      });
+    const chainOf = (did: string, tag: string, length: number) =>
+      Array.from({ length }, (_, n) => link(did, tag, n, n > 0));
+    const negations = (reader: AtReader, by: FetchedRecord) =>
+      [...reader.set]
+        .filter((d) => reader.recordOf(d.id)?.uri === by.uri && d.id !== idOf(by))
+        .map((d) => d.claims.pointers.find((p) => p.role === "negates"))
+        .flatMap((p) => (p?.target.kind === "delta" ? [p.target.deltaRef.delta] : []));
+
+    it("a retraction stays when the target's chain through another account grows past MAX_NEGATION_CHAIN refs", () => {
+      const bob = chainOf(BOB, "bc", MAX_NEGATION_CHAIN);
+      const top = bob[MAX_NEGATION_CHAIN - 1] as FetchedRecord;
+      const a = rec(ALICE, "a", "bafyalicea", {
+        ...base,
+        value: "open",
+        negates: { uri: top.uri, cid: top.cid },
+      });
+      const r = rec(ALICE, "r", "bafyalicer", {
+        ...base,
+        value: "withdrawn",
+        negates: { uri: a.uri, cid: a.cid },
+      });
+      const replaced = { ...top, cid: "bafybobreplaced", value: { ...base, value: "other" } };
+      const reader = new AtReader();
+      reader.observe([...bob.slice(0, -1), top, a, r], { complete: true });
+      for (const snapshot of [
+        [...bob.slice(0, -1), replaced, a, r],
+        [...bob.slice(0, -1), top, a, r],
+      ]) {
+        const report = reader.observe(snapshot, { complete: true });
+        expect(report.dangling).toEqual([]);
+        expect(negations(reader, r)).toContain(idOf(a));
+        expect(liveIds(reader)).not.toContain(idOf(a));
+      }
+      expect(reader.statusOf(top)).toBe("live");
+    });
+
+    it("a chain of 1,000 refs reads without error, each link negates its target, and no record holds more than MAX_NEGATION_CHAIN + 1 deltas", () => {
+      const chain = chainOf(ALICE, "lc", 1_001);
+      const reader = new AtReader();
+      const report = reader.observe(chain, { complete: true });
+      expect(report.dangling).toEqual([]);
+      const perRecord = new Map<string, number>();
+      const targets = new Set<string>();
+      for (const d of reader.set) {
+        const uri = reader.recordOf(d.id)?.uri ?? "";
+        perRecord.set(uri, (perRecord.get(uri) ?? 0) + 1);
+        const p = d.claims.pointers.find((x) => x.role === "negates");
+        if (p?.target.kind === "delta") targets.add(`${uri} ${p.target.deltaRef.delta}`);
+      }
+      for (let n = 1; n < chain.length; n++) {
+        const below = idOf(chain[n - 1] as FetchedRecord);
+        expect(targets.has(`${(chain[n] as FetchedRecord).uri} ${below}`)).toBe(true);
+      }
+      expect(Math.max(...perRecord.values())).toBe(MAX_NEGATION_CHAIN + 1);
+      expect(liveIds(reader)).toContain(idOf(chain[1_000] as FetchedRecord));
+    }, 30_000);
+
+    it("a record whose chain enters a cycle still negates its target; only the records on the cycle are refused", () => {
+      const X = rec(ALICE, "x", "bafycyclex", {
+        ...base,
+        negates: { uri: `at://${ALICE}/${CLAIM_NSID}/y`, cid: "bafycycley" },
+      });
+      const Y = rec(ALICE, "y", "bafycycley", { ...base, negates: { uri: X.uri, cid: X.cid } });
+      const Z = rec(ALICE, "z", "bafycyclez", { ...base, negates: { uri: X.uri, cid: X.cid } });
+      const reader = new AtReader();
+      const report = reader.observe([X, Y, Z], { complete: true });
+      expect(report.dangling.map((d) => [d.uri, d.reason])).toEqual([
+        [X.uri, "cycle"],
+        [Y.uri, "cycle"],
+      ]);
+      expect(negations(reader, X)).toEqual([]);
+      expect(negations(reader, Z)).toEqual([idOf(X)]);
+    });
   });
 
   it("a repository read as fresh marks its missing records gone, and a stale one marks its records stale while its negation stays in force", () => {
