@@ -10,7 +10,18 @@ const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 /** One UTF-8 JSON value in which no object repeats a name. */
 export function strictJson(bytes) {
   const text = utf8.decode(bytes);
-  const value = JSON.parse(text);
+  const value = JSON.parse(text, (name, item, context) => {
+    if (!name.isWellFormed() || (typeof item === "string" && !item.isWellFormed())) {
+      throw new SyntaxError("invalid Unicode");
+    }
+    if (
+      typeof item === "number" &&
+      (!Number.isSafeInteger(item) || String(item) !== context.source)
+    ) {
+      throw new SyntaxError("expected decimal integer");
+    }
+    return item;
+  });
   // The text is valid JSON here, so a string right before a colon is a member name.
   const names = [];
   let last = "";

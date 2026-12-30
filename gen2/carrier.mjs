@@ -4,7 +4,7 @@ import {
   COLLECTION,
   inspectJsonDelivery,
   MAX_BLOB,
-  MAX_JSON,
+  MAX_REPLY,
   prepareJsonRecord,
   readRecordReply,
 } from "rhizomatic/at";
@@ -21,22 +21,24 @@ export const MAX_FILE = MAX_BLOB + 1_024;
 
 const MIME = "application/octet-stream";
 const hex = (bytes) => Buffer.from(bytes).toString("hex");
+const isCid = (cid) => typeof cid === "string" && /^bafyrei[a-z2-7]{51}[aeimquy4]$/.test(cid);
 const isKey = (text) => /^[0-9a-f]{64}$/.test(text);
 const uriOf = (did, key) => `at://${did}/${COLLECTION}/${key}`;
 
-/** The exact claim file of one assertion and its author's proof by the expected signer. */
-function claimFile(members, signer) {
+/** The exact claim file of one assertion and its author's proof by the named author. */
+function claimFile(members) {
   const body = members.find(({ outcome }) => outcome.kind === "body");
   const proof = members.find(({ outcome }) => outcome.kind === "proof");
   if (members.length !== 2 || !body || !proof) {
     throw new Refusal("a claim needs exactly one assertion and one author proof");
   }
-  if (hex(body.outcome.body.author) !== signer || hex(proof.outcome.signer) !== signer) {
-    throw new Refusal("a claim is not from the expected signer");
+  const author = hex(body.outcome.body.author);
+  if (hex(proof.outcome.signer) !== author) {
+    throw new Refusal("the proof signer is not the author");
   }
   const file = exportClaim(body.bytes, [proof.bytes]);
   if (!file.ok) throw new Refusal(`a claim did not verify: ${file.reason}`);
-  return file.bytes;
+  return { bytes: file.bytes, author };
 }
 
 /** Reads and checks one member at its exact location. Success needs the record and any blob. */
@@ -44,7 +46,7 @@ async function readMember(pds, did, key, cid) {
   const reply = await pds.get(
     "com.atproto.repo.getRecord",
     { repo: did, collection: COLLECTION, rkey: key },
-    { max: MAX_JSON },
+    { max: MAX_REPLY },
   );
   const read = readRecordReply(did, key, reply);
   if (!read.ok) throw new Refusal(`record ${key}: the reply is not usable`);
@@ -67,12 +69,7 @@ async function readMember(pds, did, key, cid) {
 /** The commit the PDS reports. An unhosted DID fails here, so no read goes to another service. */
 async function latestCommit(pds, did) {
   const { cid, rev } = await pds.getJson("com.atproto.sync.getLatestCommit", { did });
-  if (
-    typeof cid !== "string" ||
-    !/^bafyrei[a-z2-7]{52}$/.test(cid) ||
-    typeof rev !== "string" ||
-    !/^[2-7a-j][2-7a-z]{12}$/.test(rev)
-  ) {
+  if (!isCid(cid) || typeof rev !== "string" || !/^[2-7a-j][2-7a-z]{12}$/.test(rev)) {
     throw new Refusal("com.atproto.sync.getLatestCommit answered with an invalid commit");
   }
   return { cid, rev };
@@ -82,13 +79,15 @@ async function latestCommit(pds, did) {
 export function prepareClaim(file, signer) {
   const read = inspectFile(file);
   if (!read.ok) throw new Refusal(`not a claim file: ${read.reason}`);
-  if (Buffer.compare(claimFile(read.members, signer), file) !== 0) {
+  const claim = claimFile(read.members);
+  if (claim.author !== signer) throw new Refusal("a claim is not from the expected signer");
+  if (Buffer.compare(claim.bytes, file) !== 0) {
     throw new Refusal("the file is not the exact claim export");
   }
   return read.members.map(({ bytes, outcome }) => {
     const record = prepareJsonRecord(bytes);
     if (!record.ok) throw new Refusal(`the ${outcome.kind} does not fit this carrier`);
-    return { ...record, kind: outcome.kind };
+    return { ...record, bytes, kind: outcome.kind };
   });
 }
 
@@ -149,7 +148,8 @@ export async function publish(pds, { did, token, records, report }) {
       }
     }
     try {
-      await readMember(pds, did, key, cid);
+      const observed = await readMember(pds, did, key, cid);
+      if (Buffer.compare(observed.bytes, record.bytes) !== 0) throw new Refusal("member conflict");
     } catch (error) {
       if (!(error instanceof Refusal)) throw error;
       const cause = failure ? `${failure.message}; ` : "";
@@ -181,7 +181,7 @@ async function listRecords(pds, did) {
     for (const entry of answer.records) {
       const uri = entry?.uri;
       const key = typeof uri === "string" ? uri.slice(-64) : "";
-      if (!isKey(key) || uri !== uriOf(did, key) || typeof entry.cid !== "string") {
+      if (!isKey(key) || uri !== uriOf(did, key) || !isCid(entry.cid)) {
         throw new Refusal("the record list has an invalid entry");
       }
       if (listed.has(key)) throw new Refusal("the record list repeats a key");
@@ -226,11 +226,14 @@ export async function pull(pds, { did, signer }) {
   const files = new Map();
   for (const [ref, members] of groups) {
     try {
-      files.set(ref, claimFile(members, signer));
+      // Check other authors too. An incomplete group invalidates the entire observation.
+      const claim = claimFile(members);
+      if (claim.author === signer) files.set(ref, claim.bytes);
     } catch (error) {
       if (error instanceof Refusal) throw new Refusal(`claim ${ref}: ${error.message}`);
       throw error;
     }
   }
+  if (!files.size) throw new Refusal("no claim from the expected signer");
   return { files, commit: after };
 }

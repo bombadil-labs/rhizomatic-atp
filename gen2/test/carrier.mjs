@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { after, afterEach, before, beforeEach, test } from "node:test";
+import { localSigner } from "rhizomatic/algebra";
 import { signAssertion } from "rhizomatic/assertion";
 import { COLLECTION, MAX_BLOB, MAX_INLINE, prepareJsonRecord } from "rhizomatic/at";
 import { encodeFile, exportClaim, readFile as members } from "rhizomatic/file";
@@ -346,7 +347,7 @@ test("pull refuses an incomplete, unpaired, foreign or empty collection", async 
   pds = fakePds();
   pds.hold(BODY);
   pds.hold(signAssertion(BODY, "co-sign", Buffer.alloc(32, 7)).proof);
-  await refusesPull(/expected signer/);
+  await refusesPull(/signer is not the author/);
 
   pds = fakePds();
   for (const member of [BODY, PROOF]) pds.hold(member);
@@ -357,6 +358,31 @@ test("pull refuses an incomplete, unpaired, foreign or empty collection", async 
     ),
   );
   await refusesPull(/neither an assertion nor a proof/);
+});
+
+test("a shared DID yields only the selected author's claims after every group verifies", async () => {
+  const seed = Buffer.alloc(32, 7);
+  const author = Buffer.from(localSigner(seed).key);
+  const body = Buffer.from(BODY);
+  author.copy(body, body.indexOf(Buffer.from(SIGNER, "hex")));
+  const proof = signAssertion(body, "author", seed).proof;
+  pds.hold(proof);
+  pds.hold(body);
+  await refusesPull(/no claim from the expected signer/);
+  pds.hold(BODY);
+  pds.hold(PROOF);
+  assert.equal((await pull()).code, 0);
+  assert.deepEqual(await readdir(join(dir, "out")), [REF + ".cbor"]);
+  const second = join(dir, "second");
+  const options = common.map((v) => (v === SIGNER ? author.toString("hex") : v));
+  assert.equal((await cli(["pull", ...options, "--out", second])).code, 0);
+  assert.deepEqual(await readdir(second), [sha(body) + ".cbor"]);
+  await rm(join(dir, "out"), { recursive: true });
+  pds.records.delete(sha(proof));
+  await refusesPull(/exactly one/);
+  proof[proof.length - 40] ^= 1;
+  pds.hold(proof);
+  await refusesPull(/did not verify/);
 });
 
 test("pull refuses a repository that changes and a commit that is malformed", async () => {
@@ -430,7 +456,14 @@ test("pull never writes into an existing path", async () => {
 test("control JSON has no repeated name at any depth", () => {
   const parse = (text) => strictJson(Buffer.from(text));
   assert.deepEqual(parse('{"a":{"a":"{\\"a\\":"},"b":[{"a":1},{"a":2}]}').b.length, 2);
-  for (const text of ['{"a":1,"a":2}', '{"b":[{"a":1,"\\u0061":2}]}', "\ufeff{}", "{} {}"]) {
+  for (const text of [
+    '{"size":32769.0}',
+    '{"size":32769e0}',
+    '{"a":1,"a":2}',
+    '{"b":[{"a":1,"\\u0061":2}]}',
+    "\ufeff{}",
+    "{} {}",
+  ]) {
     assert.throws(() => parse(text));
   }
   assert.throws(() => strictJson(Uint8Array.of(0x22, 0xff, 0x22)));

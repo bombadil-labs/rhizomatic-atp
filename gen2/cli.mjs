@@ -62,7 +62,15 @@ async function readClaimFile(path) {
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size > MAX_FILE) throw new Refusal("--file is not a claim file");
-    return new Uint8Array(await handle.readFile());
+    const bytes = Buffer.alloc(stat.size + 1);
+    let used = 0;
+    while (used < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, used, bytes.length - used);
+      if (!bytesRead) break;
+      used += bytesRead;
+    }
+    if (used !== stat.size) throw new Refusal("--file size changed");
+    return bytes.subarray(0, used);
   } finally {
     await handle.close();
   }

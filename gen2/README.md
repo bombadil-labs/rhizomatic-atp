@@ -11,21 +11,22 @@ The command has been tested only with synthetic data on a fake PDS.
 
 ## Use
 
-You need Node 24 or later. Run `npm ci` in `gen2/` first.
+Use the latest Node 24.x. Run `npm ci --ignore-scripts` in `gen2/` first.
+Check control of rhizomatic.pub before any live use.
 
-A claim file is a `.cbor` file with exactly one assertion and its author's proof: the bytes from
-`exportClaim(assertion, [authorProof])` in `rhizomatic/file`.
+A claim file is a `.cbor` file with exactly one assertion and its author's proof. Use the bytes from
+`exportClaim(assertion, [authorProof]).bytes` in `rhizomatic/file`.
 
 ```sh
-node gen2/cli.mjs publish --pds https://pds.example --did did:plc:... --signer <hex> \
+node gen2/cli.mjs publish --pds https://pds.example --did "$DID" --signer "$SIGNER" \
   --file claim.cbor --cleared < access-jwt.txt
 
-node gen2/cli.mjs pull --pds https://pds.example --did did:plc:... --signer <hex> --out claims
+node gen2/cli.mjs pull --pds https://pds.example --did "$DID" --signer "$SIGNER" --out claims
 ```
 
 - `--pds` is the exact HTTPS origin, with no path or final slash. Redirects are refused.
 - `--did` is the repository to write or read. The command does not resolve handles or DIDs.
-- `--signer` is the claim author's public key: 64 lowercase hex digits.
+- `--signer` pins the author's public key as 64 lowercase hex digits.
 - `--cleared` confirms that the claim may be public. Deletion cannot recall copies.
 - `publish` reads the access JWT from standard input only.
 - `pull` writes `<assertion-ref>.cbor` for each claim into a new directory.
@@ -40,17 +41,21 @@ only after it reads back the exact record and any blob.
 
 If a write fails or its answer is lost, that same read decides. `recovered` means the exact bytes
 are there. `unresolved` means the command could not show that. One record of the two may then
-exist. Run the same command again if the claim is still cleared.
+exist. Retry only with continuing clearance for these exact bytes. A deliberate
+removal ends that permission and requires fresh approval before republication.
 
 ## What pull does
 
-It reads the collection once and stops. It refuses the whole pull, and writes nothing, when:
+This is a one-shot subscription. The command checks every listed claim, including
+claims by other authors on the same DID. It writes only the selected author's files.
+Repeat with a fresh output path to observe another revision. Use a trusted parent
+directory with a single writer. The whole pull fails without producing output if
 
-- a record, a blob or a proof is invalid, missing or altered;
-- an assertion does not have exactly one author proof by `--signer`, or the collection holds any
-  other record;
-- the reported commit changes during the read;
-- the collection is empty, or is larger than 2,000 records or 128 MiB of members.
+- a listed record, blob or proof is invalid, missing or altered,
+- any group lacks exactly one assertion and one matching author proof,
+- the collection includes other member types or no claim matches `--signer`,
+- the reported commit changes during the read, or
+- the pull exceeds 64 pages, 2,000 records, 128 MiB of members or the 15-minute network deadline.
 
 A killed process can leave a `<out>.partial-*` directory. It never leaves a partial `--out`.
 
