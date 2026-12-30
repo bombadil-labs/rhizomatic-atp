@@ -7,7 +7,11 @@ It is separate from the bridge in the rest of this repository and shares no code
 
 The collection is `pub.rhizomatic.object2p1`, a preview. Preview records may not carry forward.
 [The Lexicon](lexicon/pub.rhizomatic.object2p1.json) is an exact copy of the specification's file.
-The command has been tested only with synthetic data on a fake PDS.
+Tests use synthetic data on loopback. A separate local trial with an unmodified
+`@atproto/pds@0.7.1`, a local PLC stand-in and a TLS proxy recovered five claims
+from three authors on one DID byte for byte. Retrying the large claim produced
+two HTTP 500 responses to create requests. Exact readback of both records and
+the blob confirmed delivery without duplicates. No public service was used.
 
 ## Use
 
@@ -67,4 +71,4 @@ that the signer made no other claims or corrections. It does not import the clai
 
 ## Test
 
-`npm test` in `gen2/`. The tests use loopback only.
+`npm test` in `gen2/` runs the suite against a simulated PDS on loopback.
