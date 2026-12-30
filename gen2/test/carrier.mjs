@@ -498,3 +498,165 @@ test("control JSON has no repeated name at any depth", () => {
   }
   assert.throws(() => strictJson(Uint8Array.of(0x22, 0xff, 0x22)));
 });
+
+const resume = (steps = 2000, out = "out", options = common) =>
+  cli([
+    "pull",
+    ...options,
+    "--state",
+    join(dir, "state"),
+    "--out",
+    join(dir, out),
+    "--steps",
+    String(steps),
+  ]);
+function hold(body) {
+  const proof = signAssertion(body, "author", SEED).proof;
+  pds.hold(body);
+  pds.hold(proof);
+  return sha(proof);
+}
+
+test("one step per restart preserves pages, split pairs and partial output", async () => {
+  hold(BODY);
+  hold(LARGE);
+  let result;
+  for (let i = 0; i < 20; i++) {
+    result = await resume(1);
+    if (result.code !== 3) break;
+    assert.ok(!existsSync(join(dir, "out")));
+  }
+  assert.equal(result.code, 0, result.err);
+  assert.equal(pds.requests.filter((r) => r.method === "getRecord").length, 4);
+  assert.deepEqual(await readFile(join(dir, "out", REF + ".cbor")), Buffer.from(CLAIM));
+  assert.deepEqual(
+    await readFile(join(dir, "out", sha(LARGE) + ".cbor")),
+    Buffer.from(claimOf(LARGE)),
+  );
+});
+
+test("a feed over 2000 records survives a lost response and a bounded pause", async () => {
+  pds.pageSize = 100;
+  const expected = new Set();
+  for (let i = 0; i < 1001; i++) {
+    const body = Buffer.from(textBody("64", 4));
+    body.write(String(i).padStart(4, "0"), body.length - 5);
+    hold(body);
+    expected.add(sha(body) + ".cbor");
+  }
+  let calls = 0;
+  pds.on.getRecord = (usual) => (++calls === 1000 ? null : usual());
+  const interrupted = await resume();
+  assert.equal(interrupted.code, 1, interrupted.err);
+  assert.match(interrupted.err, /getRecord did not complete/);
+  assert.ok(!existsSync(join(dir, "out")));
+  const paused = await resume();
+  assert.equal(paused.code, 3, paused.err);
+  assert.ok(!existsSync(join(dir, "out")));
+  const result = await resume();
+  assert.equal(result.code, 0, result.err);
+  assert.deepEqual(new Set(await readdir(join(dir, "out"))), expected);
+  assert.equal(calls, 2003);
+});
+
+test("a changed listing reuses matching CIDs, excludes deletions and keeps the earlier export", async () => {
+  hold(BODY);
+  const largeProof = hold(LARGE);
+  assert.equal((await resume()).code, 0);
+  const first = join(dir, "out");
+  assert.equal((await readdir(first)).length, 2);
+  pds.requests = [];
+  for (const key of [sha(LARGE), largeProof]) pds.records.delete(key);
+  const newer = { cid: prepareJsonRecord(LARGE).cid, rev: "3jzfcijpj2z2c" };
+  pds.on.getLatestCommit = () => json(200, newer);
+  const second = await resume(2000, "next");
+  assert.equal(second.code, 0, second.err);
+  assert.deepEqual(await readdir(join(dir, "next")), [REF + ".cbor"]);
+  assert.equal((await readdir(first)).length, 2);
+  assert.ok(!pds.requests.some((r) => r.method === "getRecord" || r.method === "getBlob"));
+  pds.on.getLatestCommit = () => json(200, HEAD);
+  assert.match((await resume(2000, "third")).err, /older/);
+  pds.on.getLatestCommit = () => json(200, { ...newer, cid: HEAD.cid });
+  assert.match((await resume(2000, "third")).err, /conflicting/);
+  pds.on.getLatestCommit = () => json(200, newer);
+  assert.match((await resume(2000, "third")).err, /conflicting/);
+  assert.ok(!existsSync(join(dir, "third")));
+});
+
+test("a head change at publication cannot leak a partial or combine two listings", async () => {
+  hold(BODY);
+  let newer = false;
+  const changed = { cid: prepareJsonRecord(LARGE).cid, rev: "3jzfcijpj2z2c" };
+  pds.on.getLatestCommit = () => json(200, newer ? changed : HEAD);
+  pds.on.getRecord = (usual) => {
+    newer = true;
+    return usual();
+  };
+  assert.match((await resume()).err, /changed during/);
+  assert.ok(!existsSync(join(dir, "out")));
+  pds.records.clear();
+  hold(LARGE);
+  const retry = await resume();
+  assert.equal(retry.code, 0, retry.err);
+  assert.deepEqual(await readdir(join(dir, "out")), [sha(LARGE) + ".cbor"]);
+});
+
+test("a checkpoint binds the origin, DID and author before making requests", async () => {
+  hold(BODY);
+  assert.equal((await resume(1)).code, 3);
+  pds.requests = [];
+  for (const [v, r] of [
+    [SIGNER, "0".repeat(64)],
+    [DID, "did:example:y"],
+    [ORIGIN, "https://other.test"],
+  ]) {
+    assert.match(
+      (
+        await resume(
+          10,
+          "out",
+          common.map((x) => (x === v ? r : x)),
+        )
+      ).err,
+      /different subscription/,
+    );
+  }
+  for (const n of [0, 2001, "2e1"]) assert.equal((await resume(n)).code, 2);
+  assert.deepEqual(pds.requests, []);
+  assert.equal((await resume()).code, 0);
+});
+
+test("a failed page rolls back the whole page without skipping a claim", async () => {
+  hold(BODY);
+  pds.pageSize = 2;
+  pds.on.listRecords = (usual) => {
+    const { records } = JSON.parse(usual().body);
+    return json(200, { records: [records[0], records[0]] });
+  };
+  assert.match((await resume()).err, /repeats a key/);
+  assert.ok(!existsSync(join(dir, "out")));
+  delete pds.on.listRecords;
+  assert.equal((await resume()).code, 0);
+});
+
+test("a repeated cursor across restarts is refused and long runs of empty pages pause", async () => {
+  let n = 0;
+  pds.on.listRecords = () => json(200, { records: [], cursor: String((n++ % 64) + 1) });
+  assert.equal((await resume()).code, 3);
+  assert.match((await resume()).err, /repeats a cursor/);
+  assert.ok(!existsSync(join(dir, "out")));
+});
+
+test("a suspended pull rejects broken proofs even for other authors", async () => {
+  hold(BODY);
+  const seed = Buffer.alloc(32, 7);
+  const body = Buffer.from(BODY);
+  Buffer.from(localSigner(seed).key).copy(body, body.indexOf(Buffer.from(SIGNER, "hex")));
+  const proof = signAssertion(body, "author", seed).proof;
+  proof[proof.length - 40] ^= 1;
+  pds.hold(body);
+  pds.hold(proof);
+  assert.equal((await resume(2)).code, 3);
+  assert.match((await resume()).err, /did not verify/);
+  assert.ok(!existsSync(join(dir, "out")));
+});

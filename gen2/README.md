@@ -35,7 +35,7 @@ node gen2/cli.mjs pull --pds https://pds.example --did "$DID" --signer "$SIGNER"
 - `publish` reads the access JWT from standard input only.
 - `pull` writes `<assertion-ref>.cbor` for each claim into a new directory.
 
-The exit code is 0 for success, 1 for a refusal and 2 for wrong arguments.
+The exit code is 0 for success, 1 for a refusal, 2 for wrong arguments and 3 for a saved pause.
 
 ## What publish does
 
@@ -48,9 +48,9 @@ are there. `unresolved` means the command could not show that. One record of the
 exist. Retry only with continuing clearance for these exact bytes. A deliberate
 removal ends that permission and requires fresh approval before republication.
 
-## What pull does
+## One-shot pull
 
-This is a one-shot subscription. The command checks every listed claim, including
+Without `--state`, the whole pull must fit in memory and in one attempt. The command checks every listed claim, including
 claims by other authors on the same DID. It writes only the selected author's files.
 Repeat with a fresh output path to observe another revision. Use a trusted parent
 directory with a single writer. The whole pull fails without producing output if
@@ -62,6 +62,39 @@ directory with a single writer. The whole pull fails without producing output if
 - the pull exceeds 64 pages, 2,000 records, 128 MiB of members or the 15-minute network deadline.
 
 A killed process can leave a `<out>.partial-*` directory. It never leaves a partial `--out`.
+
+## Resume a large pull
+
+Keep a private checkpoint on a trusted local POSIX filesystem with SQLite locking and directory
+sync. Use one writer, and put the new output outside the checkpoint on the same filesystem.
+
+```sh
+mkdir -p work
+node gen2/cli.mjs pull --pds https://pds.example --did "$DID" --signer "$SIGNER" --state work/cache --out work/first
+```
+
+The command creates `cache` with mode 0700. Repeat on exit 3. After a network failure or a
+killed process, check the cause and rerun with continuing permission. A pause or refusal
+supplies no new result. After success use a fresh output path for each later observation.
+
+- The collection can exceed 2,000 records. Each invocation takes up to 2,000 steps. Use
+  `--steps 50` for shorter runs. A step lists a page of up to 100 entries, prunes stale
+  data, retrieves one member with any blob, checks one group or finishes the export.
+  An attempt can pause earlier at 64 pages or the 128 MiB member budget. The 15-minute
+  network deadline still applies.
+- SQLite saves the cursor with its entries, then saves each retrieved member. Every group
+  must verify, including other authors’ claims. The directory appears at `--out` by rename
+  after a final check of the reported commit. Keep the entire checkpoint intact and private,
+  including staged files and other authors’ bytes. Allow disk space for the collection
+  and staged export. A changed head or crash can leave unused partial directories.
+- Keep the origin, DID, collection and signer fixed. A newer revision starts a fresh listing.
+  Matching keys and CIDs reuse downloaded bytes. Listing pages still include record values.
+  Each export checks and writes all selected claims again. The repository must settle long
+  enough to finish. A lower revision is refused. Conflicting CIDs at one revision block it
+  until a higher revision arrives.
+- A bad cursor, damaged state or changed subscription may require a fresh directory. Doing
+  so also loses the remembered revision and any conflict. Check the target independently
+  before starting over. Keep earlier exports as historical observations.
 
 ## What a pull does not show
 
