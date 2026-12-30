@@ -8,7 +8,7 @@ import { Pds, Refusal } from "./pds.mjs";
 
 const USAGE = `usage:
   node gen2/cli.mjs publish --pds <https-origin> --did <did> --signer <hex> --file <path> --cleared
-  node gen2/cli.mjs pull --pds <https-origin> --did <did> --signer <hex> --out <new-dir>
+  node gen2/cli.mjs pull --pds <https-origin> --did <did> --signer <hex> --out <new-dir> [--state <private-dir> [--steps <1..2000>]]
 publish reads the access JWT from standard input.`;
 
 const PULL_MS = 900_000;
@@ -23,6 +23,10 @@ function readArgs(argv) {
   // `multiple` makes a repeated option visible instead of letting the last one win.
   const options = Object.fromEntries(names.map((n) => [n, { type: "string", multiple: true }]));
   if (command === "publish") options.cleared = { type: "boolean" };
+  else {
+    options.state = { type: "string", multiple: true };
+    options.steps = { type: "string", multiple: true };
+  }
   let values;
   try {
     ({ values } = parseArgs({ args, options, strict: true, allowPositionals: false }));
@@ -35,6 +39,20 @@ function readArgs(argv) {
       throw new Usage(`give --${name} exactly once`);
     }
     out[name] = values[name][0];
+  }
+  if (values.state || values.steps) {
+    if (values.state?.length !== 1 || !values.state[0])
+      throw new Usage("give --state exactly once");
+    out.state = resolve(values.state[0]);
+    if (values.steps) {
+      if (
+        values.steps.length !== 1 ||
+        !/^[1-9][0-9]{0,3}$/.test(values.steps[0]) ||
+        Number(values.steps[0]) > 2000
+      )
+        throw new Usage("--steps must be 1 to 2000");
+      out.steps = Number(values.steps[0]);
+    }
   }
   const url = URL.canParse(out.pds) ? new URL(out.pds) : null;
   if (url?.protocol !== "https:" || url.origin !== out.pds) {
@@ -132,6 +150,16 @@ export async function run(argv, { stdin, stdout, stderr, fetch }) {
       await requireNew(out);
       await lstat(dirname(out)); // A missing parent fails before any request.
       const pds = new Pds(args.pds, { fetch, signal: AbortSignal.timeout(PULL_MS) });
+      if (args.state) {
+        const { resume } = await import("./resume.mjs");
+        const result = await resume(pds, args, out, requireNew);
+        if (!result.done) {
+          say(`paused at reported revision ${result.rev}, rerun with the same options`);
+          return 3;
+        }
+        say(`pulled ${result.count} claims at reported revision ${result.rev}`);
+        return 0;
+      }
       const { files, commit } = await pull(pds, args);
       await writeNew(out, files);
       say(`pulled ${files.size} claims at reported revision ${commit.rev}`);

@@ -12,10 +12,10 @@ import { exportClaim, inspectFile } from "rhizomatic/file";
 import { Refusal } from "./pds.mjs";
 
 const PAGE = 100;
-const MAX_PAGES = 64;
+export const MAX_PAGES = 64;
 const MAX_PAGE_OCTETS = 8_388_608;
-const MAX_RECORDS = 2_000;
-const MAX_MEMBER_OCTETS = 134_217_728;
+export const MAX_RECORDS = 2_000;
+export const MAX_MEMBER_OCTETS = 134_217_728;
 /** One blob body, its 167-octet proof and the file framing, with room to spare. */
 export const MAX_FILE = MAX_BLOB + 1_024;
 
@@ -26,7 +26,7 @@ const isKey = (text) => /^[0-9a-f]{64}$/.test(text);
 const uriOf = (did, key) => `at://${did}/${COLLECTION}/${key}`;
 
 /** The exact claim file of one assertion and its author's proof by the named author. */
-function claimFile(members) {
+export function claimFile(members) {
   const body = members.find(({ outcome }) => outcome.kind === "body");
   const proof = members.find(({ outcome }) => outcome.kind === "proof");
   if (members.length !== 2 || !body || !proof) {
@@ -42,7 +42,7 @@ function claimFile(members) {
 }
 
 /** Reads and checks one member at its exact location. Success needs the record and any blob. */
-async function readMember(pds, did, key, cid) {
+export async function readMember(pds, did, key, cid) {
   const reply = await pds.get(
     "com.atproto.repo.getRecord",
     { repo: did, collection: COLLECTION, rkey: key },
@@ -67,7 +67,7 @@ async function readMember(pds, did, key, cid) {
 }
 
 /** The commit the PDS reports. An unhosted DID fails here, so no read goes to another service. */
-async function latestCommit(pds, did) {
+export async function latestCommit(pds, did) {
   const { cid, rev } = await pds.getJson("com.atproto.sync.getLatestCommit", { did });
   if (!isCid(cid) || typeof rev !== "string" || !/^[2-7a-j][2-7a-z]{12}$/.test(rev)) {
     throw new Refusal("com.atproto.sync.getLatestCommit answered with an invalid commit");
@@ -159,40 +159,52 @@ export async function publish(pds, { did, token, records, report }) {
   }
 }
 
+export async function listPage(pds, did, cursor) {
+  const answer = await pds.getJson(
+    "com.atproto.repo.listRecords",
+    {
+      repo: did,
+      collection: COLLECTION,
+      limit: PAGE,
+      ...(cursor == null ? {} : { cursor }),
+    },
+    { max: MAX_PAGE_OCTETS },
+  );
+  if (!Array.isArray(answer.records) || answer.records.length > PAGE) {
+    throw new Refusal("the record list is invalid");
+  }
+  const records = answer.records.map((entry) => {
+    const uri = entry?.uri;
+    const key = typeof uri === "string" ? uri.slice(-64) : "";
+    if (!isKey(key) || uri !== uriOf(did, key) || !isCid(entry.cid)) {
+      throw new Refusal("the record list has an invalid entry");
+    }
+    return { key, cid: entry.cid };
+  });
+  const next = answer.cursor;
+  if (
+    next !== undefined &&
+    (typeof next !== "string" || next.length === 0 || next.length > 1_024)
+  ) {
+    throw new Refusal("the record list has an invalid cursor");
+  }
+  return { records, next };
+}
+
 /** The keys and CIDs the collection lists, within fixed bounds. */
 async function listRecords(pds, did) {
   const listed = new Map();
   const cursors = new Set();
   let cursor;
   for (let page = 0; page < MAX_PAGES; page += 1) {
-    const answer = await pds.getJson(
-      "com.atproto.repo.listRecords",
-      {
-        repo: did,
-        collection: COLLECTION,
-        limit: PAGE,
-        ...(cursor === undefined ? {} : { cursor }),
-      },
-      { max: MAX_PAGE_OCTETS },
-    );
-    if (!Array.isArray(answer.records) || answer.records.length > PAGE) {
-      throw new Refusal("the record list is invalid");
-    }
-    for (const entry of answer.records) {
-      const uri = entry?.uri;
-      const key = typeof uri === "string" ? uri.slice(-64) : "";
-      if (!isKey(key) || uri !== uriOf(did, key) || !isCid(entry.cid)) {
-        throw new Refusal("the record list has an invalid entry");
-      }
+    const { records, next } = await listPage(pds, did, cursor);
+    for (const { key, cid } of records) {
       if (listed.has(key)) throw new Refusal("the record list repeats a key");
       if (listed.size === MAX_RECORDS) throw new Refusal(`more than ${MAX_RECORDS} records`);
-      listed.set(key, entry.cid);
+      listed.set(key, cid);
     }
-    cursor = answer.cursor;
-    if (cursor === undefined) return listed;
-    if (typeof cursor !== "string" || cursor === "" || cursor.length > 1_024) {
-      throw new Refusal("the record list has an invalid cursor");
-    }
+    if (next === undefined) return listed;
+    cursor = next;
     if (cursors.has(cursor)) throw new Refusal("the record list repeats a cursor");
     cursors.add(cursor);
   }
