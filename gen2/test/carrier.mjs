@@ -2,6 +2,7 @@
 // so statuses, redirects and body streams are real. `npm test` runs this file with node --test.
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -10,11 +11,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { after, afterEach, before, beforeEach, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { localSigner } from "rhizomatic/algebra";
 import { signAssertion } from "rhizomatic/assertion";
 import { COLLECTION, MAX_BLOB, MAX_INLINE, prepareJsonRecord } from "rhizomatic/at";
 import { encodeFile, exportClaim, readFile as members } from "rhizomatic/file";
-import { run } from "../cli.mjs";
+import { run } from "../command.mjs";
 import { strictJson } from "../pds.mjs";
 
 const ORIGIN = "https://pds.test";
@@ -208,6 +210,17 @@ test("blob claims round trip at both ends of the blob range, beside an inline cl
   assert.deepEqual(pulled.sort(), files.map(sha).sort());
 });
 
+test("the executable reports usage instead of silently succeeding", () => {
+  for (const command of ["publish", "pull"]) {
+    const result = spawnSync(process.execPath, [fileURLToPath(at("../cli.mjs")), command], {
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, /usage:/);
+  }
+});
+
 test("arguments must be explicit and exact, and refusals make no request", async () => {
   const path = join(dir, "in.cbor");
   await writeFile(path, CLAIM);
@@ -390,8 +403,25 @@ test("pull refuses a repository that changes and a commit that is malformed", as
   let calls = 0;
   pds.on.getLatestCommit = () => json(200, calls++ ? { ...HEAD, rev: "3jzfcijpj2z2c" } : HEAD);
   await refusesPull(/changed during the pull/);
+  calls = 0;
+  const cid = prepareJsonRecord(BODY).cid;
+  pds.on.getLatestCommit = () => json(200, calls++ ? { ...HEAD, cid } : HEAD);
+  await refusesPull(/changed during the pull/);
   pds.on.getLatestCommit = () => json(200, { ...HEAD, rev: "new" });
   await refusesPull(/invalid commit/);
+});
+
+test("pull stops at the record limit before retrieving members", async () => {
+  let count = 0;
+  pds.on.listRecords = () => {
+    const records = Array.from({ length: 100 }, () => ({
+      uri: `at://${DID}/${COLLECTION}/${sha(String(count++))}`,
+      cid: HEAD.cid,
+    }));
+    return json(200, { records, cursor: String(count) });
+  };
+  await refusesPull(/more than 2000 records/);
+  assert.ok(!pds.requests.some(({ method }) => method === "getRecord"));
 });
 
 test("pull refuses hostile lists", async () => {
