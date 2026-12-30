@@ -86,7 +86,9 @@ supplies no new result. After success use a fresh output path for each later obs
   must verify, including other authors’ claims. The directory appears at `--out` by rename
   after a final check of the reported commit. Keep the entire checkpoint intact and private,
   including staged files and other authors’ bytes. Allow disk space for the collection
-  and staged export. A changed head or crash can leave unused partial directories.
+  and one staged export. Superseded staging files are cleared in bounded steps before
+  the next export. Limit disk use and retries separately if automating pulls. A service
+  can keep offering new records or cursors indefinitely.
 - Keep the origin, DID, collection and signer fixed. A newer revision starts a fresh listing.
   Matching keys and CIDs reuse downloaded bytes. Listing pages still include record values.
   Each export checks and writes all selected claims again. The repository must settle long

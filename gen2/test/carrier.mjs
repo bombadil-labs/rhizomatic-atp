@@ -660,3 +660,37 @@ test("a suspended pull rejects broken proofs even for other authors", async () =
   assert.match((await resume()).err, /did not verify/);
   assert.ok(!existsSync(join(dir, "out")));
 });
+
+test("a moving head leaves at most one unfinished export", async () => {
+  hold(BODY);
+  hold(LARGE);
+  const stages = async () =>
+    (await readdir(join(dir, "state"))).filter((n) => n.startsWith("partial-"));
+  let n = 0;
+  pds.on.getLatestCommit = () =>
+    json(200, { ...HEAD, rev: "3jzfcijpj2z2" + "bcdef"[Math.ceil(n++ / 2)] });
+  for (let i = 0; i < 4; i++) {
+    assert.match((await resume()).err, /changed during/);
+    assert.ok((await stages()).length <= 1);
+  }
+  pds.on.getLatestCommit = () => json(200, { ...HEAD, rev: "3jzfcijpj2z2f" });
+  assert.equal((await resume()).code, 0);
+  assert.deepEqual(await stages(), []);
+});
+
+test("removing 100 small claims fits in a single refresh", async () => {
+  pds.pageSize = 100;
+  for (let i = 0; i < 100; i++) hold(textBody("78" + (i + 24).toString(16), i + 24));
+  assert.equal((await resume()).code, 0);
+  pds.records.clear();
+  hold(BODY);
+  pds.on.getLatestCommit = () => json(200, { ...HEAD, rev: "3jzfcijpj2z2c" });
+  assert.equal((await resume(2000, "next")).code, 0);
+  assert.deepEqual(await readdir(join(dir, "next")), [REF + ".cbor"]);
+});
+
+test("a second proof is refused as a claim error", async () => {
+  hold(BODY);
+  pds.hold(signAssertion(BODY, "co-sign", Buffer.alloc(32, 7)).proof);
+  assert.match((await resume()).err, /exactly one assertion/);
+});

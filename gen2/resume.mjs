@@ -1,17 +1,8 @@
 // A restartable observation of one PDS listing. As with pull, the service can omit records.
 // Spec 20 §4 motivates the checkpoint discipline. This is not a signed tree traversal.
+import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import {
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  realpathSync,
-  renameSync,
-  writeFileSync,
-  openSync,
-  fsyncSync,
-  closeSync,
-} from "node:fs";
+import * as fs from "node:fs";
 import { dirname, join } from "node:path";
 import { COLLECTION, prepareRecord } from "rhizomatic/at";
 import {
@@ -40,13 +31,20 @@ function checkpoint(db, scope) {
   const row = db.prepare("SELECT scope,value FROM progress WHERE id=1").get();
   if (row && row.scope !== scope)
     throw new Refusal("checkpoint belongs to a different subscription");
-  const state = row ? JSON.parse(row.value) : { epoch: 0 };
+  const state = row ? JSON.parse(row.value) : { epoch: 0, partial: "partial-" + randomUUID() };
   const save = db.prepare("INSERT OR REPLACE INTO progress VALUES(1,?,?)");
   function commit(change) {
     db.exec("BEGIN");
-    change();
-    save.run(scope, JSON.stringify(state));
-    db.exec("COMMIT");
+    try {
+      change();
+      save.run(scope, JSON.stringify(state));
+      db.exec("COMMIT");
+    } catch (error) {
+      if (db.isTransaction) db.exec("ROLLBACK");
+      if (error.errcode === 2067)
+        throw new Refusal("a claim needs exactly one assertion and one author proof");
+      throw error;
+    }
   }
 
   // A newer observation supersedes the cursor, never the cached bytes at identical keys and CIDs.
@@ -117,33 +115,56 @@ function checked({ key, cid, bytes, ref, kind }) {
 // File contents and their directory entry precede the marker. A crash before the marker
 // can leave just the next file, which the same group rewrites. Only the final rename is public.
 function stageFile(stage, ref, bytes) {
-  writeFileSync(join(stage, ref + ".cbor"), bytes, { flush: true, mode: 0o600 });
-  const fd = openSync(stage, "r");
+  fs.writeFileSync(join(stage, ref + ".cbor"), bytes, { flush: true, mode: 0o600 });
+  const fd = fs.openSync(stage, "r");
   try {
-    fsyncSync(fd);
+    fs.fsyncSync(fd);
   } finally {
-    closeSync(fd);
+    fs.closeSync(fd);
   }
 }
 
-async function advance(
-  db,
-  pds,
-  { did, signer, steps = MAX_RECORDS, state: dir },
-  scope,
-  out,
-  requireNew,
-) {
+// The checkpoint owns one random staging name across epochs. Reclaim a superseded
+// or interrupted rename in bounded steps before starting another export.
+function clearStage(stage) {
+  const stat = fs.lstatSync(stage, { throwIfNoEntry: false });
+  if (!stat) return true;
+  if (!stat.isDirectory()) throw new Refusal("invalid staging directory");
+  const dir = fs.opendirSync(stage);
+  try {
+    for (let n = 0; n < 100; n++) {
+      const file = dir.readSync();
+      if (!file) {
+        fs.rmdirSync(stage);
+        return true;
+      }
+      if (!file.isFile() || !/^[0-9a-f]{64}\.cbor$/.test(file.name))
+        throw new Refusal("unexpected staging entry");
+      fs.unlinkSync(join(stage, file.name));
+    }
+  } finally {
+    dir.closeSync();
+  }
+  return false;
+}
+
+async function advance(db, pds, args, scope, out, requireNew) {
+  const { did, signer } = args;
+  let steps = args.steps ?? MAX_RECORDS;
   const { state, commit, observe, page } = checkpoint(db, scope);
   const head = await latestCommit(pds, did);
   observe(head);
   const { epoch } = state;
+  if (!/^partial-[0-9a-f-]{36}$/.test(state.partial)) throw new Refusal("invalid staging name");
+  const stage = join(args.state, state.partial);
   const paused = { done: false, rev: head.rev };
   // The unique index puts unfilled records (NULL ref) first, then consecutive pairs.
   const pending = db.prepare("SELECT key,cid FROM members WHERE epoch=? AND ref IS NULL LIMIT 1");
   const fill = db.prepare("UPDATE members SET ref=?,kind=? WHERE key=?");
   const cache = db.prepare("INSERT OR REPLACE INTO payloads VALUES(?,?)");
-  const expired = db.prepare("SELECT key FROM members WHERE epoch<? LIMIT 1");
+  const expired = db.prepare(
+    "SELECT key,length(bytes) AS size FROM members LEFT JOIN payloads USING(key) WHERE epoch<? LIMIT 1",
+  );
   const prune = db.prepare(
     "DELETE FROM cursors WHERE rowid IN (SELECT rowid FROM cursors WHERE epoch<? LIMIT 100)",
   );
@@ -170,7 +191,7 @@ async function advance(
         db.prepare("DELETE FROM members WHERE key=?").run(old.key);
         db.prepare("DELETE FROM payloads WHERE key=?").run(old.key);
       });
-      octets += MAX_FILE;
+      octets += old.size ?? 0;
       continue;
     }
     const todo = pending.get(epoch);
@@ -186,8 +207,9 @@ async function advance(
       continue;
     }
     if (!state.stage) {
-      const stage = mkdtempSync(join(dir, "partial-"));
-      commit(() => Object.assign(state, { stage, after: "", count: 0 }));
+      if (!clearStage(stage)) continue;
+      fs.mkdirSync(stage, { mode: 0o700 });
+      commit(() => Object.assign(state, { stage: true, after: "", count: 0 }));
     }
     const row = nextRef.get(epoch, state.after);
     if (!row) {
@@ -195,19 +217,19 @@ async function advance(
       if (observe(await latestCommit(pds, did)))
         throw new Refusal("the repository changed during the pull");
       await requireNew(out);
-      const { stage, count } = state;
+      const { count } = state;
       // Clear before rename. After a crash we may redo local output, never republish a partial directory.
       commit(() => {
         state.stage = null;
       });
-      renameSync(stage, out);
+      fs.renameSync(stage, out);
       return { done: true, count, rev: head.rev };
     }
     const pair = group.all(epoch, row.ref);
     const claim = claimFile(pair.map(checked));
     octets += claim.bytes.length;
     if (claim.author === signer) {
-      stageFile(state.stage, row.ref, claim.bytes);
+      stageFile(stage, row.ref, claim.bytes);
       state.count++;
     }
     commit(() => {
@@ -221,18 +243,20 @@ export async function resume(pds, args, out, requireNew) {
   const { state: dir, signer, did } = args;
   if (dir === out) throw new Refusal("keep --out outside --state");
   try {
-    mkdirSync(dir, { mode: 0o700 });
+    fs.mkdirSync(dir, { mode: 0o700 });
   } catch (e) {
     if (e.code !== "EEXIST") throw e;
   }
-  const stat = lstatSync(dir);
+  const stat = fs.lstatSync(dir);
   if (!stat.isDirectory() || stat.mode & 0o077 || stat.uid !== process.getuid())
     throw new Refusal("--state needs a private directory");
-  const root = realpathSync(dir);
-  if ((realpathSync(dirname(out)) + "/").startsWith(root + "/"))
+  if (fs.statSync(dirname(out)).dev !== stat.dev)
+    throw new Refusal("--state and --out need the same filesystem");
+  const root = fs.realpathSync(dir);
+  if ((fs.realpathSync(dirname(out)) + "/").startsWith(root + "/"))
     throw new Refusal("keep --out outside --state");
   const scope = JSON.stringify({
-    version: 1,
+    version: 2,
     dir,
     pds: args.pds,
     did,
