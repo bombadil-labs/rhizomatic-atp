@@ -1,0 +1,27 @@
+{
+  "lexicon": 1,
+  "id": "pub.rhizomatic.object2p1",
+  "description": "One Rhizomatic generation 2 preview.1 member. The record key is the lowercase hexadecimal SHA-256 of the member bytes.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "description": "Exactly one of data or blob is present. Use data through 32768 bytes and blob above that size. Chapter 17 defines the checks beyond Lexicon validation.",
+        "properties": {
+          "data": {
+            "type": "bytes",
+            "minLength": 1,
+            "maxLength": 32768
+          },
+          "blob": {
+            "type": "blob",
+            "accept": ["application/octet-stream"],
+            "maxSize": 8388608
+          }
+        }
+      }
+    }
+  }
+}

@@ -4,6 +4,8 @@ A bridge from the AT Protocol to [rhizomatic](https://www.npmjs.com/package/@bom
 It reads small claim records from AT repositories and turns each record into a rhizomatic delta.
 It depends on the published package `@bombadil/rhizomatic@next` and uses only its public exports.
 
+To carry signed generation 2 claims as AT records, see the separate command in [gen2/](gen2/README.md).
+
 Scope of this version:
 
 - It reads one or more PDSes, called sources. It polls each source with
